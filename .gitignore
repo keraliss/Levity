@@ -1,0 +1,9 @@
+/target/
+/node_modules/
+/dist/
+/recordings/
+.DS_Store
+
+/src-tauri/target/
+/test-results/
+/playwright-report/

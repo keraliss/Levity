@@ -1,0 +1,2852 @@
+import { createRoot } from "react-dom/client";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpRight,
+  ChevronDown,
+  ChevronRight,
+  Bot,
+  Check,
+  Circle,
+  ChevronUp,
+  Code2,
+  File,
+  Files,
+  Folder as FolderIcon,
+  FolderOpen,
+  GitBranch,
+  GitCommitHorizontal,
+  GitPullRequestArrow,
+  History,
+  Minus,
+  PanelLeftClose,
+  PanelRightClose,
+  Plus,
+  RefreshCw,
+  Settings2,
+  Sparkles,
+  TerminalSquare,
+  Undo2,
+  X,
+} from "lucide-react";
+import { call, desktop, type Entry, type Folder } from "./ipc";
+import { Terminal, type SessionStatus } from "./Terminal";
+import { useConfirmation } from "./useConfirmation";
+import { ChatPanel, type ChatHandle } from "./chat/ChatPanel";
+import { HistoryModal } from "./chat/HistoryModal";
+import { ModelSettings } from "./ModelSettings";
+import { hasModifier, isMac } from "./keys";
+import {
+  formatGb,
+  gitBranches,
+  gitCheckout,
+  gitFileDiff,
+  gitStageHunk,
+  onFsChanged,
+  recentFolders,
+  runtimeStop,
+  useRuntime,
+  workspaceStateGet,
+  workspaceStateSet,
+  type ChatState,
+  type ConversationSummary,
+  type FileDiff,
+  type RecentFolder,
+} from "./chatApi";
+import { DiffView } from "./DiffView";
+import { CodeEditor } from "./CodeEditor";
+import { CommandPalette, type PaletteAction } from "./CommandPalette";
+import { folderFiles, invalidateFiles } from "./files";
+import "./styles.css";
+
+type Change = { path: string; x: string; y: string };
+type Tab = {
+  id: number;
+  kind: "Claude" | "Codex" | "Antigravity" | "Local";
+  /** Project folder path this tab belongs to (for multi-project tabs in one window). */
+  projectPath?: string;
+  /** Claude/Codex/Antigravity in the interactive CLI (PTY) instead of the native chat. */
+  terminal?: boolean;
+  started?: boolean;
+  resume?: string;
+  title?: string;
+  /** Saved conversation shown in this chat tab, for workspace restore. */
+  conversation?: string;
+};
+/** What workspace_state_set stores per folder (opaque to the backend). */
+type SavedWorkspace = {
+  version: 1;
+  tabs: {
+    kind: Tab["kind"];
+    terminal?: boolean;
+    conversation?: string;
+    title?: string;
+  }[];
+  active: number;
+  viewers: { path: string; diff: boolean; staged?: boolean }[];
+  activeViewer: number;
+};
+/** Directories whose listing changed on disk (from fs-changed). */
+type FsChange = { n: number; dirs: string[] };
+type Viewer = {
+  key: string;
+  path: string;
+  projectPath?: string;
+  text: string;
+  draft?: string;
+  dirty?: boolean;
+  diff: boolean;
+  staged?: boolean;
+  fileDiff?: FileDiff;
+  error?: string;
+};
+const agentOf = (kind: Tab["kind"]) =>
+  kind === "Antigravity"
+    ? "agy"
+    : (kind.toLowerCase() as "claude" | "codex" | "local");
+const kindOf = (agent?: string): Tab["kind"] =>
+  agent === "claude"
+    ? "Claude"
+    : agent === "codex"
+      ? "Codex"
+      : agent === "agy"
+        ? "Antigravity"
+        : "Local";
+type Layout = {
+  files: boolean;
+  changes: boolean;
+  terminal: boolean;
+  fileSide: "left" | "right";
+  changeSide: "left" | "right";
+  leftWidth: number;
+  rightWidth: number;
+  terminalHeight: number;
+};
+const defaults: Layout = {
+  files: true,
+  changes: true,
+  terminal: true,
+  fileSide: "left",
+  changeSide: "right",
+  leftWidth: 230,
+  rightWidth: 290,
+  terminalHeight: 230,
+};
+function savedLayout(): Layout {
+  try {
+    return {
+      ...defaults,
+      ...JSON.parse(localStorage.getItem("levity.layout") || "{}"),
+    };
+  } catch {
+    return defaults;
+  }
+}
+function parseStatus(raw: string) {
+  const parts = raw.split("\0");
+  const header = parts.shift() || "";
+  const changes: Change[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (!p) continue;
+    changes.push({ x: p[0], y: p[1], path: p.slice(3) });
+    if (/[RC]/.test(p.slice(0, 2))) i++;
+  }
+  return {
+    branch: header
+      .replace(/^## /, "")
+      .replace(/^No commits yet on /, "")
+      .replace(/^Initial commit on /, "")
+      .split("...")[0],
+    changes,
+  };
+}
+function FileTree({
+  path = "",
+  refresh,
+  fsChange,
+  touchedBy,
+  onOpen,
+  onMention,
+  onError,
+}: {
+  path?: string;
+  refresh: number;
+  fsChange: FsChange;
+  touchedBy?: (path: string) => Tab[];
+  onOpen: (path: string) => void;
+  onMention: (path: string) => void;
+  onError: (e: string) => void;
+}) {
+  const [entries, setEntries] = useState<Entry[]>([]);
+  const [expanded, setExpanded] = useState<string[]>([]);
+  const [version, setVersion] = useState(0);
+  useEffect(() => {
+    if (fsChange.dirs.includes(path)) setVersion((v) => v + 1);
+  }, [fsChange]);
+  useEffect(() => {
+    let alive = true;
+    call<Entry[]>("list_files", { path })
+      .then((e) => {
+        if (alive) setEntries(e);
+      })
+      .catch((e) => onError(String(e)));
+    return () => {
+      alive = false;
+    };
+  }, [path, refresh, version]);
+  return (
+    <>
+      {entries.map((entry) => (
+        <div key={entry.path}>
+          <div className="tree-line">
+            <button
+              className="tree-row"
+              onClick={() =>
+                entry.directory
+                  ? setExpanded((prev) =>
+                      prev.includes(entry.path)
+                        ? prev.filter((p) => p !== entry.path)
+                        : [...prev, entry.path],
+                    )
+                  : onOpen(entry.path)
+              }
+            >
+              {entry.directory ? (
+                expanded.includes(entry.path) ? (
+                  <ChevronDown size={12} />
+                ) : (
+                  <ChevronRight size={12} />
+                )
+              ) : (
+                <span className="tree-indent" />
+              )}
+              {entry.directory ? (
+                <FolderIcon size={14} className="folder-icon" />
+              ) : (
+                <File size={14} />
+              )}
+              <span>{entry.name}</span>
+              {!entry.directory &&
+                touchedBy &&
+                (() => {
+                  const agents = touchedBy(entry.path);
+                  if (!agents.length) return null;
+                  return (
+                    <span
+                      className="touch-marks"
+                      title={`Edited by ${agents.map((a) => a.title || a.kind).join(", ")}`}
+                    >
+                      {agents.map((t) => (
+                        <i
+                          key={t.id}
+                          className={`touch-dot ${agentOf(t.kind)}`}
+                        />
+                      ))}
+                      {agents.length >= 2 && <em className="touch-warn">⚠</em>}
+                    </span>
+                  );
+                })()}
+            </button>
+            <button
+              className="tree-mention"
+              title={`Mention ${entry.path} in chat`}
+              aria-label={`Mention ${entry.path} in chat`}
+              onClick={() => onMention(entry.path)}
+            >
+              @
+            </button>
+          </div>
+          {entry.directory && expanded.includes(entry.path) && (
+            <div className="tree-children">
+              <FileTree
+                path={entry.path}
+                refresh={refresh}
+                fsChange={fsChange}
+                touchedBy={touchedBy}
+                onOpen={onOpen}
+                onMention={onMention}
+                onError={onError}
+              />
+            </div>
+          )}
+        </div>
+      ))}
+    </>
+  );
+}
+function RuntimeFooter({ onError }: { onError: (e: string) => void }) {
+  const runtime = useRuntime();
+  if (runtime.state === "stopped") return null;
+  const name = (runtime.model ?? "")
+    .split(/[\\/]/)
+    .pop()
+    ?.replace(/\.gguf$/i, "");
+  const bytes =
+    runtime.state === "ready"
+      ? runtime.memoryBytes
+      : runtime.state === "loading"
+        ? runtime.modelBytes
+        : undefined;
+  const memory = bytes ? ` · ${formatGb(bytes)}` : "";
+  const label =
+    runtime.state === "loading"
+      ? `Loading ${name ?? "model"}…${memory}`
+      : runtime.state === "error"
+        ? "Model error"
+        : `${name}${memory}`;
+  return (
+    <button
+      className={`runtime-chip ${runtime.state}`}
+      aria-label="Unload local model"
+      title={
+        runtime.state === "error"
+          ? (runtime.error ?? "Model error")
+          : "Click to unload the local model"
+      }
+      onClick={() => void runtimeStop().catch((e) => onError(String(e)))}
+    >
+      <span className="local-dot" />
+      {label}
+    </button>
+  );
+}
+
+interface WindowInfo {
+  label: string;
+  name: string;
+  path: string | null;
+  focused: boolean;
+}
+
+function App() {
+  const { confirm, dialog } = useConfirmation();
+  const confirmRef = useRef(confirm);
+  confirmRef.current = confirm;
+  const [sessionStates, setSessionStates] = useState<
+    Record<number, SessionStatus>
+  >({});
+  const [folder, setFolder] = useState<Folder | null>(null);
+  /** Multiple open projects in this same window (shown as top-bar project tabs). */
+  const [projects, setProjects] = useState<Folder[]>([]);
+  const [terminalProjects, setTerminalProjects] = useState<
+    Record<number, string>
+  >({});
+  const projectSelection = useRef(
+    new Map<
+      string,
+      { active: number; activeView: string | null; activeTerminal: number }
+    >(),
+  );
+  const [layout, setLayout] = useState(savedLayout);
+  const [tabs, setTabs] = useState<Tab[]>([{ id: 1, kind: "Claude" }]);
+  const [active, setActive] = useState(1);
+  const nextTab = useRef(2);
+  const [menu, setMenu] = useState(false);
+  const [settings, setSettings] = useState(false);
+  const [palette, setPalette] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<"layout" | "models">("layout");
+  const [history, setHistory] = useState(false);
+  const [chatStates, setChatStates] = useState<Record<number, ChatState>>({});
+  const chatHandles = useRef(new Map<number, ChatHandle>());
+  const pendingChat = useRef(
+    new Map<number, { text: string; mode: "insert" | "send" | "focus" }>(),
+  );
+  const [error, setError] = useState("");
+  const [refresh, setRefresh] = useState(0);
+  const [branch, setBranch] = useState("");
+  const [branchMenu, setBranchMenu] = useState(false);
+  const [reviewMenu, setReviewMenu] = useState(false);
+  const [branches, setBranches] = useState<string[]>([]);
+  const [newBranchName, setNewBranchName] = useState("");
+  const [changes, setChanges] = useState<Change[]>([]);
+  const [gitError, setGitError] = useState("");
+  const [message, setMessage] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [viewers, setViewers] = useState<Viewer[]>([]);
+  const [activeView, setActiveView] = useState<string | null>(null);
+  const projectTabs = tabs.filter(
+    (t) => !t.projectPath || t.projectPath === folder?.path,
+  );
+  const projectViewers = viewers.filter(
+    (v) => !v.projectPath || v.projectPath === folder?.path,
+  );
+  const viewer = projectViewers.find((item) => item.key === activeView) ?? null;
+  const setViewer = (value: Viewer | null) => {
+    if (!value) {
+      setActiveView(null);
+      return;
+    }
+    setViewers((items) => [
+      ...items.filter((item) => item.key !== value.key),
+      value,
+    ]);
+    setActiveView(value.key);
+  };
+  const closeViewer = (key: string) => {
+    setViewers((items) => items.filter((item) => item.key !== key));
+    if (activeView === key) setActiveView(null);
+  };
+  const [terminals, setTerminals] = useState<number[]>([1]);
+  const projectTerminals = terminals.filter(
+    (id) => !terminalProjects[id] || terminalProjects[id] === folder?.path,
+  );
+  const [activeTerminal, setActiveTerminal] = useState(1);
+  const nextTerminal = useRef(2);
+  const [quick, setQuick] = useState(false);
+  const [query, setQuery] = useState("");
+  const [allFiles, setAllFiles] = useState<Entry[]>([]);
+  const [fsChange, setFsChange] = useState<FsChange>({ n: 0, dirs: [] });
+  const [recents, setRecents] = useState<RecentFolder[]>([]);
+  const [folderMenu, setFolderMenu] = useState(false);
+  const [windows, setWindows] = useState<WindowInfo[]>([]);
+  const chatStatesRef = useRef(chatStates);
+  chatStatesRef.current = chatStates;
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  /** Files each chat tab wrote to (workspace-relative). */
+  const [touched, setTouched] = useState<Record<number, string[]>>({});
+  /** Folder whose saved workspace has been applied; saving waits for it. */
+  const restoredFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (!projectTabs.some((t) => t.id === active))
+      setActive(projectTabs[0]?.id ?? 0);
+  }, [tabs, active, folder]);
+  const report = useCallback((e: string) => setError(e), []);
+  const loadRecents = () =>
+    void recentFolders()
+      .then((list) => setRecents(Array.isArray(list) ? list : []))
+      .catch(() => {});
+  useEffect(() => {
+    if (!desktop) return;
+    void call<Folder | null>("workspace")
+      .then((f) => {
+        setFolder(f);
+        if (f) {
+          setProjects([f]);
+          setTabs((items) =>
+            items.map((t) =>
+              t.projectPath ? t : { ...t, projectPath: f.path },
+            ),
+          );
+          setTerminalProjects((m) => ({ ...m, 1: f.path }));
+          void restoreWorkspace(f);
+        }
+      })
+      .catch(report);
+    loadRecents();
+  }, []);
+  useEffect(
+    () => localStorage.setItem("levity.layout", JSON.stringify(layout)),
+    [layout],
+  );
+  const loadStatus = useCallback(() => {
+    if (folder)
+      void call<string>("git_status")
+        .then((raw) => {
+          const s = parseStatus(raw);
+          setBranch(s.branch);
+          setChanges(s.changes);
+          setGitError("");
+        })
+        .catch((e) => {
+          setGitError(String(e));
+          setBranch("");
+          setChanges([]);
+        });
+  }, [folder]);
+  useEffect(() => {
+    loadStatus();
+    if (!folder) return;
+    // The file watcher does the real work; this is a slow fallback.
+    const timer = setInterval(() => {
+      loadStatus();
+      setRefresh((value) => value + 1);
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [loadStatus]);
+  useEffect(() => {
+    if (!folder || !desktop) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    void onFsChanged(({ paths }) => {
+      if (paths.length) {
+        const dirs = new Set<string>();
+        for (const raw of paths) {
+          const path = raw.replace(/^\.\//, "").replace(/\/+$/, "");
+          const cut = path.lastIndexOf("/");
+          dirs.add(cut < 0 ? "" : path.slice(0, cut));
+          dirs.add(path);
+        }
+        invalidateFiles(folder.path);
+        setFsChange((c) => ({ n: c.n + 1, dirs: [...dirs] }));
+      }
+      clearTimeout(timer);
+      timer = setTimeout(loadStatus, 120);
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      clearTimeout(timer);
+      unlisten?.();
+    };
+  }, [folder, loadStatus]);
+  useEffect(() => {
+    loadStatus();
+  }, [refresh]);
+  const loadWindows = () =>
+    void call<WindowInfo[]>("windows_list")
+      .then((list) => setWindows(Array.isArray(list) ? list : []))
+      .catch(() => {});
+  const newWindow = async (path?: string) => {
+    setFolderMenu(false);
+    try {
+      await call<string>("window_open", path ? { path } : {});
+    } catch (e) {
+      report(String(e));
+    }
+  };
+  const focusWindow = async (label: string) => {
+    setFolderMenu(false);
+    try {
+      await call<null>("window_focus", { label });
+    } catch (e) {
+      report(String(e));
+    }
+  };
+  const openFolderInNewWindow = async () => {
+    setFolderMenu(false);
+    try {
+      const path = await call<string | null>("pick_folder");
+      if (path) await call<string>("window_open", { path });
+    } catch (e) {
+      report(String(e));
+    }
+  };
+  /** ~/Levity Scratch: here when this window has no folder, else in a new window. */
+  const openScratch = async () => {
+    setFolderMenu(false);
+    try {
+      const path = await call<string>("scratch_folder");
+      if (folder) await call<string>("window_open", { path });
+      else await openPath(path);
+    } catch (e) {
+      report(String(e));
+    }
+  };
+  // Closing a window asks first when an agent is mid-turn, then closes its chats.
+  useEffect(() => {
+    if (!desktop) return;
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    try {
+      void getCurrentWindow()
+        .onCloseRequested(async (event) => {
+          const working = Object.entries(chatStatesRef.current).some(
+            ([id, state]) =>
+              (state === "working" || state === "waiting") &&
+              !tabsRef.current.find((t) => t.id === Number(id))?.terminal,
+          );
+          if (
+            working &&
+            !(await confirmRef.current(
+              "Close window?",
+              "An agent is still working in this window. Stop it and close the window? Conversations stay in history.",
+              "Close window",
+            ))
+          ) {
+            event.preventDefault();
+            return;
+          }
+          // Unmounting the chat panels closes their sessions.
+          setTabs([]);
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        })
+        .then((fn) => {
+          if (disposed) fn();
+          else unlisten = fn;
+        })
+        .catch(() => {});
+    } catch {
+      // No window API (browser preview).
+    }
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+  const openFolder = async () => {
+    setFolderMenu(false);
+    try {
+      const path = await call<string | null>("pick_folder");
+      if (!path) return;
+      await openPath(path);
+    } catch (e) {
+      report(String(e));
+    }
+  };
+  const openPath = async (path: string) => {
+    setFolderMenu(false);
+    try {
+      if (
+        folder &&
+        !(await confirm(
+          "Switch project?",
+          "Running agents and terminals in this project will be stopped.",
+          "Switch project",
+        ))
+      )
+        return;
+      const f = await call<Folder | null>("open_path", { path });
+      if (f) {
+        restoredFor.current = null;
+        setFolder(f);
+        setProjects([f]);
+        setViewers([]);
+        setActiveView(null);
+        const firstTab = nextTab.current++;
+        setActive(firstTab);
+        setTabs([{ id: firstTab, kind: "Claude", projectPath: f.path }]);
+        setSessionStates({});
+        setChatStates({});
+        setTouched({});
+        const firstTerm = nextTerminal.current++;
+        setTerminals([firstTerm]);
+        setTerminalProjects({ [firstTerm]: f.path });
+        setActiveTerminal(firstTerm);
+        setAllFiles([]);
+        setRefresh((v) => v + 1);
+        loadRecents();
+        void restoreWorkspace(f);
+      }
+    } catch (e) {
+      report(String(e));
+    }
+  };
+  /** Switch to an already-open project tab in this window, keeping all other projects alive. */
+  const switchProjectTab = async (target: Folder) => {
+    if (target.path === folder?.path) return;
+    if (folder) {
+      projectSelection.current.set(folder.path, {
+        active,
+        activeView,
+        activeTerminal,
+      });
+    }
+    try {
+      await call<Folder | null>("open_path", { path: target.path });
+      setFolder(target);
+      const saved = projectSelection.current.get(target.path);
+      const targetTabs = tabs.filter((t) => t.projectPath === target.path);
+      const targetTerms = terminals.filter(
+        (id) => terminalProjects[id] === target.path,
+      );
+      setActive(saved?.active ?? targetTabs[0]?.id ?? 0);
+      setActiveView(saved?.activeView ?? null);
+      setActiveTerminal(saved?.activeTerminal ?? targetTerms[0] ?? 0);
+      setAllFiles([]);
+      setRefresh((v) => v + 1);
+    } catch (e) {
+      report(String(e));
+    }
+  };
+  /** Open another project as a new tab in this same window (without stopping current projects). */
+  const openProjectTab = async (path?: string) => {
+    setFolderMenu(false);
+    try {
+      const targetPath = path ?? (await call<string | null>("pick_folder"));
+      if (!targetPath) return;
+      const existing = projects.find((p) => p.path === targetPath);
+      if (existing) {
+        await switchProjectTab(existing);
+        return;
+      }
+      if (!folder) {
+        await openPath(targetPath);
+        return;
+      }
+      projectSelection.current.set(folder.path, {
+        active,
+        activeView,
+        activeTerminal,
+      });
+      const f = await call<Folder | null>("open_path", { path: targetPath });
+      if (!f) return;
+      setProjects((list) =>
+        list.some((p) => p.path === f.path) ? list : [...list, f],
+      );
+      setFolder(f);
+      const newTabId = nextTab.current++;
+      setTabs((list) => [
+        ...list,
+        { id: newTabId, kind: "Claude", projectPath: f.path },
+      ]);
+      setActive(newTabId);
+      setActiveView(null);
+      const newTermId = nextTerminal.current++;
+      setTerminals((list) => [...list, newTermId]);
+      setTerminalProjects((m) => ({ ...m, [newTermId]: f.path }));
+      setActiveTerminal(newTermId);
+      setAllFiles([]);
+      setRefresh((v) => v + 1);
+      loadRecents();
+    } catch (e) {
+      report(String(e));
+    }
+  };
+  /** Close one project tab in this window, confirming if an agent is mid-turn there. */
+  const closeProjectTab = async (path: string) => {
+    const pTabs = tabs.filter((t) => t.projectPath === path);
+    const working = pTabs.some(
+      (t) =>
+        !t.terminal &&
+        (chatStates[t.id] === "working" || chatStates[t.id] === "waiting"),
+    );
+    if (
+      working &&
+      !(await confirm(
+        "Close project tab?",
+        "An agent is still working in this project. Stop it and close the tab?",
+        "Close project",
+      ))
+    )
+      return;
+    const remaining = projects.filter((p) => p.path !== path);
+    const pTermIds = new Set(
+      terminals.filter((id) => terminalProjects[id] === path),
+    );
+    setProjects(remaining);
+    setTabs((list) => list.filter((t) => t.projectPath !== path));
+    setViewers((list) => list.filter((v) => v.projectPath !== path));
+    setTerminals((list) => list.filter((id) => !pTermIds.has(id)));
+    setTerminalProjects((m) => {
+      const next = { ...m };
+      for (const id of pTermIds) delete next[id];
+      return next;
+    });
+    projectSelection.current.delete(path);
+    if (folder?.path === path) {
+      const nextProj = remaining[remaining.length - 1] ?? null;
+      if (nextProj) {
+        await switchProjectTab(nextProj);
+      } else {
+        setFolder(null);
+        setActive(0);
+        setActiveView(null);
+        setActiveTerminal(0);
+      }
+    }
+  };
+  /** Reopen the tabs and viewers saved for this folder. */
+  const restoreWorkspace = async (f: Folder) => {
+    restoredFor.current = null;
+    try {
+      const saved = (await workspaceStateGet(f.path)) as SavedWorkspace | null;
+      if (saved && Array.isArray(saved.tabs) && saved.tabs.length) {
+        const kinds: Tab["kind"][] = [
+          "Claude",
+          "Codex",
+          "Antigravity",
+          "Local",
+        ];
+        const restored: Tab[] = saved.tabs
+          .filter((t) => kinds.includes(t.kind))
+          .map((t) => ({
+            id: nextTab.current++,
+            kind: t.kind,
+            projectPath: f.path,
+            // Terminal CLIs are not respawned until asked to.
+            terminal: t.terminal || undefined,
+            started: false,
+            resume: t.terminal ? undefined : t.conversation,
+            conversation: t.terminal ? undefined : t.conversation,
+            title: t.title,
+          }));
+        if (restored.length) {
+          setTabs(restored);
+          setActive((restored[saved.active] ?? restored[0]).id);
+        }
+      }
+      const views = Array.isArray(saved?.viewers) ? saved.viewers : [];
+      for (const v of views)
+        if (v.diff) await openDiff(v.path, Boolean(v.staged));
+        else await openFile(v.path);
+      if (views.length) {
+        const target = views[saved!.activeViewer];
+        setActiveView(
+          target
+            ? target.diff
+              ? `${target.staged ? "staged" : "unstaged"}:${target.path}`
+              : target.path
+            : null,
+        );
+      }
+    } catch {
+      /* nothing saved, or the backend can't restore: start fresh */
+    }
+    restoredFor.current = f.path;
+  };
+  const closeAgent = async (id: number) => {
+    const tab = tabs.find((t) => t.id === id);
+    const chatState = chatStates[id];
+    if (
+      !tab?.terminal &&
+      (chatState === "working" || chatState === "waiting") &&
+      !(await confirm(
+        `Close ${tab?.kind ?? "agent"} chat?`,
+        "The agent is still working. Stop it and close this tab? The conversation stays in history.",
+        "Close tab",
+      ))
+    )
+      return;
+    if (
+      tab?.terminal &&
+      tab?.started &&
+      !(await confirm(
+        "Close agent session?",
+        `Stop this ${tab.kind} process and close its tab?`,
+        "Close session",
+      ))
+    )
+      return;
+    setTabs((items) => items.filter((item) => item.id !== id));
+    setTouched((all) => {
+      const next = { ...all };
+      delete next[id];
+      return next;
+    });
+    setSessionStates((states) => {
+      const next = { ...states };
+      delete next[id];
+      return next;
+    });
+    setChatStates((states) => {
+      const next = { ...states };
+      delete next[id];
+      return next;
+    });
+    chatHandles.current.delete(id);
+  };
+  const closeTerminal = async (id: number) => {
+    if (
+      folder &&
+      !(await confirm(
+        "Close terminal?",
+        "Any command running in this terminal will be stopped.",
+        "Close terminal",
+      ))
+    )
+      return;
+    setTerminals((items) => items.filter((item) => item !== id));
+    if (activeTerminal === id)
+      setActiveTerminal(terminals.find((item) => item !== id) ?? 0);
+  };
+  const startAgent = () => {
+    if (!folder) {
+      void openFolder();
+      return;
+    }
+    setTabs((items) =>
+      items.map((tab) => (tab.id === active ? { ...tab, started: true } : tab)),
+    );
+  };
+  const openFile = async (path: string) => {
+    // Folders are expanded in the tree, never opened as files.
+    if (!path || path.endsWith("/")) return;
+    setQuick(false);
+    try {
+      setViewer({
+        key: path,
+        path,
+        projectPath: folder?.path,
+        text: await call<string>("read_file", { path }),
+        diff: false,
+      });
+    } catch (e) {
+      setViewer({
+        key: path,
+        path,
+        projectPath: folder?.path,
+        text: "",
+        diff: false,
+        error: String(e instanceof Error ? e.message : e),
+      });
+    }
+  };
+  const openDiff = async (path: string, staged: boolean) => {
+    const key = `${staged ? "staged" : "unstaged"}:${path}`;
+    const base = {
+      key,
+      path,
+      projectPath: folder?.path,
+      text: "",
+      diff: true,
+      staged,
+    };
+    setViewers((items) => {
+      const existing = items.find((item) => item.key === key);
+      return [...items.filter((item) => item.key !== key), existing ?? base];
+    });
+    setActiveView(key);
+    try {
+      const fileDiff = await gitFileDiff(path, staged);
+      setViewers((items) =>
+        items.map((item) => (item.key === key ? { ...base, fileDiff } : item)),
+      );
+    } catch (e) {
+      const error = String(e instanceof Error ? e.message : e);
+      setViewers((items) =>
+        items.map((item) => (item.key === key ? { ...base, error } : item)),
+      );
+    }
+  };
+  const action = async (action: string, path?: string) => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await call("git_action", { action, path, message });
+      if (action === "commit") setMessage("");
+      setRefresh((v) => v + 1);
+    } catch (e) {
+      report(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const addTab = (kind: Tab["kind"], extra: Partial<Tab> = {}) => {
+    const id = nextTab.current++;
+    setTabs((t) => [
+      ...t,
+      {
+        id,
+        kind,
+        projectPath: folder?.path,
+        ...extra,
+        started: Boolean(extra.terminal && folder && desktop),
+      },
+    ]);
+    setActive(id);
+    setMenu(false);
+    setViewer(null);
+    return id;
+  };
+  /** Tabs that show the native chat UI. */
+  const isChatTab = (t: Tab) =>
+    !t.terminal && (t.kind === "Local" || Boolean(folder && desktop));
+  /** Route text to the active (or newest) chat tab, or a specific agent kind. */
+  const toChat = (
+    text: string,
+    mode: "insert" | "send" | "focus",
+    preferredKind?: Tab["kind"],
+  ) => {
+    const target = preferredKind
+      ? (tabs.find(
+          (t) => t.id === active && isChatTab(t) && t.kind === preferredKind,
+        ) ??
+        [...tabs]
+          .reverse()
+          .find((t) => isChatTab(t) && t.kind === preferredKind))
+      : (tabs.find((t) => t.id === active && isChatTab(t)) ??
+        [...tabs].reverse().find(isChatTab));
+    let id: number;
+    if (target) {
+      id = target.id;
+      setActive(id);
+      setActiveView(null);
+    } else id = addTab(preferredKind ?? "Local");
+    const handle = chatHandles.current.get(id);
+    if (handle) {
+      if (mode === "insert") handle.insert(text);
+      else if (mode === "send") handle.send(text);
+      else handle.focus();
+    } else pendingChat.current.set(id, { text, mode });
+  };
+  const registerChat = (id: number, handle: ChatHandle | null) => {
+    if (!handle) {
+      chatHandles.current.delete(id);
+      return;
+    }
+    chatHandles.current.set(id, handle);
+    const pending = pendingChat.current.get(id);
+    if (pending) {
+      pendingChat.current.delete(id);
+      if (pending.mode === "insert") handle.insert(pending.text);
+      else if (pending.mode === "send") handle.send(pending.text);
+      else handle.focus();
+    }
+  };
+  const reopenChat = (conversation: ConversationSummary) => {
+    setHistory(false);
+    const existing = tabs.find(
+      (t) => t.resume === conversation.id || t.conversation === conversation.id,
+    );
+    if (existing) {
+      setActive(existing.id);
+      setActiveView(null);
+      return;
+    }
+    addTab(kindOf(conversation.agent), {
+      resume: conversation.id,
+      title: conversation.title.slice(0, 24) || "Chat",
+    });
+  };
+  const openQuick = async () => {
+    setQuick(true);
+    setQuery("");
+    if (!folder) {
+      setQuick(false);
+      void openFolder();
+      return;
+    }
+    setAllFiles([]);
+    try {
+      setAllFiles(await folderFiles(folder.path));
+    } catch (e) {
+      report(String(e));
+    }
+  };
+  useEffect(() => {
+    const handler = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        if (viewer) closeViewer(viewer.key);
+        setQuick(false);
+        setSettings(false);
+        setHistory(false);
+        setMenu(false);
+      }
+      if (!hasModifier(e)) return;
+      const key = e.key.toLowerCase();
+      if (key === "c" && e.shiftKey) {
+        e.preventDefault();
+        document.getElementById("commit")?.focus();
+      }
+
+      if (key === "n" && e.shiftKey) {
+        e.preventDefault();
+        void newWindow();
+        return;
+      }
+      if (key === "l" || (key === "n" && !e.shiftKey)) {
+        e.preventDefault();
+        if (key === "n") addTab("Local");
+        else toChat("", "focus");
+      }
+      if (key === "k") {
+        e.preventDefault();
+        setPalette((v) => !v);
+        return;
+      }
+      if (["b", "j", "p", "t", "w"].includes(key)) {
+        e.preventDefault();
+        if (key === "b")
+          setLayout((l) => ({
+            ...l,
+            [e.shiftKey ? "changes" : "files"]:
+              !l[e.shiftKey ? "changes" : "files"],
+          }));
+        if (key === "j") setLayout((l) => ({ ...l, terminal: !l.terminal }));
+        if (key === "t") {
+          if (e.shiftKey) setMenu(true);
+          else addTab(tabs.find((t) => t.id === active)?.kind || "Claude");
+        }
+        if (key === "p") void openQuick();
+        if (key === "w") {
+          if (viewer) closeViewer(viewer.key);
+          else void closeAgent(active);
+        }
+      }
+      if (/^[1-9]$/.test(e.key)) {
+        const tab = tabs[Number(e.key) - 1];
+        if (tab) {
+          setActive(tab.id);
+          setActiveView(null);
+        }
+      }
+    };
+    window.addEventListener("keydown", handler);
+    return () => window.removeEventListener("keydown", handler);
+  }, [tabs, active, folder, activeView, viewers]);
+  const drag = (
+    e: React.PointerEvent,
+    which: "leftWidth" | "rightWidth" | "terminalHeight",
+  ) => {
+    e.preventDefault();
+    const start = e.clientX;
+    const y = e.clientY;
+    const original = layout[which];
+    const move = (event: PointerEvent) => {
+      const delta =
+        which === "terminalHeight"
+          ? y - event.clientY
+          : which === "rightWidth"
+            ? start - event.clientX
+            : event.clientX - start;
+      setLayout((l) => ({
+        ...l,
+        [which]: Math.max(
+          which === "terminalHeight" ? 120 : 180,
+          Math.min(which === "terminalHeight" ? 500 : 420, original + delta),
+        ),
+      }));
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  };
+  // Remember open tabs and viewers per folder (debounced).
+  useEffect(() => {
+    if (!folder || !desktop || restoredFor.current !== folder.path) return;
+    const state: SavedWorkspace = {
+      version: 1,
+      tabs: tabs.map((t) => ({
+        kind: t.kind,
+        ...(t.terminal ? { terminal: true } : {}),
+        ...(t.conversation && !t.terminal
+          ? { conversation: t.conversation }
+          : {}),
+        ...(t.title ? { title: t.title } : {}),
+      })),
+      active: Math.max(
+        0,
+        tabs.findIndex((t) => t.id === active),
+      ),
+      viewers: viewers.map((v) => ({
+        path: v.path,
+        diff: v.diff,
+        ...(v.diff ? { staged: Boolean(v.staged) } : {}),
+      })),
+      activeViewer: viewers.findIndex((v) => v.key === activeView),
+    };
+    const path = folder.path;
+    const timer = setTimeout(
+      () => void workspaceStateSet(path, state).catch(() => {}),
+      400,
+    );
+    return () => clearTimeout(timer);
+  }, [folder, tabs, active, viewers, activeView]);
+  /** "Claude 2", or the conversation title. */
+  const tabLabel = (tab: Tab) =>
+    tab.title ??
+    `${tab.kind} ${
+      tabs.slice(0, tabs.indexOf(tab) + 1).filter((t) => t.kind === tab.kind)
+        .length
+    }`;
+  const touchedBy = (path: string) =>
+    tabs.filter((t) => touched[t.id]?.includes(path));
+  const touchedAll = new Set(Object.values(touched).flat());
+  const shared = [...touchedAll].filter((p) => touchedBy(p).length >= 2);
+  const staged = changes.filter((c) => c.x !== " " && c.x !== "?");
+  const unstaged = changes.filter((c) => c.y !== " " || c.x === "?");
+  const filesPanel = (
+    <section className="panel files-panel">
+      <div className="panel-heading">
+        <span>FILES</span>
+        <div>
+          <button
+            title="Refresh files"
+            onClick={() => setRefresh((v) => v + 1)}
+          >
+            <RefreshCw size={13} />
+          </button>
+          <button
+            title="Hide Files"
+            onClick={() => setLayout((l) => ({ ...l, files: false }))}
+          >
+            <PanelLeftClose size={14} />
+          </button>
+        </div>
+      </div>
+      {folder ? (
+        <>
+          <div className="folder-label">
+            <ChevronDown size={13} />
+            <FolderOpen size={14} />
+            {folder.name}
+            <span className="muted">/</span>
+          </div>
+          <div className="tree">
+            <FileTree
+              key={folder.path}
+              refresh={refresh}
+              fsChange={fsChange}
+              touchedBy={touchedBy}
+              onOpen={openFile}
+              onMention={(path) => toChat(`@${path}`, "insert")}
+              onError={report}
+            />
+          </div>
+          <button className="quick-open" onClick={() => void openQuick()}>
+            <Files size={13} /> Quick open <kbd>⌘ P</kbd>
+          </button>
+        </>
+      ) : (
+        <div className="panel-empty">
+          <FolderOpen size={24} />
+          <p>Your project lives here.</p>
+          <button className="secondary" onClick={() => void openFolder()}>
+            Open a folder
+          </button>
+        </div>
+      )}
+    </section>
+  );
+  const openBranchMenu = async () => {
+    if (branchMenu) {
+      setBranchMenu(false);
+      return;
+    }
+    setBranchMenu(true);
+    try {
+      const list = await gitBranches();
+      setBranches(list.branches);
+    } catch (e) {
+      report(String(e));
+    }
+  };
+  const switchBranch = async (name: string, create = false) => {
+    if (!name.trim() || busy) return;
+    setBusy(true);
+    try {
+      await gitCheckout(name.trim(), create);
+      setBranchMenu(false);
+      setNewBranchName("");
+      setRefresh((v) => v + 1);
+    } catch (e) {
+      report(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const draftCommitMessage = async () => {
+    if (!changes.length) return;
+    try {
+      const useStaged = staged.length > 0;
+      const diff = await call<string>("git_diff", {
+        path: "",
+        staged: useStaged,
+      });
+      const snippet = diff.slice(0, 12000);
+      toChat(
+        `Draft a concise, clear git commit message (subject line ≤ 72 chars + optional short bullet body) for these ${useStaged ? "staged" : "working tree"} changes. Reply with ONLY the commit message:\n\n\`\`\`diff\n${snippet || "(untracked/binary changes)"}\n\`\`\``,
+        "send",
+      );
+    } catch (e) {
+      report(String(e));
+    }
+  };
+  const reviewChangesWith = async (kind?: Tab["kind"]) => {
+    setReviewMenu(false);
+    if (!changes.length) return;
+    try {
+      const useStaged = staged.length > 0;
+      const diff = await call<string>("git_diff", {
+        path: "",
+        staged: useStaged,
+      });
+      const untracked = changes.filter((c) => c.x === "?").map((c) => c.path);
+      const untrackedNote = untracked.length
+        ? `\n\nUntracked files:\n${untracked.map((p) => `- ${p}`).join("\n")}`
+        : "";
+      const snippet = diff.slice(0, 16000);
+      toChat(
+        `Please review these ${useStaged ? "staged" : "working tree"} changes thoroughly. Flag any bugs, edge cases, regressions, security issues, or unclear logic — and suggest concrete fixes.\n\n\`\`\`diff\n${snippet || "(no tracked diff)"}\n\`\`\`${untrackedNote}`,
+        "send",
+        kind,
+      );
+    } catch (e) {
+      report(String(e));
+    }
+  };
+  const changeRows = (items: Change[], isStaged: boolean) =>
+    items.map((c) => (
+      <div className="change-row" key={c.path}>
+        <button onClick={() => void openDiff(c.path, isStaged)}>
+          <File size={13} />
+          <span title={c.path}>{c.path}</span>
+          {(() => {
+            const agents = touchedBy(c.path);
+            if (!agents.length) return null;
+            const names = agents.map(tabLabel).join(", ");
+            return (
+              <span
+                className="touch-marks"
+                title={
+                  agents.length >= 2
+                    ? `Edited by ${agents.length} agents: ${names}`
+                    : `Edited by ${names}`
+                }
+                aria-label={`Edited by ${names}`}
+              >
+                {agents.map((t) => (
+                  <i key={t.id} className={`touch-dot ${agentOf(t.kind)}`} />
+                ))}
+                {agents.length >= 2 && <em className="touch-warn">⚠</em>}
+              </span>
+            );
+          })()}
+          <b className={c.x === "?" ? "added" : ""}>
+            {c.x === "?" ? "U" : isStaged ? c.x : c.y}
+          </b>
+        </button>
+        {!isStaged && (
+          <button
+            className="discard-btn"
+            disabled={busy}
+            title={`Discard changes to ${c.path}`}
+            aria-label={`Discard changes to ${c.path}`}
+            onClick={async () => {
+              const ok = await confirm(
+                "Discard changes?",
+                `Revert all unstaged changes in "${c.path}"? This cannot be undone.`,
+                "Discard",
+              );
+              if (ok) void action("discard", c.path);
+            }}
+          >
+            <Undo2 size={13} />
+          </button>
+        )}
+        <button
+          disabled={busy}
+          title={isStaged ? "Unstage file" : "Stage file"}
+          onClick={() => void action(isStaged ? "unstage" : "stage", c.path)}
+        >
+          {isStaged ? <Minus size={14} /> : <Plus size={14} />}
+        </button>
+      </div>
+    ));
+  const changesPanel = (
+    <section className="panel changes-panel">
+      <div className="panel-heading">
+        <span>
+          CHANGES <small>{changes.length}</small>
+        </span>
+        <div className="changes-head-actions">
+          {branch && (
+            <div className="branch-picker">
+              <button
+                className="branch-btn"
+                title={`Switch branch (${branch})`}
+                onClick={() => void openBranchMenu()}
+              >
+                <GitBranch size={12} />
+                <span>{branch}</span>
+                <ChevronDown size={11} />
+              </button>
+              {branchMenu && (
+                <div className="dropdown branch-dropdown">
+                  <div className="branch-create">
+                    <input
+                      placeholder="New branch…"
+                      value={newBranchName}
+                      onChange={(e) => setNewBranchName(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter")
+                          void switchBranch(newBranchName, true);
+                        if (e.key === "Escape") setBranchMenu(false);
+                      }}
+                    />
+                    <button
+                      disabled={!newBranchName.trim() || busy}
+                      onClick={() => void switchBranch(newBranchName, true)}
+                    >
+                      <Plus size={12} />
+                    </button>
+                  </div>
+                  <div className="dropdown-sep" />
+                  {branches.map((b) => (
+                    <button
+                      key={b}
+                      className={b === branch ? "current" : ""}
+                      onClick={() => void switchBranch(b)}
+                    >
+                      <GitBranch size={12} />
+                      <span>{b}</span>
+                      {b === branch && <Check size={12} />}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          <button title="Refresh changes" onClick={loadStatus}>
+            <RefreshCw size={13} />
+          </button>
+          <button
+            title="Hide Changes"
+            onClick={() => setLayout((l) => ({ ...l, changes: false }))}
+          >
+            <PanelRightClose size={14} />
+          </button>
+        </div>
+      </div>
+      <div className="changes-scroll">
+        {gitError ? (
+          gitError.includes("not a git repository") ? (
+            <div className="init-repo">
+              <p>This folder is not a git repository.</p>
+              <button
+                className="secondary"
+                disabled={busy}
+                onClick={() => void action("init")}
+              >
+                Initialize repository
+              </button>
+            </div>
+          ) : (
+            <div className="panel-message">{gitError}</div>
+          )
+        ) : folder ? (
+          <>
+            {shared.length > 0 && (
+              <div className="overlap-banner" role="status">
+                <div className="overlap-title">
+                  ⚠ {shared.length}{" "}
+                  {shared.length === 1 ? "file edited" : "files edited"} by
+                  multiple agents
+                </div>
+                <div className="overlap-files">
+                  {shared.map((p) => (
+                    <button
+                      key={p}
+                      className="overlap-chip"
+                      title={`Inspect diff for ${p}`}
+                      onClick={() => void openDiff(p, false)}
+                    >
+                      {p.split("/").pop()}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+            <div className="section-label">
+              <ChevronDown size={12} />
+              Staged <small>{staged.length}</small>
+              {staged.length > 0 && (
+                <button
+                  className="section-action"
+                  disabled={busy}
+                  title="Unstage all files"
+                  onClick={() => void action("unstage-all")}
+                >
+                  Unstage all
+                </button>
+              )}
+            </div>
+            {changeRows(staged, true)}
+            {!staged.length && (
+              <p className="section-empty">No staged changes</p>
+            )}
+            <div className="section-label">
+              <ChevronDown size={12} />
+              Changes <small>{unstaged.length}</small>
+              {unstaged.length > 0 && (
+                <button
+                  className="section-action"
+                  disabled={busy}
+                  title="Stage all changes"
+                  onClick={() => void action("stage-all")}
+                >
+                  Stage all
+                </button>
+              )}
+            </div>
+            {changeRows(unstaged, false)}
+            {!unstaged.length && (
+              <div className="clean">
+                <GitPullRequestArrow size={23} />
+                <p>All caught up</p>
+                <span>Your working tree is clean.</span>
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="panel-empty">
+            <GitBranch size={24} />
+            <p>Open a folder to see changes.</p>
+          </div>
+        )}
+      </div>
+      <div className="commit-box">
+        <div className="commit-stage-bar">
+          <button
+            type="button"
+            className="stage-all-btn"
+            disabled={!unstaged.length || busy}
+            title="Stage all modified and untracked files"
+            onClick={() => void action("stage-all")}
+          >
+            <Plus size={12} />
+            Stage all{unstaged.length > 0 ? ` (${unstaged.length})` : ""}
+          </button>
+          <button
+            type="button"
+            className="stage-all-btn"
+            disabled={!staged.length || busy}
+            title="Unstage all staged files"
+            onClick={() => void action("unstage-all")}
+          >
+            <Minus size={12} />
+            Unstage all{staged.length > 0 ? ` (${staged.length})` : ""}
+          </button>
+        </div>
+        <div className="commit-label-row">
+          <label htmlFor="commit">COMMIT MESSAGE</label>
+          <div className="commit-ai-actions">
+            <div className="review-picker">
+              <button
+                type="button"
+                className="draft-ai-btn review-ai-btn"
+                disabled={!changes.length || busy}
+                title="Ask Antigravity (Gemini), Claude, or Codex to review your changes"
+                onClick={() => setReviewMenu((v) => !v)}
+              >
+                <Bot size={11} />
+                Review
+                <ChevronDown size={10} />
+              </button>
+              {reviewMenu && (
+                <div className="dropdown review-dropdown">
+                  <button onClick={() => void reviewChangesWith("Antigravity")}>
+                    <span className="agent-dot agy" />
+                    Antigravity (Gemini)
+                  </button>
+                  <button onClick={() => void reviewChangesWith("Claude")}>
+                    <span className="agent-dot claude" />
+                    Claude Code
+                  </button>
+                  <button onClick={() => void reviewChangesWith("Codex")}>
+                    <span className="agent-dot codex" />
+                    Codex
+                  </button>
+                  <button onClick={() => void reviewChangesWith("Local")}>
+                    <span className="agent-dot local" />
+                    Local agent
+                  </button>
+                </div>
+              )}
+            </div>
+            <button
+              type="button"
+              className="draft-ai-btn"
+              disabled={!changes.length || busy}
+              title="Ask active agent to draft a commit message from current changes"
+              onClick={() => void draftCommitMessage()}
+            >
+              <Sparkles size={11} />
+              Draft
+            </button>
+          </div>
+        </div>
+        <textarea
+          id="commit"
+          placeholder="What changed?"
+          value={message}
+          onChange={(e) => setMessage(e.target.value)}
+          onKeyDown={(e) => {
+            if (
+              (e.metaKey || e.ctrlKey) &&
+              e.key === "Enter" &&
+              changes.length &&
+              message.trim() &&
+              !busy
+            )
+              void action("commit");
+          }}
+        />
+        <button
+          className="commit"
+          disabled={!changes.length || !message.trim() || busy}
+          title={
+            !changes.length
+              ? "No changes to commit"
+              : !message.trim()
+                ? "Write a commit message first"
+                : staged.length
+                  ? "Commit the staged changes"
+                  : "Nothing is staged: stage and commit every change"
+          }
+          onClick={() => void action("commit")}
+        >
+          <GitCommitHorizontal size={15} />
+          {busy
+            ? "Working…"
+            : staged.length || !changes.length
+              ? "Commit changes"
+              : "Commit all changes"}
+          <kbd>⌘ ↵</kbd>
+        </button>
+        <div className="sync-actions">
+          <button
+            disabled={!branch || busy}
+            onClick={() => void action("pull")}
+          >
+            <ArrowDown size={13} />
+            Pull
+          </button>
+          <button
+            disabled={!branch || busy}
+            onClick={() => void action("push")}
+          >
+            <ArrowUp size={13} />
+            Push
+          </button>
+        </div>
+      </div>
+    </section>
+  );
+  const sidebar = (side: "left" | "right") => {
+    const panels = [
+      layout.files && layout.fileSide === side ? filesPanel : null,
+      layout.changes && layout.changeSide === side ? changesPanel : null,
+    ].filter(Boolean);
+    return panels.length ? (
+      <>
+        <aside
+          style={{
+            order: side === "right" ? 1 : 0,
+            width: layout[side === "left" ? "leftWidth" : "rightWidth"],
+          }}
+        >
+          {panels.map((p, i) => (
+            <div className="sidebar-panel" key={i}>
+              {p}
+            </div>
+          ))}
+        </aside>
+        <div
+          className="resize vertical"
+          onPointerDown={(e) =>
+            drag(e, side === "left" ? "leftWidth" : "rightWidth")
+          }
+        />
+      </>
+    ) : null;
+  };
+  const rail = (side: "left" | "right") => {
+    const hidden = [
+      !layout.files &&
+        layout.fileSide === side && {
+          key: "files" as const,
+          label: "Files",
+          icon: <Files size={14} />,
+        },
+      !layout.changes &&
+        layout.changeSide === side && {
+          key: "changes" as const,
+          label: "Changes",
+          icon: <GitBranch size={14} />,
+        },
+    ].filter((item) => item !== false);
+    return hidden.length ? (
+      <div className={`rail ${side}`}>
+        {hidden.map((item) => (
+          <button
+            key={item.key}
+            title={`Show ${item.label}`}
+            aria-label={`Show ${item.label}`}
+            onClick={() => setLayout((l) => ({ ...l, [item.key]: true }))}
+          >
+            {item.icon}
+          </button>
+        ))}
+      </div>
+    ) : null;
+  };
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand">
+          <div className="brand-mark">
+            l<span>↗</span>
+          </div>
+          levity<span className="alpha">PREVIEW</span>
+        </div>
+        <div className="workspace-menu">
+          <button
+            className="workspace-button"
+            aria-expanded={folderMenu}
+            onClick={() => {
+              if (!folderMenu) {
+                loadRecents();
+                loadWindows();
+              }
+              setFolderMenu(!folderMenu);
+            }}
+          >
+            <FolderIcon size={14} />
+            {folder?.name || "Open a project"}
+            <ChevronDown size={12} />
+          </button>
+          {folderMenu && (
+            <>
+              <div
+                className="menu-scrim"
+                onClick={() => setFolderMenu(false)}
+              />
+              <div className="dropdown folder-dropdown" role="menu">
+                {windows.length > 0 && (
+                  <>
+                    <div className="dropdown-label">WINDOWS</div>
+                    {windows.map((w) => {
+                      const current = w.path
+                        ? w.path === folder?.path
+                        : !folder && w.focused;
+                      return (
+                        <button
+                          role="menuitemradio"
+                          aria-checked={current}
+                          key={w.label}
+                          title={w.path ?? "No folder"}
+                          onClick={() =>
+                            current
+                              ? setFolderMenu(false)
+                              : void focusWindow(w.label)
+                          }
+                        >
+                          {current ? (
+                            <Check size={13} />
+                          ) : (
+                            <FolderIcon size={13} />
+                          )}
+                          <span className="recent-name">
+                            {w.name || "No project"}
+                          </span>
+                          <span className="recent-path">{w.path ?? ""}</span>
+                        </button>
+                      );
+                    })}
+                    <div className="dropdown-sep" />
+                  </>
+                )}
+                <button role="menuitem" onClick={() => void openFolder()}>
+                  <FolderOpen size={13} />
+                  Open folder…
+                </button>
+                <button role="menuitem" onClick={() => void openProjectTab()}>
+                  <Plus size={13} />
+                  Open project in new tab…
+                </button>
+                <button role="menuitem" onClick={() => void newWindow()}>
+                  <Plus size={13} />
+                  New window
+                  <span className="recent-path">
+                    {isMac ? "⌘⇧N" : "Ctrl+Shift+N"}
+                  </span>
+                </button>
+                <button
+                  role="menuitem"
+                  onClick={() => void openFolderInNewWindow()}
+                >
+                  <FolderOpen size={13} />
+                  Open folder in new window…
+                </button>
+                <button role="menuitem" onClick={() => void openScratch()}>
+                  <Sparkles size={13} />
+                  Scratch space
+                </button>
+                {recents.some((r) => r.path !== folder?.path) && (
+                  <>
+                    <div className="dropdown-sep" />
+                    <div className="dropdown-label">
+                      RECENT · {isMac ? "⌘" : "Ctrl"}-click for a new window
+                    </div>
+                    {recents
+                      .filter((r) => r.path !== folder?.path)
+                      .map((r) => (
+                        <button
+                          role="menuitem"
+                          key={r.path}
+                          title={r.path}
+                          onClick={(e) =>
+                            (isMac ? e.metaKey : e.ctrlKey)
+                              ? void newWindow(r.path)
+                              : void openPath(r.path)
+                          }
+                        >
+                          <FolderIcon size={13} />
+                          <span className="recent-name">{r.name}</span>
+                          <span className="recent-path">{r.path}</span>
+                        </button>
+                      ))}
+                  </>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+        {projects.length > 0 && (
+          <div
+            className="project-tabs"
+            role="tablist"
+            aria-label="Open projects"
+          >
+            {projects.map((p) => {
+              const isCurrent = p.path === folder?.path;
+              const isWorking = tabs.some(
+                (t) =>
+                  t.projectPath === p.path &&
+                  !t.terminal &&
+                  (chatStates[t.id] === "working" ||
+                    chatStates[t.id] === "waiting"),
+              );
+              return (
+                <div
+                  key={p.path}
+                  className={`project-tab ${isCurrent ? "selected" : ""}`}
+                >
+                  <button
+                    role="tab"
+                    aria-selected={isCurrent}
+                    title={p.path}
+                    onClick={() => void switchProjectTab(p)}
+                  >
+                    {isWorking && <span className="project-working-dot" />}
+                    <span>{p.name}</span>
+                  </button>
+                  {projects.length > 1 && (
+                    <button
+                      className="project-tab-close"
+                      title={`Close ${p.name}`}
+                      aria-label={`Close ${p.name}`}
+                      onClick={() => void closeProjectTab(p.path)}
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+            <button
+              className="project-tab-add"
+              title="Open another project in a new tab"
+              aria-label="Open another project in a new tab"
+              onClick={() => void openProjectTab()}
+            >
+              <Plus size={13} />
+            </button>
+          </div>
+        )}
+        <div className="topbar-right">
+          <button
+            className="palette-trigger"
+            title="Command palette (⌘K)"
+            onClick={() => setPalette(true)}
+          >
+            Commands <kbd>⌘ K</kbd>
+          </button>
+          <span className="local-dot" />
+          Local workspace
+          <button
+            title="Layout settings"
+            onClick={() => setSettings((s) => !s)}
+          >
+            <Settings2 size={16} />
+          </button>
+        </div>
+      </header>
+      <div className="workspace">
+        {rail("left")}
+        {sidebar("left")}
+        <main className="center">
+          <div className="agent-tabs">
+            {projectTabs.map((tab) => (
+              <div
+                className={`agent-tab ${active === tab.id && !viewer ? "selected" : ""}`}
+                key={tab.id}
+              >
+                <button
+                  onClick={() => {
+                    setActive(tab.id);
+                    setViewer(null);
+                  }}
+                >
+                  <span
+                    className={`agent-dot ${agentOf(tab.kind)} ${
+                      !tab.terminal && chatStates[tab.id] !== "idle"
+                        ? `state-${chatStates[tab.id] ?? "idle"}`
+                        : ""
+                    }`}
+                  />
+                  {tab.terminal && (
+                    <TerminalSquare
+                      size={11}
+                      className="tab-terminal-icon"
+                      aria-label="terminal"
+                    />
+                  )}
+                  {tabLabel(tab)}
+                </button>
+                <button
+                  title="Close agent tab"
+                  onClick={() => void closeAgent(tab.id)}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            ))}
+            {projectViewers.map((item) => (
+              <div
+                className={`agent-tab document-tab ${viewer?.key === item.key ? "selected" : ""}`}
+                key={item.key}
+              >
+                <button
+                  title={item.path}
+                  onClick={() => setActiveView(item.key)}
+                >
+                  {item.diff ? <GitBranch size={12} /> : <File size={12} />}
+                  <span>
+                    {item.path.split("/").pop()}
+                    {item.diff ? " · diff" : ""}
+                    {item.dirty ? " •" : ""}
+                  </span>
+                </button>
+                <button
+                  title={`Close ${item.path}`}
+                  onClick={() => closeViewer(item.key)}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            ))}
+            <div className="new-agent">
+              <button title="New agent" onClick={() => setMenu(!menu)}>
+                <Plus size={16} />
+              </button>
+              {menu && (
+                <div className="dropdown">
+                  <button onClick={() => addTab("Claude")}>
+                    <span className="agent-dot claude" />
+                    New Claude
+                  </button>
+                  <button onClick={() => addTab("Codex")}>
+                    <span className="agent-dot codex" />
+                    New Codex
+                  </button>
+                  <button onClick={() => addTab("Antigravity")}>
+                    <span className="agent-dot agy" />
+                    New Antigravity
+                  </button>
+                  <button onClick={() => addTab("Local")}>
+                    <span className="agent-dot local" />
+                    New Local<kbd>⌘ N</kbd>
+                  </button>
+                  <div className="dropdown-sep" />
+                  <button onClick={() => addTab("Claude", { terminal: true })}>
+                    <TerminalSquare size={13} />
+                    Claude in terminal
+                  </button>
+                  <button onClick={() => addTab("Codex", { terminal: true })}>
+                    <TerminalSquare size={13} />
+                    Codex in terminal
+                  </button>
+                  <button
+                    onClick={() => addTab("Antigravity", { terminal: true })}
+                  >
+                    <TerminalSquare size={13} />
+                    Antigravity in terminal
+                  </button>
+                  <button
+                    onClick={() => {
+                      setMenu(false);
+                      setHistory(true);
+                    }}
+                  >
+                    <History size={13} />
+                    Reopen chat…
+                  </button>
+                </div>
+              )}
+            </div>
+            <span className="tab-trailing">SHARED FOLDER</span>
+          </div>
+          <div className="chat-area">
+            {folder &&
+              desktop &&
+              tabs
+                .filter(
+                  (tab) => tab.terminal && tab.started && tab.kind !== "Local",
+                )
+                .map((tab) => {
+                  const tabFolder =
+                    projects.find((p) => p.path === tab.projectPath) ?? folder;
+                  const tabVisible =
+                    tab.id === active &&
+                    !viewer &&
+                    (!tab.projectPath || tab.projectPath === folder.path);
+                  return (
+                    <div
+                      className="agent-live"
+                      key={`${tabFolder.path}-${tab.id}`}
+                      style={{
+                        display: tabVisible ? "flex" : "none",
+                      }}
+                    >
+                      <div className="chat-toolbar">
+                        <span>
+                          <span className={`agent-dot ${agentOf(tab.kind)}`} />
+                          {tab.kind === "Claude"
+                            ? "Claude Code"
+                            : tab.kind === "Antigravity"
+                              ? "Antigravity"
+                              : "Codex"}{" "}
+                          · {sessionStates[tab.id] || "starting"}
+                        </span>
+                        <span>Interactive CLI · {tabFolder.name}</span>
+                      </div>
+                      <Terminal
+                        kind={agentOf(tab.kind) as "claude" | "codex" | "agy"}
+                        cwd={tabFolder.path}
+                        visible={tabVisible}
+                        onError={report}
+                        onStatus={(status) =>
+                          setSessionStates((states) =>
+                            states[tab.id] === status
+                              ? states
+                              : { ...states, [tab.id]: status },
+                          )
+                        }
+                      />
+                    </div>
+                  );
+                })}
+
+            {tabs.filter(isChatTab).map((tab) => {
+              const tabFolder =
+                projects.find((p) => p.path === tab.projectPath) ?? folder;
+              const tabVisible =
+                tab.id === active &&
+                !viewer &&
+                (!tab.projectPath || tab.projectPath === folder?.path);
+              return (
+                <div
+                  className="local-live"
+                  key={`${tabFolder?.path ?? ""}-${tab.id}`}
+                  style={{
+                    display: tabVisible ? "flex" : "none",
+                  }}
+                >
+                  <ChatPanel
+                    agent={agentOf(tab.kind)}
+                    tabTitle={tabLabel(tab)}
+                    onConversation={(id) =>
+                      setTabs((items) =>
+                        items.map((t) =>
+                          t.id !== tab.id
+                            ? t
+                            : id
+                              ? { ...t, conversation: id }
+                              : {
+                                  ...t,
+                                  conversation: undefined,
+                                  resume: undefined,
+                                  title: undefined,
+                                },
+                        ),
+                      )
+                    }
+                    onTouched={(paths) =>
+                      setTouched((all) =>
+                        (all[tab.id] ?? []).join("\n") === paths.join("\n")
+                          ? all
+                          : { ...all, [tab.id]: paths },
+                      )
+                    }
+                    onOpenTerminal={
+                      tab.kind === "Local"
+                        ? undefined
+                        : () => addTab(tab.kind, { terminal: true })
+                    }
+                    visible={tabVisible}
+                    folder={tabFolder}
+                    resume={tab.resume}
+                    onError={report}
+                    onHistory={() => setHistory(true)}
+                    onOpenSettings={() => {
+                      setSettingsTab("models");
+                      setSettings(true);
+                    }}
+                    onTitle={(title) =>
+                      setTabs((items) =>
+                        items.map((t) =>
+                          t.id === tab.id && !t.title
+                            ? { ...t, title: title.slice(0, 24) }
+                            : t,
+                        ),
+                      )
+                    }
+                    onState={(state) =>
+                      setChatStates((states) =>
+                        states[tab.id] === state
+                          ? states
+                          : { ...states, [tab.id]: state },
+                      )
+                    }
+                    handleRef={(h) => {
+                      registerChat(tab.id, h);
+                      return () => registerChat(tab.id, null);
+                    }}
+                  />
+                </div>
+              );
+            })}
+
+            {viewer?.diff ? (
+              <DiffView
+                key={viewer.key}
+                path={viewer.path}
+                staged={Boolean(viewer.staged)}
+                diff={viewer.fileDiff}
+                error={viewer.error}
+                busy={busy}
+                onStage={() => {
+                  const path = viewer.path;
+                  const staged = Boolean(viewer.staged);
+                  void action(staged ? "unstage" : "stage", path).then(() => {
+                    closeViewer(viewer.key);
+                    void openDiff(path, !staged);
+                  });
+                }}
+                onStageHunk={(hunkIndex) => {
+                  const path = viewer.path;
+                  const staged = Boolean(viewer.staged);
+                  setBusy(true);
+                  void gitStageHunk(path, hunkIndex, staged)
+                    .then(() => {
+                      setRefresh((v) => v + 1);
+                      return openDiff(path, staged);
+                    })
+                    .catch((e) => report(String(e)))
+                    .finally(() => setBusy(false));
+                }}
+                onReview={(text) =>
+                  toChat(
+                    `Please review this diff for \`${viewer.path}\`. Point out bugs, risky changes and anything unclear.\n\n\`\`\`diff\n${text}\n\`\`\``,
+                    "send",
+                  )
+                }
+                onRefresh={() =>
+                  void openDiff(viewer.path, Boolean(viewer.staged))
+                }
+                onEditor={() =>
+                  void call("open_in_editor", { path: viewer.path }).catch(
+                    (e) => report(String(e)),
+                  )
+                }
+                onClose={() => closeViewer(viewer.key)}
+              />
+            ) : viewer ? (
+              <CodeEditor
+                key={viewer.key}
+                path={viewer.path}
+                text={viewer.draft ?? viewer.text}
+                error={viewer.error}
+                dirty={Boolean(viewer.dirty)}
+                onChange={(next) =>
+                  setViewers((items) =>
+                    items.map((item) =>
+                      item.key === viewer.key
+                        ? { ...item, draft: next, dirty: next !== item.text }
+                        : item,
+                    ),
+                  )
+                }
+                onSave={async (content) => {
+                  try {
+                    await call("write_file", { path: viewer.path, content });
+                    setViewers((items) =>
+                      items.map((item) =>
+                        item.key === viewer.key
+                          ? {
+                              ...item,
+                              text: content,
+                              draft: undefined,
+                              dirty: false,
+                            }
+                          : item,
+                      ),
+                    );
+                    setRefresh((v) => v + 1);
+                  } catch (e) {
+                    report(String(e));
+                    throw e;
+                  }
+                }}
+                onAskAi={(prompt) => toChat(prompt, "insert")}
+                onRefresh={() => {
+                  setViewers((items) =>
+                    items.map((item) =>
+                      item.key === viewer.key
+                        ? { ...item, draft: undefined, dirty: false }
+                        : item,
+                    ),
+                  );
+                  void openFile(viewer.path);
+                }}
+                onEditor={() =>
+                  void call("open_in_editor", { path: viewer.path }).catch(
+                    (e) => report(String(e)),
+                  )
+                }
+                onClose={() => closeViewer(viewer.key)}
+              />
+            ) : (() => {
+                const current = tabs.find((tab) => tab.id === active);
+                if (!current) return false;
+                return current.terminal
+                  ? Boolean(folder && desktop && current.started)
+                  : isChatTab(current);
+              })() ? null : (
+              <>
+                <div className="chat-toolbar">
+                  <span>
+                    <Circle size={10} />
+                    Ready to start
+                  </span>
+                  <span>
+                    {tabs.find((t) => t.id === active)?.kind ||
+                      "No agent selected"}
+                    <ChevronDown size={11} />
+                  </span>
+                </div>
+                <div className="welcome">
+                  <div className="welcome-icon">
+                    <Sparkles size={25} strokeWidth={1.3} />
+                  </div>
+                  <div className="eyebrow">A LITTLE LESS FRICTION.</div>
+                  <h1>Room to build.</h1>
+                  <p>
+                    Your files, agents, and terminal.
+                    <br />
+                    One folder. One place to think.
+                  </p>
+                  <div className="welcome-actions">
+                    <button onClick={() => void openFolder()}>
+                      <FolderOpen size={17} />
+                      <span>
+                        <b>{folder ? "Switch project" : "Open your project"}</b>
+                        <small>
+                          {folder
+                            ? folder.path
+                            : "Work directly in your local folder"}
+                        </small>
+                      </span>
+                      <ArrowUpRight size={15} />
+                    </button>
+                    {!folder && (
+                      <button onClick={() => void openScratch()}>
+                        <Sparkles size={17} />
+                        <span>
+                          <b>Scratch space</b>
+                          <small>Chat and research without a project</small>
+                        </span>
+                        <ArrowUpRight size={15} />
+                      </button>
+                    )}
+                    <button onClick={() => addTab("Local")}>
+                      <Bot size={17} />
+                      <span>
+                        <b>Chat with a local model</b>
+                        <small>Ollama, LM Studio, llama.cpp or any API</small>
+                      </span>
+                      <ArrowUpRight size={15} />
+                    </button>
+                    <button
+                      onClick={() => {
+                        setLayout((l) => ({ ...l, terminal: true }));
+                        if (!folder) void openFolder();
+                      }}
+                    >
+                      <TerminalSquare size={17} />
+                      <span>
+                        <b>Start with the terminal</b>
+                        <small>Your shell, right where you need it</small>
+                      </span>
+                      <ArrowUpRight size={15} />
+                    </button>
+                  </div>
+                  {recents.some((r) => r.path !== folder?.path) && (
+                    <div className="welcome-recents">
+                      <div className="eyebrow">RECENT PROJECTS</div>
+                      <div className="welcome-recent-list">
+                        {recents
+                          .filter((r) => r.path !== folder?.path)
+                          .slice(0, 6)
+                          .map((r) => (
+                            <button
+                              key={r.path}
+                              title={`Open ${r.path}`}
+                              onClick={() => void openPath(r.path)}
+                            >
+                              <FolderIcon size={12} />
+                              {r.name}
+                            </button>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+                  <div className="preview-note">
+                    Claude, Codex, Antigravity and local models chat natively
+                    here. Open any agent in a terminal tab when you want its
+                    interactive CLI.
+                  </div>
+                </div>
+                <div
+                  className="agent-launch"
+                  hidden={!folder && recents.length > 0}
+                >
+                  <button
+                    className="commit"
+                    disabled={!tabs.length}
+                    onClick={startAgent}
+                  >
+                    <TerminalSquare size={15} />
+                    {folder
+                      ? `Start ${
+                          tabs.find((tab) => tab.id === active)?.kind ===
+                          "Codex"
+                            ? "Codex"
+                            : tabs.find((tab) => tab.id === active)?.kind ===
+                                "Antigravity"
+                              ? "Antigravity"
+                              : "Claude Code"
+                        } in terminal`
+                      : "Choose project to start"}
+                  </button>
+                  <p>
+                    Files open in their own tabs. Agent sessions stay open when
+                    you switch tabs.
+                  </p>
+                </div>
+              </>
+            )}
+          </div>
+          {
+            <div style={{ display: layout.terminal ? "contents" : "none" }}>
+              <div
+                className="resize horizontal"
+                onPointerDown={(e) => drag(e, "terminalHeight")}
+              />
+              <section
+                className="terminal-panel"
+                style={{ height: layout.terminalHeight }}
+              >
+                <div className="terminal-tabs">
+                  <span className="terminal-title">
+                    <TerminalSquare size={13} />
+                    TERMINAL
+                  </span>
+                  {projectTerminals.map((id, i) => (
+                    <div
+                      className={`terminal-tab ${id === activeTerminal ? "selected" : ""}`}
+                      key={id}
+                    >
+                      <button onClick={() => setActiveTerminal(id)}>
+                        zsh {i + 1}
+                      </button>
+                      <button
+                        title="Close terminal"
+                        onClick={() => void closeTerminal(id)}
+                      >
+                        <X size={11} />
+                      </button>
+                    </div>
+                  ))}
+                  <button
+                    title="New terminal"
+                    onClick={() => {
+                      const id = nextTerminal.current++;
+                      setTerminals((t) => [...t, id]);
+                      if (folder)
+                        setTerminalProjects((m) => ({
+                          ...m,
+                          [id]: folder.path,
+                        }));
+                      setActiveTerminal(id);
+                    }}
+                  >
+                    <Plus size={14} />
+                  </button>
+                  <button
+                    className="terminal-hide"
+                    title="Hide terminal"
+                    onClick={() =>
+                      setLayout((l) => ({ ...l, terminal: false }))
+                    }
+                  >
+                    <Minus size={14} />
+                  </button>
+                </div>
+                <div className="terminal-body">
+                  {projectTerminals.length === 0 ? (
+                    <div className="terminal-placeholder">
+                      <button
+                        className="secondary"
+                        onClick={() => {
+                          const id = nextTerminal.current++;
+                          setTerminals((t) => [...t, id]);
+                          if (folder)
+                            setTerminalProjects((m) => ({
+                              ...m,
+                              [id]: folder.path,
+                            }));
+                          setActiveTerminal(id);
+                        }}
+                      >
+                        New terminal
+                      </button>
+                      <span>No terminal sessions open.</span>
+                    </div>
+                  ) : folder && desktop ? (
+                    terminals.map((id) => {
+                      const termPath = terminalProjects[id] ?? folder.path;
+                      const termVisible =
+                        id === activeTerminal &&
+                        termPath === folder.path &&
+                        layout.terminal;
+                      return (
+                        <div
+                          className="terminal-instance"
+                          key={`${termPath}-${id}`}
+                          style={{
+                            display:
+                              id === activeTerminal && termPath === folder.path
+                                ? "block"
+                                : "none",
+                          }}
+                        >
+                          <Terminal
+                            cwd={termPath}
+                            onError={report}
+                            visible={termVisible}
+                          />
+                        </div>
+                      );
+                    })
+                  ) : (
+                    <div className="terminal-placeholder">
+                      <span>~</span> Open a local folder to start your shell.
+                      <span className="block-cursor" />
+                    </div>
+                  )}
+                </div>
+              </section>
+            </div>
+          }
+          {!layout.terminal && (
+            <button
+              className="terminal-bar"
+              aria-label="Show terminal"
+              onClick={() => setLayout((l) => ({ ...l, terminal: true }))}
+            >
+              <TerminalSquare size={12} />
+              TERMINAL
+              <ChevronUp size={13} />
+              <span className="terminal-bar-hint">⌘ J</span>
+            </button>
+          )}
+        </main>
+        {sidebar("right")}
+        {rail("right")}
+      </div>
+      <footer>
+        <span>
+          <GitBranch size={12} />
+          {branch || "No repository"}
+        </span>
+        <span className="footer-divider" />
+        <span className="footer-workspace">
+          {folder?.path || "No folder open"}
+        </span>
+        <div className="status-right">
+          {touchedAll.size > 0 && (
+            <span
+              className={`touch-status ${shared.length ? "warn" : ""}`}
+              title={
+                shared.length
+                  ? `Edited by more than one agent: ${shared.join(", ")}`
+                  : "Files written by agents in this window"
+              }
+            >
+              {touchedAll.size} {touchedAll.size === 1 ? "file" : "files"}{" "}
+              touched by agents
+              {shared.length > 0 && ` · ⚠ ${shared.length} shared`}
+            </span>
+          )}
+          <RuntimeFooter onError={report} />
+          {(() => {
+            const workingCount = Object.values(chatStates).filter(
+              (s) => s === "working" || s === "waiting",
+            ).length;
+            const totalOpen =
+              tabs.filter((tab) => !tab.terminal).length +
+              Object.values(sessionStates).filter(
+                (status) => status === "running",
+              ).length;
+            return (
+              <span className="footer-agents">
+                <span
+                  className={`local-dot ${workingCount > 0 ? "working" : ""}`}
+                />
+                {workingCount > 0 && (
+                  <strong className="working-count">
+                    {workingCount} working ·{" "}
+                  </strong>
+                )}
+                {totalOpen} agent sessions open
+              </span>
+            );
+          })()}
+          <button
+            className={layout.files ? "active" : ""}
+            aria-pressed={layout.files}
+            title="Toggle Files"
+            onClick={() => setLayout((l) => ({ ...l, files: !l.files }))}
+          >
+            <Files size={13} />
+          </button>
+          <button
+            className={layout.terminal ? "active" : ""}
+            aria-pressed={layout.terminal}
+            title="Toggle terminal"
+            onClick={() => setLayout((l) => ({ ...l, terminal: !l.terminal }))}
+          >
+            <TerminalSquare size={13} />
+          </button>
+          <button
+            className={layout.changes ? "active" : ""}
+            aria-pressed={layout.changes}
+            title="Toggle Changes"
+            onClick={() => setLayout((l) => ({ ...l, changes: !l.changes }))}
+          >
+            <GitBranch size={13} />
+          </button>
+        </div>
+      </footer>
+      {dialog}
+      {palette && (
+        <CommandPalette
+          onClose={() => setPalette(false)}
+          actions={
+            [
+              {
+                id: "new-claude",
+                category: "Agent",
+                label: "New Claude Code tab",
+                run: () => addTab("Claude"),
+              },
+              {
+                id: "new-codex",
+                category: "Agent",
+                label: "New Codex tab",
+                run: () => addTab("Codex"),
+              },
+              {
+                id: "new-agy",
+                category: "Agent",
+                label: "New Antigravity tab",
+                run: () => addTab("Antigravity"),
+              },
+              {
+                id: "new-local",
+                category: "Agent",
+                label: "New Local agent tab",
+                shortcut: "⌘ N",
+                run: () => addTab("Local"),
+              },
+              {
+                id: "term-agy",
+                category: "Agent",
+                label: "Open Antigravity in terminal",
+                run: () => addTab("Antigravity", { terminal: true }),
+              },
+              {
+                id: "term-claude",
+                category: "Agent",
+                label: "Open Claude Code in terminal",
+                run: () => addTab("Claude", { terminal: true }),
+              },
+              {
+                id: "term-codex",
+                category: "Agent",
+                label: "Open Codex in terminal",
+                run: () => addTab("Codex", { terminal: true }),
+              },
+              {
+                id: "history",
+                category: "Agent",
+                label: "Reopen chat history…",
+                run: () => setHistory(true),
+              },
+              {
+                id: "quick-open",
+                category: "Editor",
+                label: "Quick open file…",
+                shortcut: "⌘ P",
+                run: () => void openQuick(),
+              },
+              {
+                id: "open-project-tab",
+                category: "Workspace",
+                label: "Open project in new tab…",
+                run: () => void openProjectTab(),
+              },
+              {
+                id: "open-folder",
+                category: "Workspace",
+                label: "Open folder…",
+                run: () => void openFolder(),
+              },
+              {
+                id: "new-window",
+                category: "Workspace",
+                label: "New window",
+                shortcut: "⌘ ⇧ N",
+                run: () => void newWindow(),
+              },
+              {
+                id: "scratch",
+                category: "Workspace",
+                label: "Open Scratch space",
+                run: () => void openScratch(),
+              },
+              {
+                id: "git-stage-all",
+                category: "Git",
+                label: "Stage all changes",
+                run: () => void action("stage-all"),
+              },
+              {
+                id: "git-unstage-all",
+                category: "Git",
+                label: "Unstage all changes",
+                run: () => void action("unstage-all"),
+              },
+              {
+                id: "git-review-agy",
+                category: "Git",
+                label: "Review changes with Antigravity (Gemini)",
+                run: () => void reviewChangesWith("Antigravity"),
+              },
+              {
+                id: "git-review-claude",
+                category: "Git",
+                label: "Review changes with Claude Code",
+                run: () => void reviewChangesWith("Claude"),
+              },
+              {
+                id: "git-review-codex",
+                category: "Git",
+                label: "Review changes with Codex",
+                run: () => void reviewChangesWith("Codex"),
+              },
+              {
+                id: "git-draft",
+                category: "Git",
+                label: "Draft commit message with AI",
+                run: () => void draftCommitMessage(),
+              },
+              {
+                id: "git-refresh",
+                category: "Git",
+                label: "Refresh git status",
+                run: () => loadStatus(),
+              },
+              {
+                id: "git-pull",
+                category: "Git",
+                label: "Git pull (fast-forward)",
+                run: () => void action("pull"),
+              },
+              {
+                id: "git-push",
+                category: "Git",
+                label: "Git push",
+                run: () => void action("push"),
+              },
+              {
+                id: "toggle-files",
+                category: "View",
+                label: "Toggle Files panel",
+                shortcut: "⌘ B",
+                run: () => setLayout((l) => ({ ...l, files: !l.files })),
+              },
+              {
+                id: "toggle-changes",
+                category: "View",
+                label: "Toggle Changes panel",
+                shortcut: "⌘ ⇧ B",
+                run: () => setLayout((l) => ({ ...l, changes: !l.changes })),
+              },
+              {
+                id: "toggle-terminal",
+                category: "View",
+                label: "Toggle Terminal panel",
+                shortcut: "⌘ J",
+                run: () => setLayout((l) => ({ ...l, terminal: !l.terminal })),
+              },
+              {
+                id: "open-settings",
+                category: "View",
+                label: "Open Settings (Models & Layout)",
+                run: () => {
+                  setSettingsTab("models");
+                  setSettings(true);
+                },
+              },
+            ] satisfies PaletteAction[]
+          }
+        />
+      )}
+      {error && (
+        <div className="error-banner" role="alert">
+          <div>
+            <b>Something needs attention</b>
+            <pre>{error}</pre>
+          </div>
+          <button title="Dismiss error" onClick={() => setError("")}>
+            <X size={15} />
+          </button>
+        </div>
+      )}
+      {settings && (
+        <div className="modal-backdrop" onClick={() => setSettings(false)}>
+          <section
+            className={`modal ${settingsTab === "models" ? "modal-wide" : ""}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-title">
+              Make room for your workflow
+              <button
+                title="Close layout settings"
+                onClick={() => setSettings(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-tabs" role="tablist">
+              <button
+                role="tab"
+                aria-selected={settingsTab === "layout"}
+                className={settingsTab === "layout" ? "on" : ""}
+                onClick={() => setSettingsTab("layout")}
+              >
+                Layout
+              </button>
+              <button
+                role="tab"
+                aria-selected={settingsTab === "models"}
+                className={settingsTab === "models" ? "on" : ""}
+                onClick={() => setSettingsTab("models")}
+              >
+                Models &amp; agents
+              </button>
+            </div>
+            {settingsTab === "models" ? (
+              <ModelSettings onError={report} />
+            ) : (
+              <>
+                <p>Panel layout is remembered on this device.</p>
+                {(["files", "changes"] as const).map((key) => (
+                  <div className="setting-row" key={key}>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={layout[key]}
+                        onChange={(e) =>
+                          setLayout((l) => ({ ...l, [key]: e.target.checked }))
+                        }
+                      />
+                      {key === "files" ? "Files" : "Changes"}
+                    </label>
+                    <select
+                      aria-label={`${key} panel side`}
+                      value={
+                        key === "files" ? layout.fileSide : layout.changeSide
+                      }
+                      onChange={(e) =>
+                        setLayout((l) => ({
+                          ...l,
+                          [key === "files" ? "fileSide" : "changeSide"]:
+                            e.target.value,
+                        }))
+                      }
+                    >
+                      <option value="left">Dock left</option>
+                      <option value="right">Dock right</option>
+                    </select>
+                  </div>
+                ))}
+                <div className="setting-row">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={layout.terminal}
+                      onChange={(e) =>
+                        setLayout((l) => ({ ...l, terminal: e.target.checked }))
+                      }
+                    />
+                    Terminal
+                  </label>
+                  <kbd>⌘ J</kbd>
+                </div>
+                <div className="theme-note">
+                  Dark theme · System WebView · Rust core
+                </div>
+              </>
+            )}
+          </section>
+        </div>
+      )}
+      {history && (
+        <HistoryModal
+          onClose={() => setHistory(false)}
+          onOpen={reopenChat}
+          onError={report}
+          confirm={confirm}
+        />
+      )}
+      {quick && (
+        <div className="modal-backdrop" onClick={() => setQuick(false)}>
+          <section
+            className="modal quick-modal"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <input
+              autoFocus
+              placeholder="Find a file…"
+              aria-label="Find a file"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+            />
+            <div>
+              {allFiles
+                .filter((f) =>
+                  f.path.toLowerCase().includes(query.toLowerCase()),
+                )
+                .slice(0, 80)
+                .map((f) => (
+                  <button key={f.path} onClick={() => void openFile(f.path)}>
+                    <File size={14} />
+                    {f.path}
+                  </button>
+                ))}
+              {!folder && <p>Open a folder first.</p>}
+            </div>
+          </section>
+        </div>
+      )}
+    </div>
+  );
+}
+createRoot(document.getElementById("root")!).render(<App />);

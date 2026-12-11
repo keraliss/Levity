@@ -1,0 +1,92 @@
+import { call, type Entry } from "./ipc";
+
+type Walk = {
+  files: Entry[] | null;
+  stale: boolean;
+  running?: Promise<Entry[]>;
+};
+const cache = new Map<string, Walk>();
+
+async function walk(): Promise<Entry[]> {
+  const files: Entry[] = [];
+  const queue = [""];
+  while (queue.length && files.length < 10000) {
+    const entries = await call<Entry[]>("list_files", { path: queue.shift()! });
+    for (const e of entries) {
+      if (e.directory) queue.push(e.path);
+      else files.push(e);
+    }
+  }
+  return files;
+}
+
+/**
+ * Every file in the open folder (max 10k), cached per folder. A stale cache
+ * is returned at once and refreshed in the background.
+ */
+export function folderFiles(folder: string): Promise<Entry[]> {
+  const entry = cache.get(folder) ?? { files: null, stale: true };
+  cache.set(folder, entry);
+  if (entry.stale && !entry.running) {
+    entry.running = walk().then(
+      (files) => {
+        entry.files = files;
+        entry.stale = false;
+        entry.running = undefined;
+        return files;
+      },
+      (e) => {
+        entry.running = undefined;
+        throw e;
+      },
+    );
+  }
+  if (entry.files) return Promise.resolve(entry.files);
+  return entry.running!;
+}
+
+/** Files changed on disk: refresh the walk next time it is needed. */
+export function invalidateFiles(folder?: string) {
+  if (folder) {
+    const entry = cache.get(folder);
+    if (entry) entry.stale = true;
+  } else cache.forEach((entry) => (entry.stale = true));
+}
+
+/** Subsequence match score (higher is better), or -1 when it doesn't match. */
+export function fuzzyScore(query: string, path: string) {
+  if (!query) return 0;
+  const q = query.toLowerCase();
+  const p = path.toLowerCase();
+  const base = p.lastIndexOf("/") + 1;
+  const direct = p.indexOf(q);
+  if (direct >= 0)
+    return 1000 - direct - p.length / 100 + (direct >= base ? 500 : 0);
+  let score = 0;
+  let at = 0;
+  let run = 0;
+  for (const ch of q) {
+    const found = p.indexOf(ch, at);
+    if (found < 0) return -1;
+    run = found === at ? run + 1 : 0;
+    score += 10 + run * 5 - Math.min(found - at, 10);
+    if (found >= base) score += 3;
+    at = found + 1;
+  }
+  return score - p.length / 100;
+}
+
+export function fuzzyFilter<T>(
+  items: T[],
+  query: string,
+  key: (item: T) => string,
+  limit = 50,
+) {
+  if (!query) return items.slice(0, limit);
+  return items
+    .map((item) => ({ item, score: fuzzyScore(query, key(item)) }))
+    .filter((m) => m.score >= 0)
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit)
+    .map((m) => m.item);
+}

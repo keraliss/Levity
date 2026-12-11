@@ -1,0 +1,2010 @@
+import {
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useReducer,
+  useRef,
+  useState,
+  type ReactNode,
+  type Ref,
+} from "react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Brain,
+  Clock,
+  File as FileIcon,
+  History,
+  Paperclip,
+  Pencil,
+  Square,
+  TerminalSquare,
+  TriangleAlert,
+  X,
+} from "lucide-react";
+import {
+  chatApprove,
+  chatClose,
+  chatCompact,
+  chatRewind,
+  notify,
+  chatLoad,
+  chatSend,
+  chatStart,
+  chatStop,
+  chatUpdate,
+  cliModels,
+  localModels,
+  modelsList,
+  normalizeConfig,
+  onChatEvent,
+  runtimeLoad,
+  runtimeStop,
+  useRuntime,
+  settingsGet,
+  SETTINGS_SAVED,
+  type Approval,
+  type ChatAgent,
+  type ChatConfig,
+  type ChatEvent,
+  type ChatState,
+  type CliModel,
+  type ImageAttachment,
+  type Provider,
+  type Settings,
+  settingsSet,
+  type ToolStatus,
+} from "../chatApi";
+import type { Entry, Folder } from "../ipc";
+import { folderFiles, fuzzyFilter } from "../files";
+import { ModelPicker, type Catalog } from "./ModelPicker";
+import {
+  isSubagentCall,
+  Lightbox,
+  Message,
+  SubagentRow,
+  Thumbs,
+  Work,
+  toolLabel,
+  type ToolItem,
+  type UiItem,
+} from "./Message";
+import { ComposerMenu, ContextMeter, type MenuItem } from "./ComposerMenu";
+import { imageFiles, toAttachment } from "./images";
+import "./chat.css";
+
+export type ChatHandle = {
+  insert: (text: string) => void;
+  send: (text: string) => void;
+  focus: () => void;
+};
+
+export const agentNames: Record<ChatAgent, string> = {
+  local: "Local",
+  claude: "Claude",
+  codex: "Codex",
+  agy: "Antigravity",
+};
+
+function formatStats(stats: {
+  prompt?: number;
+  completion?: number;
+  ms: number;
+}) {
+  const tokens = (stats.prompt ?? 0) + (stats.completion ?? 0);
+  const t = tokens >= 1000 ? `${(tokens / 1000).toFixed(1)}k` : String(tokens);
+  const seconds =
+    stats.ms >= 60_000
+      ? `${Math.floor(stats.ms / 60_000)}m ${Math.round((stats.ms % 60_000) / 1000)}s`
+      : `${(stats.ms / 1000).toFixed(1)}s`;
+  return `${seconds}${tokens ? ` · ${t} tokens` : ""}`;
+}
+
+type Model = { items: UiItem[]; echo: string | null };
+type Action =
+  | { type: "event"; event: ChatEvent }
+  | { type: "reset"; items: UiItem[] }
+  | { type: "local_user"; text: string; images?: ImageAttachment[] }
+  | { type: "local_notice"; level: "info" | "error"; text: string }
+  | { type: "local_tool"; callId: string; status: ToolStatus }
+  | { type: "truncate"; at: number };
+
+/** Index where the current turn starts (ids may repeat across turns). */
+const turnStart = (items: UiItem[]) => {
+  for (let i = items.length - 1; i >= 0; i--)
+    if (items[i].type === "user") return i;
+  return 0;
+};
+function patch(
+  items: UiItem[],
+  match: (item: UiItem) => boolean,
+  update: (item: UiItem) => UiItem,
+  create: () => UiItem,
+) {
+  const from = turnStart(items);
+  const found = items.slice(from).findIndex(match);
+  const at = found < 0 ? -1 : found + from;
+  if (at < 0) return [...items, create()];
+  const next = items.slice();
+  next[at] = update(items[at]);
+  return next;
+}
+const isAssistant = (id: string) => (item: UiItem) =>
+  item.type === "assistant" && item.id === id;
+const isTool = (callId: string) => (item: UiItem) =>
+  item.type === "tool" && item.callId === callId;
+
+function reduce(state: Model, action: Action): Model {
+  switch (action.type) {
+    case "reset":
+      return { items: action.items, echo: null };
+    case "local_user":
+      return {
+        items: [
+          ...state.items,
+          { type: "user", text: action.text, images: action.images },
+        ],
+        echo: action.text,
+      };
+    case "local_notice":
+      return {
+        ...state,
+        items: [
+          ...state.items,
+          {
+            type: "notice",
+            level: action.level,
+            text: action.text,
+            local: true,
+          },
+        ],
+      };
+    case "truncate":
+      return { items: state.items.slice(0, action.at), echo: null };
+    case "local_tool":
+      return {
+        ...state,
+        items: state.items.map((item) =>
+          item.type === "tool" && item.callId === action.callId
+            ? { ...item, status: action.status }
+            : item,
+        ),
+      };
+  }
+  const e = action.event;
+  switch (e.type) {
+    case "user":
+      if (state.echo !== null && state.echo === e.text)
+        return { ...state, echo: null };
+      return {
+        ...state,
+        items: [
+          ...state.items,
+          { type: "user", text: e.text, images: e.images },
+        ],
+      };
+    case "assistant_start":
+      return {
+        ...state,
+        items: patch(
+          state.items,
+          isAssistant(e.id),
+          (i) => ({ ...i, streaming: true }),
+          () => ({
+            type: "assistant",
+            id: e.id,
+            text: "",
+            thinking: "",
+            streaming: true,
+          }),
+        ),
+      };
+    case "delta":
+    case "thinking": {
+      const field = e.type === "delta" ? "text" : "thinking";
+      return {
+        ...state,
+        items: patch(
+          state.items,
+          isAssistant(e.id),
+          (i) =>
+            i.type === "assistant"
+              ? { ...i, [field]: (i[field] ?? "") + e.text, streaming: true }
+              : i,
+          () => ({
+            type: "assistant",
+            id: e.id,
+            text: field === "text" ? e.text : "",
+            thinking: field === "thinking" ? e.text : "",
+            streaming: true,
+          }),
+        ),
+      };
+    }
+    case "assistant_end":
+      return {
+        ...state,
+        items: state.items.map((i) =>
+          i.type === "assistant" && i.id === e.id
+            ? { ...i, streaming: false }
+            : i,
+        ),
+      };
+    case "tool_call":
+    case "approval": {
+      const status: ToolStatus = e.type === "approval" ? "pending" : "running";
+      return {
+        ...state,
+        items: patch(
+          state.items,
+          isTool(e.callId),
+          (i) => ({ ...i, status }) as UiItem,
+          () => ({
+            type: "tool",
+            callId: e.callId,
+            name: e.name,
+            args: e.args,
+            summary: e.summary,
+            status,
+            ...(e.parent ? { parent: e.parent } : {}),
+          }),
+        ),
+      };
+    }
+    case "subagent_text":
+      return {
+        ...state,
+        items: state.items.map((i) =>
+          i.type === "tool" && i.callId === e.parent
+            ? { ...i, subagentText: (i.subagentText ?? "") + e.text }
+            : i,
+        ),
+      };
+    case "tool_result": {
+      // Background subagents report twice for one callId: a placeholder,
+      // then the real result (possibly after a later turn started).
+      const placeholder =
+        e.status === "ok" && /running in the background/i.test(e.output);
+      let at = -1;
+      for (let i = state.items.length - 1; i >= 0; i--)
+        if (isTool(e.callId)(state.items[i])) {
+          at = i;
+          break;
+        }
+      if (at >= 0) {
+        const items = state.items.slice();
+        items[at] = {
+          ...items[at],
+          status: e.status,
+          output: e.output,
+          background: placeholder,
+        } as UiItem;
+        return { ...state, items };
+      }
+      return {
+        ...state,
+        items: patch(
+          state.items,
+          isTool(e.callId),
+          (i) => ({ ...i, status: e.status, output: e.output }) as UiItem,
+          () => ({
+            type: "tool",
+            callId: e.callId,
+            name: "tool",
+            args: {},
+            summary: "",
+            status: e.status,
+            output: e.output,
+            background: placeholder,
+            ...(e.parent ? { parent: e.parent } : {}),
+          }),
+        ),
+      };
+    }
+    case "notice":
+      return {
+        ...state,
+        items: [
+          ...state.items,
+          { type: "notice", level: e.level, text: e.text },
+        ],
+      };
+    case "turn_end":
+      return {
+        echo: null,
+        items: [
+          ...state.items.map((i) =>
+            i.type === "assistant" && i.streaming
+              ? { ...i, streaming: false }
+              : i.background
+                ? { ...i, background: false }
+                : i,
+          ),
+          {
+            type: "turn",
+            stats: formatStats({
+              prompt: e.promptTokens,
+              completion: e.completionTokens,
+              ms: e.ms,
+            }),
+            ms: e.ms,
+          },
+        ],
+      };
+    default:
+      return state;
+  }
+}
+
+const approvalLabels: Record<Approval, string> = {
+  auto: "Auto-approve",
+  "ask-writes": "Ask for writes",
+  "ask-all": "Ask for everything",
+};
+/** Used when `cli_models` fails. */
+const fallbackModels: Record<"claude" | "codex" | "agy", CliModel[]> = {
+  claude: [
+    { value: "", label: "Default", efforts: [] },
+    { value: "opus", label: "Opus", efforts: [] },
+    { value: "sonnet", label: "Sonnet", efforts: [] },
+    { value: "haiku", label: "Haiku", efforts: [] },
+  ],
+  codex: [{ value: "", label: "Default", efforts: [] }],
+  agy: [
+    { value: "", label: "Default", efforts: [] },
+    {
+      value: "gemini-4-neon-medium",
+      label: "Gemini 4 Neon (Medium)",
+      efforts: [],
+    },
+    { value: "gemini-4-neon-high", label: "Gemini 4 Neon (High)", efforts: [] },
+    {
+      value: "claude-opus-5-5-high",
+      label: "Claude Opus 5.5 (High)",
+      efforts: [],
+    },
+  ],
+};
+/** One model list per CLI, shared by every tab (the backend caches too). */
+const cliModelCache = new Map<
+  "claude" | "codex" | "agy",
+  Promise<CliModel[]>
+>();
+function loadCliModels(agent: "claude" | "codex" | "agy", refresh = false) {
+  const cached = cliModelCache.get(agent);
+  if (cached && !refresh) return cached;
+  const next = cliModels({ agent, refresh }).catch(async () => {
+    cliModelCache.delete(agent);
+    if (agent === "claude") return fallbackModels.claude;
+    // Codex: at least the plain model ids.
+    try {
+      const ids = await modelsList(agent);
+      if (!ids.length) throw new Error("empty");
+      return ids.map((value): CliModel => ({
+        value,
+        label: value ? value : "Default",
+        efforts: [],
+      }));
+    } catch {
+      return fallbackModels[agent];
+    }
+  });
+  cliModelCache.set(agent, next);
+  return next;
+}
+const REFRESH_MODELS = "__levity_refresh_models__";
+const effortLabel = (effort: string) =>
+  effort === "xhigh"
+    ? "Extra high"
+    : effort.charAt(0).toUpperCase() + effort.slice(1);
+const elapsed = (ms: number) => {
+  const s = Math.floor(ms / 1000);
+  return s >= 60 ? `${Math.floor(s / 60)}m ${s % 60}s` : `${s}s`;
+};
+
+/** "Working…" plus an elapsed timer (from mount) and the latest status. */
+function WorkingLine({ label, status }: { label: string; status: string }) {
+  const [since] = useState(() => Date.now());
+  const [now, setNow] = useState(since);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+  return (
+    <div className="chat-working" role="status">
+      <span className="shimmer">{label}</span>
+      <span className="working-elapsed">
+        {elapsed(Math.max(0, now - since))}
+      </span>
+      {status && (
+        <span className="working-status" title={status}>
+          {status}
+        </span>
+      )}
+    </div>
+  );
+}
+const claudeModes: [string, string][] = [
+  ["manual", "Ask first"],
+  ["acceptEdits", "Accept edits"],
+  ["dontAsk", "Don't ask"],
+  ["plan", "Plan mode"],
+  ["auto", "Auto"],
+  ["bypassPermissions", "Bypass permissions"],
+];
+const codexSandboxes: [string, string][] = [
+  ["read-only", "Read only"],
+  ["workspace-write", "Workspace write"],
+  ["danger-full-access", "Full access"],
+];
+
+type Queued = { id: number; text: string; images: ImageAttachment[] };
+type Command = {
+  name: string;
+  detail: string;
+  /** Sent to the agent as plain text instead of run by Levity. */
+  passThrough?: boolean;
+};
+const localCommands: Command[] = [
+  { name: "clear", detail: "Start a new conversation in this tab" },
+  { name: "compact", detail: "Summarize the conversation to free context" },
+  { name: "model", detail: "Pick a model" },
+  { name: "think", detail: "Toggle thinking" },
+];
+const claudeCommands: Command[] = [
+  {
+    name: "compact",
+    detail: "Claude: compact the conversation",
+    passThrough: true,
+  },
+  { name: "clear", detail: "Claude: clear its context", passThrough: true },
+  {
+    name: "review",
+    detail: "Claude: review a pull request",
+    passThrough: true,
+  },
+  { name: "init", detail: "Claude: write a CLAUDE.md", passThrough: true },
+  { name: "model", detail: "Pick a model" },
+];
+const codexCommands: Command[] = [
+  { name: "clear", detail: "Start a new conversation in this tab" },
+  { name: "model", detail: "Pick a model" },
+];
+const agyCommands: Command[] = [
+  { name: "clear", detail: "Start a new conversation in this tab" },
+  {
+    name: "compact",
+    detail: "Antigravity: compact context",
+    passThrough: true,
+  },
+  { name: "model", detail: "Pick a model" },
+];
+const commandsFor: Record<ChatAgent, Command[]> = {
+  local: localCommands,
+  claude: claudeCommands,
+  codex: codexCommands,
+  agy: agyCommands,
+};
+
+/** File-writing tool calls, by any agent. */
+const writeTools =
+  /^(edit|write|multiedit|edit_file|write_file|file_change|write_to_file|replace_file_content|multi_replace_file_content)$/i;
+/** Workspace-relative paths this transcript wrote to successfully. */
+export function touchedFiles(items: UiItem[], root?: string) {
+  const out = new Set<string>();
+  for (const item of items) {
+    if (item.type !== "tool" || item.status !== "ok") continue;
+    if (!writeTools.test(item.name)) continue;
+    const a = (item.args ?? {}) as Record<string, unknown>;
+    const raw = a.file_path ?? a.path ?? a.Path ?? a.TargetFile;
+    if (typeof raw !== "string" || !raw) continue;
+    let path = raw;
+    if (root && path.startsWith(root + "/")) path = path.slice(root.length + 1);
+    path = path.replace(/^\.\//, "");
+    out.add(path);
+  }
+  return [...out].sort();
+}
+
+/** The @token or /command being typed at the caret, if any. */
+function activeToken(text: string, caret: number) {
+  const before = text.slice(0, caret);
+  const mention = /(^|\s)@([^\s@]*)$/.exec(before);
+  if (mention)
+    return {
+      kind: "mention" as const,
+      query: mention[2],
+      start: caret - mention[2].length - 1,
+    };
+  const line = before.slice(before.lastIndexOf("\n") + 1);
+  const command = /^\/([\w-]*)$/.exec(line);
+  if (command)
+    return {
+      kind: "command" as const,
+      query: command[1],
+      start: caret - command[1].length - 1,
+    };
+  return null;
+}
+
+/** A borderless select that reads as a toolbar chip. */
+function ChipSelect({
+  label,
+  value,
+  options,
+  onChange,
+  title,
+  selectRef,
+}: {
+  label: string;
+  value: string;
+  options: ([string, string] | [string, string, string | undefined])[];
+  onChange: (value: string) => void;
+  title?: string;
+  selectRef?: Ref<HTMLSelectElement>;
+}) {
+  const known = options.some(([v]) => v === value);
+  const shown = options.find(([v]) => v === value)?.[1] ?? value;
+  return (
+    <span className="chip-select">
+      <span className="chip-select-label" aria-hidden="true">
+        {shown}
+      </span>
+      <select
+        ref={selectRef}
+        aria-label={label}
+        title={title ?? label}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      >
+        {!known && <option value={value}>{value}</option>}
+        {options.map(([v, text, hint]) => (
+          <option key={v} value={v} title={hint}>
+            {text}
+          </option>
+        ))}
+      </select>
+    </span>
+  );
+}
+
+export function ChatPanel({
+  agent = "local",
+  visible,
+  folder,
+  resume,
+  onState,
+  onTitle,
+  onError,
+  onHistory,
+  onOpenSettings,
+  onOpenTerminal,
+  handleRef,
+  tabTitle,
+  onConversation,
+  onTouched,
+}: {
+  /** Shown in desktop notifications. */
+  tabTitle?: string;
+  /** The saved conversation id of this tab (null after /clear). */
+  onConversation?: (id: string | null) => void;
+  /** Files this chat has written to, relative to the folder. */
+  onTouched?: (paths: string[]) => void;
+  agent?: ChatAgent;
+  visible: boolean;
+  folder: Folder | null;
+  resume?: string;
+  onState: (state: ChatState) => void;
+  onTitle?: (title: string) => void;
+  onError: (error: string) => void;
+  onHistory: () => void;
+  onOpenSettings: () => void;
+  onOpenTerminal?: () => void;
+  handleRef: Ref<ChatHandle>;
+}) {
+  const [model, dispatch] = useReducer(reduce, { items: [], echo: null });
+  const [state, setState] = useState<ChatState>("idle");
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [config, setConfig] = useState<ChatConfig | null>(null);
+  const [catalog, setCatalog] = useState<Catalog>({
+    locals: null,
+    localsError: "",
+    others: {},
+  });
+  const runtime = useRuntime();
+  const [modelsLoading, setModelsLoading] = useState(false);
+  const [input, setInput] = useState("");
+  const [images, setImages] = useState<ImageAttachment[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const [lightbox, setLightbox] = useState<ImageAttachment | null>(null);
+  const [loadError, setLoadError] = useState("");
+  const [atBottom, setAtBottom] = useState(true);
+  const session = useRef<string | null>(null);
+  const starting = useRef<Promise<string> | null>(null);
+  const configRef = useRef<ChatConfig | null>(null);
+  configRef.current = config;
+  const stick = useRef(true);
+  const scroller = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const filePicker = useRef<HTMLInputElement>(null);
+  const callbacks = useRef({
+    onState,
+    onTitle,
+    onError,
+    onConversation,
+    tabTitle,
+  });
+  callbacks.current = { onState, onTitle, onError, onConversation, tabTitle };
+  const [queue, setQueue] = useState<Queued[]>([]);
+  const queueId = useRef(0);
+  const [context, setContext] = useState<{
+    tokens: number;
+    limit?: number;
+  } | null>(null);
+  const [caret, setCaret] = useState(0);
+  const [menuClosed, setMenuClosed] = useState(false);
+  const [menuIndex, setMenuIndex] = useState(0);
+  const [files, setFiles] = useState<Entry[] | null>(null);
+  const [editing, setEditing] = useState<number | null>(null);
+  const [modelRequest, setModelRequest] = useState(0);
+  const chipModel = useRef<HTMLSelectElement>(null);
+  /** Text of the answer being streamed, for notifications. */
+  const answer = useRef("");
+  const names = useRef(new Map<string, string>());
+  /** Latest `status` event text of the running turn. */
+  const [status, setStatus] = useState("");
+  const [cliList, setCliList] = useState<CliModel[] | null>(null);
+  const [cliLoading, setCliLoading] = useState(false);
+  // The agent of a resumed conversation wins over the tab's.
+  const kind: ChatAgent = config?.agent ?? agent;
+  const isLocal = kind === "local";
+
+  const notice = useCallback(
+    (level: "info" | "error", text: string) =>
+      dispatch({ type: "local_notice", level, text }),
+    [],
+  );
+
+  // Settings + (optionally) resumed conversation.
+  useEffect(() => {
+    let alive = true;
+    const load = async () => {
+      const s = await settingsGet();
+      if (!alive) return;
+      setSettings(s);
+      setConfig((current) => {
+        if (current) {
+          if (current.agent !== "local") return current;
+          return s.providers.some((p) => p.id === current.provider)
+            ? current
+            : { ...current, provider: s.defaultProvider, model: "" };
+        }
+        return agent === "local"
+          ? {
+              provider: s.defaultProvider || s.providers[0]?.id || "",
+              model: s.defaultModel,
+              tools: Boolean(folder),
+              approval: s.approval,
+              agent,
+              think: false,
+            }
+          : {
+              provider: agent,
+              model: "",
+              tools: true,
+              approval: s.approval,
+              agent,
+              think: false,
+              effort: "",
+              ...(agent === "claude"
+                ? { permissionMode: s.claudePermissionMode }
+                : agent === "agy"
+                  ? {
+                      permissionMode:
+                        (s.agyAutoApprove ?? true) ? "auto" : "manual",
+                    }
+                  : { sandbox: s.codexSandbox }),
+            };
+      });
+    };
+    void (async () => {
+      try {
+        if (resume) {
+          const conversation = await chatLoad(resume);
+          const loaded = normalizeConfig(conversation.config, agent);
+          const id = await chatStart(loaded, resume);
+          if (!alive) {
+            void chatClose(id).catch(() => {});
+            return;
+          }
+          session.current = id;
+          callbacks.current.onConversation?.(id);
+          setConfig(loaded);
+          dispatch({ type: "reset", items: conversation.items });
+          callbacks.current.onTitle?.(conversation.title);
+        }
+        await load();
+      } catch (e) {
+        if (alive) setLoadError(String(e instanceof Error ? e.message : e));
+      }
+    })();
+    const reload = () => void load().catch(() => {});
+    window.addEventListener(SETTINGS_SAVED, reload);
+    return () => {
+      alive = false;
+      window.removeEventListener(SETTINGS_SAVED, reload);
+    };
+  }, []);
+
+  // Live events.
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void onChatEvent(({ session: id, event }) => {
+      if (id !== session.current) return;
+      if (event.type === "status") {
+        setStatus(event.text);
+        return;
+      }
+      if (
+        event.type === "delta" ||
+        event.type === "thinking" ||
+        event.type === "tool_call" ||
+        event.type === "assistant_start" ||
+        event.type === "turn_end"
+      )
+        setStatus("");
+      dispatch({ type: "event", event });
+      if (event.type === "state") setState(event.state);
+      if (event.type === "assistant_start") answer.current = "";
+      if (event.type === "delta") answer.current += event.text;
+      if (event.type === "tool_call" || event.type === "approval")
+        names.current.set(event.callId, event.name);
+      const away = () => !document.hasFocus();
+      const title = () => callbacks.current.tabTitle || "Levity";
+      if (event.type === "approval" && away())
+        void notify(
+          title(),
+          `Needs approval: ${toolLabel(event.name)}${event.summary ? ` ${event.summary}` : ""}`.slice(
+            0,
+            120,
+          ),
+        ).catch(() => {});
+      if (event.type === "turn_end") {
+        setState((s) => (s === "working" || s === "waiting" ? "idle" : s));
+        if (event.contextTokens !== undefined)
+          setContext({
+            tokens: event.contextTokens,
+            limit: event.contextLimit,
+          });
+        if (away()) {
+          const text = answer.current.replace(/\s+/g, " ").trim();
+          void notify(
+            title(),
+            text ? (text.length > 80 ? `${text.slice(0, 79)}…` : text) : "Done",
+          ).catch(() => {});
+        }
+      }
+    })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
+    callbacks.current.onState(state);
+  }, [state]);
+
+  // Close the session when the panel goes away; the conversation stays saved.
+  useEffect(
+    () => () => {
+      if (session.current) void chatClose(session.current).catch(() => {});
+    },
+    [],
+  );
+
+  const provider = isLocal
+    ? settings?.providers.find((p) => p.id === config?.provider)
+    : undefined;
+  const managed = provider?.kind === "managed";
+  const providers = settings?.providers;
+  const loadModels = useCallback(() => {
+    if (!providers) return;
+    if (!isLocal) return;
+    setModelsLoading(true);
+    const locals = localModels().then(
+      (list) => ({ list, error: "" }),
+      (e) => ({
+        list: [] as Awaited<ReturnType<typeof localModels>>,
+        error: String(e instanceof Error ? e.message : e),
+      }),
+    );
+    const others = Promise.all(
+      providers
+        .filter((p) => p.kind !== "managed")
+        .map((p) =>
+          modelsList(p.id).then(
+            (models) => [p.id, { models }] as const,
+            (e) =>
+              [
+                p.id,
+                {
+                  models: [] as string[],
+                  error: String(e instanceof Error ? e.message : e),
+                },
+              ] as const,
+          ),
+        ),
+    );
+    void Promise.all([locals, others]).then(([l, o]) => {
+      setCatalog({
+        locals: l.list,
+        localsError: l.error,
+        others: Object.fromEntries(o),
+      });
+      setModelsLoading(false);
+    });
+  }, [providers, isLocal, kind]);
+  useEffect(() => loadModels(), [loadModels]);
+  const loadCli = useCallback(
+    (refresh = false) => {
+      if (kind === "local") return;
+      setCliLoading(true);
+      void loadCliModels(kind, refresh).then((list) => {
+        setCliList(list);
+        setCliLoading(false);
+      });
+    },
+    [kind],
+  );
+  useEffect(() => loadCli(), [loadCli]);
+  const models = !isLocal
+    ? []
+    : managed
+      ? (catalog.locals ?? []).map((m) => m.path)
+      : (catalog.others[config?.provider ?? ""]?.models ?? []);
+  const modelsError = !isLocal
+    ? ""
+    : managed
+      ? catalog.localsError
+      : (catalog.others[config?.provider ?? ""]?.error ?? "");
+  const localModel = managed
+    ? catalog.locals?.find((m) => m.path === config?.model)
+    : undefined;
+  const visionWarning =
+    localModel && localModel.vision === false
+      ? `${localModel.name} can't see images (no mmproj projector next to it). Pick a vision model to send images.`
+      : undefined;
+
+  const updateConfig = useCallback(
+    (change: Partial<ChatConfig>) => {
+      const current = configRef.current;
+      if (!current) return;
+      const next = { ...current, ...change };
+      configRef.current = next;
+      setConfig(next);
+      if (session.current)
+        void chatUpdate(session.current, next).catch((e) =>
+          notice("error", String(e)),
+        );
+    },
+    [notice],
+  );
+  const cliOptions = cliList ?? (kind === "local" ? [] : fallbackModels[kind]);
+  const selectedCli = cliOptions.find((m) => m.value === (config?.model ?? ""));
+  const efforts = selectedCli?.efforts ?? [];
+  // Drop an effort the chosen model doesn't support (once the list is known).
+  useEffect(() => {
+    if (!cliList || !selectedCli || !config?.effort) return;
+    if (!efforts.includes(config.effort)) updateConfig({ effort: "" });
+  }, [cliList, config?.model, config?.effort]);
+  // Pick a model when none is chosen yet. Selecting does not load anything.
+  useEffect(() => {
+    if (isLocal && config && !config.model && models.length)
+      updateConfig({
+        model:
+          managed && runtime.model && models.includes(runtime.model)
+            ? runtime.model
+            : models[0],
+      });
+  }, [models, config?.model]);
+
+  const saveSettings = async (change: Partial<Settings>) => {
+    try {
+      const next = { ...(await settingsGet()), ...change };
+      await settingsSet(next);
+      setSettings(next);
+      return next;
+    } catch (e) {
+      notice("error", String(e instanceof Error ? e.message : e));
+      return null;
+    }
+  };
+
+  const pickModel = async (target: Provider, model: string) => {
+    updateConfig({ provider: target.id, model });
+    if (target.kind === "managed")
+      void runtimeLoad(model).catch((e) =>
+        notice("error", String(e instanceof Error ? e.message : e)),
+      );
+    // Remember the choice so new tabs start with it.
+    await saveSettings({ defaultProvider: target.id, defaultModel: model });
+  };
+
+  const ensureSession = async () => {
+    if (session.current) return session.current;
+    if (!starting.current)
+      starting.current = chatStart(configRef.current!).then((id) => {
+        session.current = id;
+        callbacks.current.onConversation?.(id);
+        return id;
+      });
+    try {
+      return await starting.current;
+    } finally {
+      starting.current = null;
+    }
+  };
+
+  const busy = state === "working" || state === "waiting";
+  useEffect(() => {
+    if (!busy) setStatus("");
+  }, [busy]);
+  const send = async (raw: string, attached: ImageAttachment[] = []) => {
+    const text = raw.trim();
+    const current = configRef.current;
+    if ((!text && !attached.length) || !current) return;
+    if (current.agent === "local" && !current.model) {
+      notice(
+        "error",
+        modelsError
+          ? "No model available. Start your model server first (see above)."
+          : managed
+            ? "No model found. Put a .gguf file in ~/models or add a folder in Settings."
+            : "Pick a model first.",
+      );
+      return;
+    }
+    dispatch({
+      type: "local_user",
+      text,
+      images: attached.length ? attached : undefined,
+    });
+    stick.current = true;
+    setState("working");
+    try {
+      const id = await ensureSession();
+      await chatSend(id, text, attached, folder?.path);
+    } catch (e) {
+      setState("error");
+      notice("error", String(e instanceof Error ? e.message : e));
+    }
+  };
+  const sendRef = useRef(send);
+  sendRef.current = send;
+  const busyRef = useRef(busy);
+  busyRef.current = busy;
+
+  const focus = () => requestAnimationFrame(() => composer.current?.focus());
+  useImperativeHandle(
+    handleRef,
+    () => ({
+      insert: (text) => {
+        setInput((prev) =>
+          prev && !/\s$/.test(prev) ? `${prev} ${text}` : prev + text,
+        );
+        focus();
+      },
+      send: (text) => {
+        if (busyRef.current) enqueueRef.current(text, []);
+        else void sendRef.current(text);
+      },
+      focus,
+    }),
+    [],
+  );
+
+  const attach = async (files: File[]) => {
+    if (!files.length) return;
+    const results = await Promise.allSettled(files.map(toAttachment));
+    const ok = results.flatMap((r) =>
+      r.status === "fulfilled" ? [r.value] : [],
+    );
+    if (ok.length) setImages((prev) => [...prev, ...ok].slice(0, 12));
+    for (const r of results)
+      if (r.status === "rejected")
+        notice(
+          "error",
+          String(r.reason instanceof Error ? r.reason.message : r.reason),
+        );
+    focus();
+  };
+
+  const stop = () => {
+    if (session.current) void chatStop(session.current).catch(() => {});
+  };
+  const approve = useCallback((callId: string, allow: boolean) => {
+    if (!session.current) return;
+    dispatch({
+      type: "local_tool",
+      callId,
+      status: allow ? "running" : "denied",
+    });
+    void chatApprove(session.current, callId, allow).catch((e) =>
+      notice("error", String(e)),
+    );
+  }, []);
+
+  // Message queue: Enter while working queues; sent one by one when idle.
+  const enqueue = (
+    text: string,
+    attached: ImageAttachment[],
+    first = false,
+  ) => {
+    if (!text.trim() && !attached.length) return;
+    const item = { id: ++queueId.current, text, images: attached };
+    setQueue((q) => (first ? [item, ...q] : [...q, item]));
+  };
+  const enqueueRef = useRef(enqueue);
+  enqueueRef.current = enqueue;
+  useEffect(() => {
+    if (state !== "idle" || !queue.length) return;
+    const [next, ...rest] = queue;
+    setQueue(rest);
+    void send(next.text, next.images);
+  }, [state, queue]);
+
+  /** Index of a UI item in the saved transcript (skips UI-only rows). */
+  const savedIndex = (at: number) =>
+    model.items.slice(0, at).filter((i) => i.type !== "turn" && !i.local)
+      .length;
+  const lastUser = (() => {
+    for (let i = model.items.length - 1; i >= 0; i--)
+      if (model.items[i].type === "user") return i;
+    return -1;
+  })();
+  /** Drop the transcript from the user message at `at` on, then send. */
+  const resend = async (
+    at: number,
+    text: string,
+    attached: ImageAttachment[],
+  ) => {
+    const id = session.current;
+    if (!id) return;
+    try {
+      await chatRewind(id, savedIndex(at));
+    } catch (e) {
+      notice("error", String(e instanceof Error ? e.message : e));
+      return;
+    }
+    dispatch({ type: "truncate", at });
+    await send(text, attached);
+  };
+  const canRewind = isLocal && !busy && Boolean(session.current);
+  const startEdit = () => {
+    const item = model.items[lastUser];
+    if (item?.type !== "user") return;
+    setEditing(lastUser);
+    setInput(item.text);
+    setImages(item.images ?? []);
+    focus();
+  };
+  const retry = () => {
+    const item = model.items[lastUser];
+    if (item?.type !== "user") return;
+    void resend(lastUser, item.text, item.images ?? []);
+  };
+
+  const compact = async () => {
+    if (!session.current) {
+      notice("info", "Nothing to compact yet.");
+      return;
+    }
+    try {
+      await chatCompact(session.current, folder?.path);
+    } catch (e) {
+      notice("error", String(e instanceof Error ? e.message : e));
+    }
+  };
+  /** /clear: a fresh conversation in this tab. */
+  const clearConversation = () => {
+    if (busy) stop();
+    if (session.current) void chatClose(session.current).catch(() => {});
+    session.current = null;
+    dispatch({ type: "reset", items: [] });
+    setQueue([]);
+    setContext(null);
+    setEditing(null);
+    setState("idle");
+    callbacks.current.onConversation?.(null);
+  };
+  const openModelPicker = () => {
+    if (isLocal) {
+      setModelRequest((n) => n + 1);
+      return;
+    }
+    const select = chipModel.current as
+      (HTMLSelectElement & { showPicker?: () => void }) | null;
+    select?.focus();
+    try {
+      select?.showPicker?.();
+    } catch {
+      /* not supported here; focus is enough */
+    }
+  };
+
+  // @-file and /command autocomplete.
+  const token = menuClosed ? null : activeToken(input, caret);
+  const mentionOpen = token?.kind === "mention" && Boolean(folder);
+  useEffect(() => {
+    if (!mentionOpen || !folder) return;
+    let alive = true;
+    folderFiles(folder.path).then(
+      (list) => alive && setFiles(list),
+      () => alive && setFiles([]),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [mentionOpen, folder?.path]);
+  const commands = commandsFor[kind];
+  const menu: { title: string; empty: string; items: MenuItem[] } | null =
+    !token
+      ? null
+      : token.kind === "mention"
+        ? mentionOpen
+          ? {
+              title: "Files",
+              empty: files ? "No matching files" : "Loading files…",
+              items: fuzzyFilter(files ?? [], token.query, (f) => f.path).map(
+                (f) => ({
+                  key: f.path,
+                  label: f.name,
+                  detail: f.path.includes("/")
+                    ? f.path.slice(0, f.path.lastIndexOf("/"))
+                    : undefined,
+                  icon: <FileIcon size={13} />,
+                }),
+              ),
+            }
+          : null
+        : (() => {
+            const items = commands
+              .filter((c) => c.name.startsWith(token.query.toLowerCase()))
+              .map((c) => ({
+                key: c.name,
+                label: `/${c.name}`,
+                detail: c.detail,
+              }));
+            return items.length
+              ? { title: "Commands", empty: "", items }
+              : null;
+          })();
+  const menuKey = token ? `${token.kind}:${token.query}` : "";
+  useEffect(() => setMenuIndex(0), [menuKey]);
+  const replaceToken = (text: string) => {
+    if (!token) return;
+    const next = input.slice(0, token.start) + text + input.slice(caret);
+    const at = token.start + text.length;
+    setInput(next);
+    setCaret(at);
+    requestAnimationFrame(() => {
+      composer.current?.focus();
+      composer.current?.setSelectionRange(at, at);
+    });
+  };
+  const pick = (item: MenuItem, complete = false) => {
+    if (!token) return;
+    if (token.kind === "mention") {
+      replaceToken(`@${item.key} `);
+      return;
+    }
+    const command = commands.find((c) => c.name === item.key);
+    if (!command) return;
+    if (complete) {
+      replaceToken(`/${command.name} `);
+      return;
+    }
+    if (command.passThrough) {
+      const rest = (input.slice(0, token.start) + input.slice(caret)).trim();
+      if (rest) {
+        replaceToken(`/${command.name} `);
+        return;
+      }
+      setInput("");
+      if (busy) enqueue(`/${command.name}`, []);
+      else void send(`/${command.name}`);
+      return;
+    }
+    replaceToken("");
+    if (command.name === "clear") clearConversation();
+    if (command.name === "compact") void compact();
+    if (command.name === "model") openModelPicker();
+    if (command.name === "think" && config)
+      updateConfig({ think: !config.think });
+  };
+
+  /** Composer submit: send, queue while working, or resend an edit. */
+  const submit = (now = false) => {
+    if (!canSend) return;
+    const text = input;
+    const attached = images;
+    setInput("");
+    setImages([]);
+    if (editing !== null && !busy) {
+      const at = editing;
+      setEditing(null);
+      void resend(at, text, attached);
+      return;
+    }
+    if (busy) {
+      enqueue(text, attached, now);
+      if (now) stop();
+      return;
+    }
+    void send(text, attached);
+  };
+
+  // Files this chat wrote to, for the Changes panel.
+  const touched = touchedFiles(model.items, folder?.path).join("\n");
+  const onTouchedRef = useRef(onTouched);
+  onTouchedRef.current = onTouched;
+  useEffect(() => {
+    onTouchedRef.current?.(touched ? touched.split("\n") : []);
+  }, [touched]);
+
+  // Auto-grow composer.
+  useEffect(() => {
+    const el = composer.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 260)}px`;
+  }, [input]);
+  useEffect(() => {
+    if (visible) focus();
+  }, [visible]);
+
+  // Auto-scroll unless the user scrolled up.
+  useEffect(() => {
+    const el = scroller.current;
+    if (el && stick.current) el.scrollTop = el.scrollHeight;
+  }, [model.items, visible, busy]);
+  const onScroll = () => {
+    const el = scroller.current;
+    if (!el) return;
+    const near = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+    stick.current = near;
+    setAtBottom(near);
+  };
+
+  const serverHint = (() => {
+    if (!isLocal || modelsLoading) return null;
+    if (managed) {
+      if (catalog.locals === null || catalog.locals.length) return null;
+      return (
+        <>
+          {catalog.localsError ? `${catalog.localsError} ` : ""}No models found
+          in{" "}
+          {settings?.modelDirs.map((d, i) => (
+            <span key={d}>
+              {i ? ", " : ""}
+              <code>{d}</code>
+            </span>
+          ))}
+          . Put a <code>.gguf</code> file in <code>~/models</code> or add a
+          folder in{" "}
+          <button type="button" className="link" onClick={onOpenSettings}>
+            Settings
+          </button>
+          .
+        </>
+      );
+    }
+    if (!provider) return null;
+    if (!modelsError && models.length) return null;
+    if (modelsError) {
+      return provider.kind === "ollama" ? (
+        <>
+          Can&apos;t reach Ollama at <code>{provider.baseUrl}</code>. Start it
+          with <code>ollama serve</code>, then pull a model:{" "}
+          <code>ollama pull qwen3-coder</code>.
+        </>
+      ) : (
+        <>
+          Can&apos;t reach {provider.name} at <code>{provider.baseUrl}</code>.
+          Start the server and load a model, or check the base URL and API key
+          in Settings.
+        </>
+      );
+    }
+    return provider.kind === "ollama" ? (
+      <>
+        No models installed. Run <code>ollama pull qwen3-coder</code>.
+      </>
+    ) : (
+      <>The server returned no models. Load one in {provider.name}.</>
+    );
+  })();
+
+  // Consecutive tool calls render as one tight group.
+  const rendered: ReactNode[] = [];
+  let group: ReactNode[] = [];
+  // The "work" of a turn: narration plus tool calls, before the answer.
+  let work: {
+    nodes: ReactNode[];
+    tools: ToolItem[];
+    start: number;
+    turn: number;
+  } | null = null;
+  const turnMs = new Map<number, number>();
+  const lastTool = new Map<number, number>();
+  const flush = () => {
+    if (!group.length) return;
+    const el = (
+      <div className="tool-group" key={`g${rendered.length}`}>
+        {group}
+      </div>
+    );
+    group = [];
+    if (work) work.nodes.push(el);
+    else rendered.push(el);
+  };
+  const endWork = () => {
+    flush();
+    if (!work) return;
+    const w = work;
+    work = null;
+    if (!w.tools.length) {
+      rendered.push(...w.nodes);
+      return;
+    }
+    rendered.push(
+      <Work
+        key={`w${w.start}`}
+        steps={w.tools.length}
+        running={
+          busy && w.turn === lastUser && turnMs.get(w.turn) === undefined
+        }
+        ms={turnMs.get(w.turn)}
+        force={w.tools.some(
+          (t) => t.status === "pending" || t.status === "running",
+        )}
+      >
+        {w.nodes}
+      </Work>,
+    );
+  };
+  // Calls made inside a subagent render inside its block, not at top level.
+  const callIds = new Set<string>();
+  const nested = new Map<string, ToolItem[]>();
+  for (const item of model.items)
+    if (item.type === "tool") callIds.add(item.callId);
+  for (const item of model.items)
+    if (item.type === "tool" && item.parent && callIds.has(item.parent))
+      nested.set(item.parent, [...(nested.get(item.parent) ?? []), item]);
+  let lastAssistant = -1;
+  for (let i = model.items.length - 1; i > lastUser; i--)
+    if (model.items[i].type === "assistant") {
+      lastAssistant = i;
+      break;
+    }
+  // Per turn: the answer is the last assistant text with no tool call after
+  // it. Everything before it is progress, shown as the work section.
+  const answerAt = new Map<number, number>();
+  {
+    let start = 0;
+    lastTool.set(0, -1);
+    const closeTurn = (end: number) => {
+      let sawTool = false;
+      for (let i = end - 1; i >= start; i--) {
+        const it = model.items[i];
+        if (it.type === "turn" && it.ms !== undefined) turnMs.set(start, it.ms);
+        if (it.type === "tool") {
+          if (!sawTool) lastTool.set(start, i);
+          sawTool = true;
+        } else if (
+          it.type === "assistant" &&
+          it.text &&
+          !sawTool &&
+          !answerAt.has(start)
+        )
+          answerAt.set(start, i);
+      }
+      if (!answerAt.has(start)) answerAt.set(start, -1);
+    };
+    model.items.forEach((item, i) => {
+      if (item.type !== "user") return;
+      if (i > 0) closeTurn(i);
+      start = i;
+      lastTool.set(i, -1);
+    });
+    closeTurn(model.items.length);
+  }
+  let turnStartAt = 0;
+  model.items.forEach((item, i) => {
+    if (item.type === "user") {
+      endWork();
+      turnStartAt = i;
+    }
+    if (item.type === "tool" && item.parent && callIds.has(item.parent)) return;
+    const answer = answerAt.get(turnStartAt) ?? -1;
+    const key =
+      item.type === "assistant"
+        ? `a${item.id}-${i}`
+        : item.type === "tool"
+          ? `t${item.callId}`
+          : `${item.type}${i}`;
+    const inWork =
+      (item.type === "tool" || item.type === "assistant") &&
+      (answer < 0 || i < answer);
+    const toolFollows = i < (lastTool.get(turnStartAt) ?? -1);
+    const node =
+      item.type === "tool" &&
+      (isSubagentCall(item) || nested.has(item.callId)) ? (
+        <SubagentRow
+          key={key}
+          item={item}
+          calls={nested.get(item.callId) ?? []}
+          root={folder?.path}
+          onApprove={approve}
+        />
+      ) : (
+        <Message
+          key={key}
+          item={item}
+          root={folder?.path}
+          onApprove={approve}
+          onImage={setLightbox}
+          onEdit={canRewind && i === lastUser ? startEdit : undefined}
+          onRetry={canRewind && i === lastAssistant ? retry : undefined}
+          progress={inWork && item.type === "assistant" && toolFollows}
+        />
+      );
+    if (inWork) {
+      if (!work) work = { nodes: [], tools: [], start: i, turn: turnStartAt };
+      if (item.type === "tool") {
+        group.push(node);
+        work.tools.push(item);
+      } else {
+        flush();
+        work.nodes.push(node);
+      }
+      return;
+    }
+    endWork();
+    rendered.push(node);
+  });
+  // A turn still going keeps its work open.
+  endWork();
+
+  const title =
+    kind === "claude"
+      ? "Claude Code"
+      : kind === "codex"
+        ? "Codex"
+        : kind === "agy"
+          ? "Antigravity"
+          : config?.tools === false
+            ? "Local chat"
+            : "Local agent";
+  const empty = model.items.length === 0;
+  const canSend = Boolean(config) && (input.trim() || images.length);
+  const working =
+    state === "waiting"
+      ? "Waiting for approval"
+      : managed && runtime.state === "loading"
+        ? "Loading model…"
+        : "Working…";
+
+  return (
+    <div
+      className={`chat-panel ${dragging ? "dragging" : ""}`}
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && busy) {
+          e.stopPropagation();
+          stop();
+        }
+      }}
+      onDragOver={(e) => {
+        if (!Array.from(e.dataTransfer.types).includes("Files")) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+        if (!dragging) setDragging(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null))
+          setDragging(false);
+      }}
+      onDrop={(e) => {
+        if (!Array.from(e.dataTransfer.types).includes("Files")) return;
+        e.preventDefault();
+        setDragging(false);
+        void attach(imageFiles(e.dataTransfer));
+      }}
+    >
+      <div className="chat-head">
+        <span className="chat-head-title">
+          <span className={`agent-dot ${kind}`} />
+          <b>{title}</b>
+          {folder && <span className="chat-head-folder">{folder.name}</span>}
+        </span>
+        <span className="chat-head-actions">
+          {!isLocal && onOpenTerminal && (
+            <button
+              className="head-button"
+              title={`Open the interactive ${title} CLI in a terminal tab`}
+              onClick={onOpenTerminal}
+            >
+              <TerminalSquare size={13} />
+              Open in terminal
+            </button>
+          )}
+          <button
+            className="head-button icon"
+            title="Chat history"
+            aria-label="Chat history"
+            onClick={onHistory}
+          >
+            <History size={14} />
+          </button>
+        </span>
+      </div>
+      {loadError && <div className="chat-banner error">{loadError}</div>}
+      {managed && runtime.state === "error" && (
+        <div className="chat-banner error" role="alert">
+          <TriangleAlert size={13} />
+          <details>
+            <summary>
+              Model failed to load. {(runtime.error ?? "").split("\n")[0]}
+            </summary>
+            <pre>{runtime.error}</pre>
+          </details>
+        </div>
+      )}
+      {serverHint && !loadError && (
+        <div className="chat-banner" role="status">
+          <TriangleAlert size={13} />
+          <span>{serverHint}</span>
+        </div>
+      )}
+      <div className="chat-scroll" ref={scroller} onScroll={onScroll}>
+        <div className="chat-column">
+          {empty ? (
+            <div className="chat-empty">
+              <span className={`chat-empty-mark ${kind}`} />
+              <h2>{title}</h2>
+              <p>
+                {kind === "claude"
+                  ? `Runs the claude CLI on your subscription${folder ? ` in ${folder.name}` : ""}.`
+                  : kind === "codex"
+                    ? `Runs the codex CLI on your ChatGPT plan${folder ? ` in ${folder.name}` : ""}.`
+                    : kind === "agy"
+                      ? `Runs the Antigravity (agy) CLI${folder ? ` in ${folder.name}` : ""}.`
+                      : config?.tools
+                        ? folder
+                          ? `Reads, edits and runs commands in ${folder.name}.`
+                          : "No folder is open, so tools run in your home directory."
+                        : "A plain conversation with your model. Tools are off."}
+              </p>
+              <p className="muted">
+                Enter to send · Shift+Enter for a new line · Esc to stop · @ to
+                mention a file · / for commands · paste or drop images
+              </p>
+            </div>
+          ) : (
+            rendered
+          )}
+          {busy && !empty && <WorkingLine label={working} status={status} />}
+        </div>
+        {!atBottom && (
+          <button
+            className="jump-latest"
+            onClick={() => {
+              stick.current = true;
+              const el = scroller.current;
+              if (el) el.scrollTop = el.scrollHeight;
+              setAtBottom(true);
+            }}
+          >
+            <ArrowDown size={12} />
+            Latest
+          </button>
+        )}
+      </div>
+      {queue.length > 0 && (
+        <div className="composer-queue" aria-label="Queued messages">
+          <Clock size={11} className="composer-queue-icon" />
+          {queue.map((q) => (
+            <span className="queue-chip" key={q.id} title={q.text}>
+              <span className="queue-chip-text">
+                {q.text || `${q.images.length} image(s)`}
+              </span>
+              <button
+                type="button"
+                aria-label={`Remove queued message ${q.text}`}
+                title="Remove from queue"
+                onClick={() =>
+                  setQueue((items) => items.filter((x) => x.id !== q.id))
+                }
+              >
+                <X size={10} />
+              </button>
+            </span>
+          ))}
+          <span className="composer-queue-hint">
+            sends when the agent is done
+          </span>
+        </div>
+      )}
+      <form
+        className="composer"
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+      >
+        {menu && (
+          <ComposerMenu
+            title={menu.title}
+            items={menu.items}
+            index={Math.min(menuIndex, Math.max(0, menu.items.length - 1))}
+            empty={menu.empty}
+            onHover={setMenuIndex}
+            onPick={(item) => pick(item)}
+          />
+        )}
+        {editing !== null && (
+          <div className="composer-editing">
+            <Pencil size={11} />
+            Editing your last message. Sending replaces it and what followed.
+            <button
+              type="button"
+              className="link"
+              onClick={() => {
+                setEditing(null);
+                setInput("");
+                setImages([]);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+        {images.length > 0 && (
+          <div className="composer-attachments">
+            <Thumbs
+              images={images}
+              warn={visionWarning}
+              onOpen={setLightbox}
+              onRemove={(i) =>
+                setImages((prev) => prev.filter((_, j) => j !== i))
+              }
+            />
+            {visionWarning && (
+              <span className="vision-warning">
+                <TriangleAlert size={11} />
+                This model may not see images
+              </span>
+            )}
+          </div>
+        )}
+        <textarea
+          ref={composer}
+          aria-label="Message"
+          rows={1}
+          disabled={!config}
+          placeholder={
+            busy
+              ? "Working… Enter queues, ⌘Enter stops and sends now"
+              : kind === "claude"
+                ? "Ask Claude to build, fix or explain…"
+                : kind === "codex"
+                  ? "Ask Codex to do something…"
+                  : kind === "agy"
+                    ? "Ask Antigravity to build, refactor or explain…"
+                    : config?.tools
+                      ? "Ask the agent to do something…"
+                      : "Message your model…"
+          }
+          value={input}
+          onChange={(e) => {
+            setInput(e.target.value);
+            setCaret(e.target.selectionStart ?? e.target.value.length);
+            setMenuClosed(false);
+          }}
+          onSelect={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
+          onPaste={(e) => {
+            const files = imageFiles(e.clipboardData);
+            if (files.length) {
+              e.preventDefault();
+              void attach(files);
+            }
+          }}
+          onKeyDown={(e) => {
+            if (e.nativeEvent.isComposing) return;
+            if (menu) {
+              const count = menu.items.length;
+              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                e.preventDefault();
+                if (count)
+                  setMenuIndex(
+                    (i) =>
+                      (Math.min(i, count - 1) +
+                        (e.key === "ArrowDown" ? 1 : count - 1)) %
+                      count,
+                  );
+                return;
+              }
+              if (e.key === "Escape") {
+                e.preventDefault();
+                e.stopPropagation();
+                setMenuClosed(true);
+                return;
+              }
+              if (
+                count &&
+                (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey))
+              ) {
+                e.preventDefault();
+                pick(
+                  menu.items[Math.min(menuIndex, count - 1)],
+                  e.key === "Tab",
+                );
+                return;
+              }
+            }
+            if (e.key === "Escape" && editing !== null && !busy) {
+              e.preventDefault();
+              e.stopPropagation();
+              setEditing(null);
+              setInput("");
+              setImages([]);
+              return;
+            }
+            if (e.key === "Enter" && !e.shiftKey) {
+              e.preventDefault();
+              submit(busy && (e.metaKey || e.ctrlKey));
+            }
+          }}
+        />
+        <div className="composer-tools">
+          <button
+            type="button"
+            className={`tool-button ${visionWarning ? "warn" : ""}`}
+            aria-label="Attach images"
+            title={visionWarning ?? "Attach images (or paste / drop them)"}
+            onClick={() => filePicker.current?.click()}
+          >
+            <Paperclip size={14} />
+          </button>
+          <input
+            ref={filePicker}
+            type="file"
+            accept="image/*"
+            multiple
+            hidden
+            aria-label="Image files"
+            onChange={(e) => {
+              void attach(Array.from(e.target.files ?? []));
+              e.target.value = "";
+            }}
+          />
+          {settings && config && (
+            <>
+              {isLocal ? (
+                <ModelPicker
+                  openRequest={modelRequest}
+                  providers={settings.providers}
+                  provider={provider}
+                  model={config.model}
+                  catalog={catalog}
+                  runtime={runtime}
+                  loading={modelsLoading}
+                  onPick={(p, m) => void pickModel(p, m)}
+                  onRefresh={() => loadModels()}
+                  onEject={() =>
+                    void runtimeStop().catch((e) => notice("error", String(e)))
+                  }
+                />
+              ) : (
+                <>
+                  <ChipSelect
+                    selectRef={chipModel}
+                    label={
+                      kind === "claude"
+                        ? "Claude model"
+                        : kind === "agy"
+                          ? "Antigravity model"
+                          : "Codex model"
+                    }
+                    title={
+                      kind === "claude"
+                        ? "Claude model (switches right away, even mid-turn)"
+                        : "Codex model (applies to the next turn)"
+                    }
+                    value={config.model}
+                    options={[
+                      ...cliOptions.map(
+                        (m): [string, string, string | undefined] => [
+                          m.value,
+                          m.label,
+                          m.description,
+                        ],
+                      ),
+                      [
+                        REFRESH_MODELS,
+                        cliLoading ? "Refreshing models…" : "Refresh models",
+                      ],
+                    ]}
+                    onChange={(m) => {
+                      if (m === REFRESH_MODELS) {
+                        loadCli(true);
+                        return;
+                      }
+                      const next = cliOptions.find((o) => o.value === m);
+                      const effort = config.effort ?? "";
+                      updateConfig({
+                        model: m,
+                        ...(effort && !next?.efforts.includes(effort)
+                          ? { effort: "" }
+                          : {}),
+                      });
+                    }}
+                  />
+                  {efforts.length > 0 && (
+                    <ChipSelect
+                      label="Effort"
+                      title={
+                        kind === "claude"
+                          ? "Reasoning effort (restarts Claude with --resume at the next turn)"
+                          : "Reasoning effort (applies to the next turn)"
+                      }
+                      value={config.effort ?? ""}
+                      options={[
+                        [
+                          "",
+                          selectedCli?.defaultEffort
+                            ? `Default effort (${effortLabel(selectedCli.defaultEffort).toLowerCase()})`
+                            : "Default effort",
+                        ],
+                        ...efforts.map((e): [string, string] => [
+                          e,
+                          `${effortLabel(e)} effort`,
+                        ]),
+                      ]}
+                      onChange={(v) => updateConfig({ effort: v })}
+                    />
+                  )}
+                </>
+              )}
+              {isLocal ? (
+                <>
+                  <div className="segmented" role="group" aria-label="Mode">
+                    <button
+                      type="button"
+                      className={config.tools ? "on" : ""}
+                      aria-pressed={config.tools}
+                      title="Agent: the model can read, edit and run commands in the open folder"
+                      onClick={() => updateConfig({ tools: true })}
+                    >
+                      Agent
+                    </button>
+                    <button
+                      type="button"
+                      className={!config.tools ? "on" : ""}
+                      aria-pressed={!config.tools}
+                      title="Chat: plain conversation, tools off"
+                      onClick={() => updateConfig({ tools: false })}
+                    >
+                      Chat
+                    </button>
+                  </div>
+                  {config.tools && (
+                    <ChipSelect
+                      label="Approval mode"
+                      value={config.approval}
+                      options={(Object.keys(approvalLabels) as Approval[]).map(
+                        (a) => [a, approvalLabels[a]],
+                      )}
+                      onChange={(v) =>
+                        updateConfig({ approval: v as Approval })
+                      }
+                    />
+                  )}
+                  <button
+                    type="button"
+                    className={`chip-toggle ${config.think ? "on" : ""}`}
+                    aria-pressed={config.think}
+                    title={
+                      config.think
+                        ? "Thinking on: the model reasons before answering"
+                        : "Thinking off: faster answers"
+                    }
+                    onClick={() => updateConfig({ think: !config.think })}
+                  >
+                    <Brain size={13} />
+                    Think
+                  </button>
+                </>
+              ) : kind === "claude" ? (
+                <ChipSelect
+                  label="Permission mode"
+                  title="Claude permission mode for this tab (switches right away, even mid-turn)"
+                  value={config.permissionMode || settings.claudePermissionMode}
+                  options={claudeModes}
+                  onChange={(v) => updateConfig({ permissionMode: v })}
+                />
+              ) : kind === "agy" ? (
+                <ChipSelect
+                  label="Antigravity approval"
+                  title="Antigravity tool approval mode for this tab"
+                  value={
+                    config.permissionMode ||
+                    ((settings.agyAutoApprove ?? true) ? "auto" : "manual")
+                  }
+                  options={[
+                    ["auto", "Auto-approve"],
+                    ["manual", "CLI default"],
+                  ]}
+                  onChange={(v) => updateConfig({ permissionMode: v })}
+                />
+              ) : (
+                <ChipSelect
+                  label="Sandbox"
+                  title="Codex sandbox for this tab (applies to the next turn)"
+                  value={config.sandbox || settings.codexSandbox}
+                  options={codexSandboxes}
+                  onChange={(v) => updateConfig({ sandbox: v })}
+                />
+              )}
+            </>
+          )}
+          <span className="composer-spacer" />
+          {context?.limit ? (
+            <ContextMeter
+              tokens={context.tokens}
+              limit={context.limit}
+              onCompact={kind === "codex" ? undefined : () => void compact()}
+            />
+          ) : null}
+          {busy ? (
+            <button
+              type="button"
+              className="stop"
+              aria-label="Stop"
+              title="Stop (Esc)"
+              onClick={stop}
+            >
+              <Square size={11} fill="currentColor" />
+            </button>
+          ) : (
+            <button
+              type="submit"
+              className="send"
+              aria-label="Send"
+              title="Send (Enter)"
+              disabled={!canSend}
+            >
+              <ArrowUp size={15} />
+            </button>
+          )}
+        </div>
+      </form>
+      {dragging && (
+        <div className="drop-overlay">
+          <Paperclip size={18} />
+          Drop images to attach
+        </div>
+      )}
+      {lightbox && (
+        <Lightbox image={lightbox} onClose={() => setLightbox(null)} />
+      )}
+    </div>
+  );
+}

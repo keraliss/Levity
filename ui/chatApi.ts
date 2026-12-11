@@ -1,0 +1,331 @@
+import { useEffect, useSyncExternalStore } from "react";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { call } from "./ipc";
+
+export type ProviderKind = "ollama" | "openai" | "managed";
+export type Provider = {
+  id: string;
+  name: string;
+  kind: ProviderKind;
+  baseUrl: string;
+  apiKey?: string;
+};
+export type Approval = "auto" | "ask-writes" | "ask-all";
+export type Settings = {
+  providers: Provider[];
+  defaultProvider: string;
+  defaultModel: string;
+  approval: Approval;
+  contextLength: number;
+  modelDirs: string[];
+  llamaServerPath: string;
+  idleMinutes: number;
+  kvCacheType: string;
+  systemPrompt: string;
+  claudePermissionMode: string;
+  codexApproval: string;
+  codexSandbox: string;
+  agyPath?: string;
+  agyAutoApprove?: boolean;
+};
+export type LocalModel = {
+  path: string;
+  name: string;
+  sizeBytes: number;
+  dir: string;
+  /** A matching mmproj projector exists, so the model can see images. */
+  vision?: boolean;
+};
+export type RuntimeStatus = {
+  state: "stopped" | "loading" | "ready" | "error";
+  model?: string;
+  port?: number;
+  /** Physical footprint of llama-server (what Activity Monitor shows). */
+  memoryBytes?: number;
+  /** Size of the model file (+ projector) on disk. */
+  modelBytes?: number;
+  error?: string;
+};
+export type ChatAgent = "local" | "claude" | "codex" | "agy";
+export type ChatConfig = {
+  provider: string;
+  model: string;
+  tools: boolean;
+  approval: Approval;
+  agent: ChatAgent;
+  think: boolean;
+  /** Claude permission mode for this tab; "" = the global setting. */
+  permissionMode?: string;
+  /** Reasoning effort (Claude/Codex); "" = the model's default. */
+  effort?: string;
+  /** Codex sandbox for this tab; "" = the global setting. */
+  sandbox?: string;
+};
+/** A model the claude/codex CLI offers (`cli_models`). */
+export type CliModel = {
+  /** Passed as ChatConfig.model; "" = the CLI default. */
+  value: string;
+  label: string;
+  description?: string;
+  /** Supported reasoning efforts; empty = no effort control. */
+  efforts: string[];
+  defaultEffort?: string;
+};
+/** Fill in fields older saved conversations may lack. */
+export const normalizeConfig = (
+  config: Partial<ChatConfig> & { provider: string; model: string },
+  agent: ChatAgent = "local",
+): ChatConfig => ({
+  tools: true,
+  approval: "auto",
+  ...config,
+  agent: config.agent ?? agent,
+  think: config.think ?? false,
+});
+export type ImageAttachment = {
+  mime: string;
+  /** base64, without the data: prefix */
+  data: string;
+  name?: string;
+};
+export const imageUrl = (image: ImageAttachment) =>
+  `data:${image.mime};base64,${image.data}`;
+export type ConversationSummary = {
+  id: string;
+  title: string;
+  model: string;
+  updatedAt: number;
+  agent?: ChatAgent;
+};
+export type ToolStatus = "pending" | "running" | "ok" | "error" | "denied";
+export type ChatItem =
+  | { type: "user"; text: string; images?: ImageAttachment[] }
+  | { type: "assistant"; id: string; text: string; thinking?: string }
+  | {
+      type: "tool";
+      callId: string;
+      name: string;
+      args: unknown;
+      summary: string;
+      status: ToolStatus;
+      output?: string;
+      /** callId of the Task/Agent call when this call ran inside a subagent. */
+      parent?: string;
+      /** Text the subagent wrote (only on Task/Agent calls). */
+      subagentText?: string;
+    }
+  | { type: "notice"; level: "info" | "error"; text: string };
+export type Conversation = {
+  id: string;
+  title: string;
+  config: ChatConfig;
+  items: ChatItem[];
+};
+export type ChatState = "idle" | "working" | "waiting" | "error";
+export type ChatEvent =
+  | { type: "state"; state: ChatState }
+  | { type: "user"; text: string; images?: ImageAttachment[] }
+  | { type: "assistant_start"; id: string }
+  | { type: "delta"; id: string; text: string }
+  | { type: "thinking"; id: string; text: string }
+  | { type: "assistant_end"; id: string }
+  | {
+      type: "tool_call";
+      callId: string;
+      name: string;
+      args: unknown;
+      summary: string;
+      parent?: string;
+    }
+  | {
+      type: "approval";
+      callId: string;
+      name: string;
+      args: unknown;
+      summary: string;
+      parent?: string;
+    }
+  | {
+      type: "tool_result";
+      callId: string;
+      output: string;
+      status: "ok" | "error" | "denied";
+      parent?: string;
+    }
+  | { type: "subagent_text"; parent: string; text: string }
+  | { type: "notice"; level: "info" | "error"; text: string }
+  /** Transient progress line for the running turn (not stored). */
+  | { type: "status"; text: string }
+  | {
+      type: "turn_end";
+      promptTokens?: number;
+      completionTokens?: number;
+      ms: number;
+      /** Prompt tokens of the last model call. */
+      contextTokens?: number;
+      contextLimit?: number;
+    };
+export type ChatEventPayload = { session: string; event: ChatEvent };
+
+export const settingsGet = () => call<Settings>("settings_get");
+export const settingsSet = (settings: Settings) =>
+  call<null>("settings_set", { settings });
+export const modelsList = (providerId: string) =>
+  call<string[]>("models_list", { providerId });
+export const cliModels = (args: {
+  agent: "claude" | "codex" | "agy";
+  refresh?: boolean;
+}) =>
+  call<CliModel[]>("cli_models", {
+    agent: args.agent,
+    refresh: Boolean(args.refresh),
+  });
+export const localModels = () => call<LocalModel[]>("local_models");
+export const runtimeStatus = () => call<RuntimeStatus>("runtime_status");
+export const runtimeLoad = (model: string) =>
+  call<null>("runtime_load", { model });
+export const runtimeStop = () => call<null>("runtime_stop");
+export const chatStart = (config: ChatConfig, resume?: string) =>
+  call<string>("chat_start", { config, resume });
+export const chatSend = (
+  id: string,
+  text: string,
+  images?: ImageAttachment[],
+  cwd?: string,
+) =>
+  call<null>("chat_send", {
+    id,
+    text,
+    ...(images?.length ? { images } : {}),
+    ...(cwd ? { cwd } : {}),
+  });
+export const chatStop = (id: string) => call<null>("chat_stop", { id });
+export const chatApprove = (id: string, callId: string, allow: boolean) =>
+  call<null>("chat_approve", { id, callId, allow });
+export const chatUpdate = (id: string, config: ChatConfig) =>
+  call<null>("chat_update", { id, config });
+export const chatClose = (id: string) => call<null>("chat_close", { id });
+export const chatHistory = () => call<ConversationSummary[]>("chat_history");
+export const chatLoad = (id: string) => call<Conversation>("chat_load", { id });
+export const chatDelete = (id: string) => call<null>("chat_delete", { id });
+export const chatCompact = (id: string, cwd?: string) =>
+  call<null>("chat_compact", cwd ? { id, cwd } : { id });
+/** Drop the transcript from the user item at `index` on (local agents). */
+export const chatRewind = (id: string, index: number) =>
+  call<null>("chat_rewind", { id, index });
+
+export type RecentFolder = { name: string; path: string; openedAt: number };
+export const recentFolders = () => call<RecentFolder[]>("recent_folders");
+export const workspaceStateGet = (path: string) =>
+  call<unknown>("workspace_state_get", { path });
+export const workspaceStateSet = (path: string, state: unknown) =>
+  call<null>("workspace_state_set", { path, state });
+export const openUrl = (url: string) => call<null>("open_url", { url });
+export const notify = (title: string, body: string) =>
+  call<null>("notify", { title, body });
+export type FsChanged = { paths: string[]; git: boolean };
+export function onFsChanged(
+  handler: (change: FsChanged) => void,
+): Promise<UnlistenFn> {
+  return listen<FsChanged>("fs-changed", ({ payload }) => handler(payload));
+}
+
+export type DiffLine = {
+  kind: "context" | "add" | "del";
+  text: string;
+  oldNo?: number;
+  newNo?: number;
+};
+export type DiffHunk = {
+  header: string;
+  oldStart: number;
+  oldLines: number;
+  newStart: number;
+  newLines: number;
+  lines: DiffLine[];
+};
+export type FileDiff = {
+  path: string;
+  status: "modified" | "added" | "deleted" | "renamed" | "untracked" | "binary";
+  oldPath?: string;
+  hunks: DiffHunk[];
+};
+export const gitFileDiff = (path: string, staged: boolean) =>
+  call<FileDiff>("git_file_diff", { path, staged });
+export const gitStageHunk = (
+  path: string,
+  hunkIndex: number,
+  staged: boolean,
+) => call<null>("git_stage_hunk", { path, hunkIndex, staged });
+export type BranchList = { current: string; branches: string[] };
+export const gitBranches = () => call<BranchList>("git_branches");
+export const gitCheckout = (branch: string, create = false) =>
+  call<string>("git_checkout", { branch, create });
+
+/** Subscribe to every chat-event. Resolves to an unsubscribe function. */
+export function onChatEvent(
+  handler: (payload: ChatEventPayload) => void,
+): Promise<UnlistenFn> {
+  return listen<ChatEventPayload>("chat-event", ({ payload }) =>
+    handler(payload),
+  );
+}
+
+export const SETTINGS_SAVED = "levity-settings-saved";
+
+export function onRuntimeStatus(
+  handler: (status: RuntimeStatus) => void,
+): Promise<UnlistenFn> {
+  return listen<RuntimeStatus>("runtime-status", ({ payload }) =>
+    handler(payload),
+  );
+}
+
+export const formatGb = (bytes: number) =>
+  `${(bytes / 1024 ** 3).toFixed(1)} GB`;
+
+// One runtime status shared by every panel and the footer.
+let runtime: RuntimeStatus = { state: "stopped" };
+const watchers = new Set<() => void>();
+const publish = (status: RuntimeStatus) => {
+  runtime = status;
+  watchers.forEach((w) => w());
+};
+let unlistenRuntime: (() => void) | null = null;
+let subscribers = 0;
+
+/** Live status of the managed local runtime, shared across the app. */
+export function useRuntime(): RuntimeStatus {
+  useEffect(() => {
+    subscribers++;
+    let disposed = false;
+    if (subscribers === 1) {
+      void onRuntimeStatus(publish)
+        .then((fn) => {
+          if (disposed && subscribers === 0) fn();
+          else unlistenRuntime = fn;
+        })
+        .catch(() => {});
+      runtimeStatus()
+        .then((s) => {
+          if (runtime.state === "stopped") publish(s);
+        })
+        .catch(() => {});
+    }
+    return () => {
+      disposed = true;
+      subscribers--;
+      if (subscribers === 0) {
+        unlistenRuntime?.();
+        unlistenRuntime = null;
+      }
+    };
+  }, []);
+  return useSyncExternalStore(
+    (cb) => {
+      watchers.add(cb);
+      return () => watchers.delete(cb);
+    },
+    () => runtime,
+  );
+}

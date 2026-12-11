@@ -1,0 +1,1 @@
+{"main":{"identifier":"main","description":"Main window event access only","local":true,"windows":["*"],"permissions":["core:default","core:window:allow-close","core:window:allow-destroy"]}}

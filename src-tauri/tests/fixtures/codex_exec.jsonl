@@ -1,0 +1,10 @@
+{"type":"thread.started","thread_id":"id001"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_id002","type":"command_execution","command":"<redacted>","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_id002","type":"command_execution","command":"<redacted>","aggregated_output":"<text3>","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_id003","type":"agent_message","text":"<text4>"}}
+{"type":"turn.completed","usage":{"input_tokens":36990,"cached_input_tokens":30848,"cache_write_input_tokens":0,"output_tokens":44,"reasoning_output_tokens":0}}
+{"type":"thread.started","thread_id":"id001"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_id002","type":"agent_message","text":"<text5>"}}
+{"type":"turn.completed","usage":{"input_tokens":58937,"cached_input_tokens":49152,"cache_write_input_tokens":0,"output_tokens":52,"reasoning_output_tokens":0}}
