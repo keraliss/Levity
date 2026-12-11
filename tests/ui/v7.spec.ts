@@ -63,3 +63,80 @@ test("scratch space opens in this window when empty, else a new one", async ({
     path: "/tmp/Levity Scratch",
   });
 });
+
+test("publishes a local repository without a remote to GitHub", async ({
+  page,
+}) => {
+  await mockDesktop(page);
+  await page.addInitScript(() => {
+    (window as any).__test.remoteInfo = {
+      remotes: [],
+      hasUpstream: false,
+      hasCommits: true,
+    };
+  });
+  await page.goto("/");
+
+  const publishBtn = page.getByRole("button", { name: /Publish repository/ });
+  await expect(publishBtn).toBeVisible();
+  await publishBtn.click();
+
+  const dialog = page.getByRole("dialog", { name: "Publish repository" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog).toContainText("Signed in to GitHub as octocat");
+  await dialog.getByRole("radio", { name: "Public" }).click();
+  await dialog.getByRole("button", { name: /Create & push/ }).click();
+
+  await expect(dialog).toHaveCount(0);
+  expect(await calls(page, "git_publish_github")).toEqual([
+    {
+      command: "git_publish_github",
+      args: {
+        name: "sample",
+        visibility: "public",
+        push: true,
+      },
+    },
+  ]);
+  await expect(
+    page.getByRole("button", { name: "Push", exact: true }),
+  ).toBeVisible();
+  await expect(page.locator(".publish-notice")).toContainText(
+    "Repository created on GitHub and pushed.",
+  );
+});
+
+test("links an existing remote URL from the publish modal", async ({ page }) => {
+  await mockDesktop(page);
+  await page.addInitScript(() => {
+    (window as any).__test.remoteInfo = {
+      remotes: [],
+      hasUpstream: false,
+      hasCommits: true,
+    };
+  });
+  await page.goto("/");
+
+  await page.getByRole("button", { name: /Publish repository/ }).click();
+  const dialog = page.getByRole("dialog", { name: "Publish repository" });
+  await dialog.getByRole("tab", { name: /Link remote URL/ }).click();
+  await dialog
+    .getByPlaceholder(/https:\/\/github\.com/)
+    .fill("git@github.com:octocat/sample.git");
+  await dialog.getByRole("button", { name: /Add remote & push/ }).click();
+
+  await expect(dialog).toHaveCount(0);
+  expect(await calls(page, "git_add_remote")).toEqual([
+    {
+      command: "git_add_remote",
+      args: {
+        name: "origin",
+        url: "git@github.com:octocat/sample.git",
+        push: true,
+      },
+    },
+  ]);
+  await expect(
+    page.getByRole("button", { name: "Push", exact: true }),
+  ).toBeVisible();
+});

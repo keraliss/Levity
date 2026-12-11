@@ -19,7 +19,10 @@ import {
   GitBranch,
   GitCommitHorizontal,
   GitPullRequestArrow,
+  Globe,
   History,
+  Link2,
+  Lock,
   Minus,
   PanelLeftClose,
   PanelRightClose,
@@ -29,6 +32,7 @@ import {
   Sparkles,
   TerminalSquare,
   Undo2,
+  UploadCloud,
   X,
 } from "lucide-react";
 import { call, desktop, type Entry, type Folder } from "./ipc";
@@ -40,11 +44,16 @@ import { ModelSettings } from "./ModelSettings";
 import { hasModifier, isMac } from "./keys";
 import {
   formatGb,
+  ghStatus,
+  gitAddRemote,
   gitBranches,
   gitCheckout,
   gitFileDiff,
+  gitPublishGithub,
+  gitRemoteInfo,
   gitStageHunk,
   onFsChanged,
+  openUrl,
   recentFolders,
   runtimeStop,
   useRuntime,
@@ -53,6 +62,8 @@ import {
   type ChatState,
   type ConversationSummary,
   type FileDiff,
+  type GhStatus,
+  type GitRemoteInfo,
   type RecentFolder,
 } from "./chatApi";
 import { DiffView } from "./DiffView";
@@ -347,6 +358,12 @@ function App() {
   const [menu, setMenu] = useState(false);
   const [settings, setSettings] = useState(false);
   const [palette, setPalette] = useState(false);
+  const [newRepoModal, setNewRepoModal] = useState(false);
+  const [newRepoName, setNewRepoName] = useState("");
+  const [newRepoParent, setNewRepoParent] = useState("~/projects");
+  const [newRepoGit, setNewRepoGit] = useState(true);
+  const [newRepoReadme, setNewRepoReadme] = useState(true);
+  const [creatingRepo, setCreatingRepo] = useState(false);
   const [settingsTab, setSettingsTab] = useState<"layout" | "models">("layout");
   const [history, setHistory] = useState(false);
   const [chatStates, setChatStates] = useState<Record<number, ChatState>>({});
@@ -363,6 +380,25 @@ function App() {
   const [newBranchName, setNewBranchName] = useState("");
   const [changes, setChanges] = useState<Change[]>([]);
   const [gitError, setGitError] = useState("");
+  const [remoteInfo, setRemoteInfo] = useState<GitRemoteInfo | null>(null);
+  const [publishModal, setPublishModal] = useState(false);
+  const [publishTab, setPublishTab] = useState<"github" | "remote">("github");
+  const [ghInfo, setGhInfo] = useState<GhStatus | null>(null);
+  const [ghChecking, setGhChecking] = useState(false);
+  const [repoName, setRepoName] = useState("");
+  const [repoDesc, setRepoDesc] = useState("");
+  const [repoVisibility, setRepoVisibility] = useState<"private" | "public">(
+    "private",
+  );
+  const [remoteName, setRemoteName] = useState("origin");
+  const [remoteUrl, setRemoteUrl] = useState("");
+  const [pushAfterLink, setPushAfterLink] = useState(true);
+  const [publishBusy, setPublishBusy] = useState(false);
+  const [publishError, setPublishError] = useState("");
+  const [publishNotice, setPublishNotice] = useState<{
+    text: string;
+    url?: string;
+  } | null>(null);
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [viewers, setViewers] = useState<Viewer[]>([]);
@@ -443,21 +479,29 @@ function App() {
     [layout],
   );
   const loadStatus = useCallback(() => {
-    if (folder)
-      void call<string>("git_status")
-        .then((raw) => {
-          const s = parseStatus(raw);
-          setBranch(s.branch);
-          setChanges(s.changes);
-          setGitError("");
-        })
-        .catch((e) => {
-          setGitError(String(e));
-          setBranch("");
-          setChanges([]);
-        });
+    if (!folder) {
+      setRemoteInfo(null);
+      return;
+    }
+    void call<string>("git_status")
+      .then((raw) => {
+        const s = parseStatus(raw);
+        setBranch(s.branch);
+        setChanges(s.changes);
+        setGitError("");
+        void gitRemoteInfo()
+          .then((info) => setRemoteInfo(info))
+          .catch(() => setRemoteInfo(null));
+      })
+      .catch((e) => {
+        setGitError(String(e));
+        setBranch("");
+        setChanges([]);
+        setRemoteInfo(null);
+      });
   }, [folder]);
   useEffect(() => {
+    setPublishNotice(null);
     loadStatus();
     if (!folder) return;
     // The file watcher does the real work; this is a slow fallback.
@@ -582,6 +626,35 @@ function App() {
       unlisten?.();
     };
   }, []);
+  const openNewRepoModal = () => {
+    setFolderMenu(false);
+    if (folder?.path) {
+      const cut = folder.path.lastIndexOf("/");
+      if (cut > 0) setNewRepoParent(folder.path.slice(0, cut));
+    }
+    setNewRepoName("");
+    setNewRepoGit(true);
+    setNewRepoReadme(true);
+    setNewRepoModal(true);
+  };
+  const submitNewRepo = async () => {
+    if (!newRepoName.trim() || creatingRepo) return;
+    setCreatingRepo(true);
+    try {
+      const createdPath = await call<string>("create_project", {
+        parent: newRepoParent,
+        name: newRepoName.trim(),
+        gitInit: newRepoGit,
+        readme: newRepoReadme,
+      });
+      setNewRepoModal(false);
+      await openProjectTab(createdPath);
+    } catch (e) {
+      report(String(e));
+    } finally {
+      setCreatingRepo(false);
+    }
+  };
   const openFolder = async () => {
     setFolderMenu(false);
     try {
@@ -907,8 +980,99 @@ function App() {
       );
     }
   };
+  const openPublishModal = async (defaultTab?: "github" | "remote") => {
+    if (!folder) return;
+    setPublishError("");
+    const sanitized =
+      folder.name
+        .trim()
+        .replace(/[^A-Za-z0-9._-]+/g, "-")
+        .replace(/^-+|-+$/g, "") || "repo";
+    setRepoName(sanitized);
+    setRepoDesc("");
+    setRepoVisibility("private");
+    const existingOrigin = remoteInfo?.remotes.find((r) => r.name === "origin");
+    setRemoteName("origin");
+    setRemoteUrl(existingOrigin?.url ?? "");
+    setPushAfterLink(remoteInfo?.hasCommits ?? true);
+    setPublishTab(defaultTab ?? (existingOrigin ? "remote" : "github"));
+    setPublishModal(true);
+    setGhChecking(true);
+    try {
+      const status = await ghStatus();
+      setGhInfo(status);
+    } catch {
+      setGhInfo({ installed: false, authenticated: false });
+    } finally {
+      setGhChecking(false);
+    }
+  };
+  const refreshGhStatus = async () => {
+    setGhChecking(true);
+    try {
+      setGhInfo(await ghStatus());
+    } catch {
+      setGhInfo({ installed: false, authenticated: false });
+    } finally {
+      setGhChecking(false);
+    }
+  };
+  const submitPublishGithub = async () => {
+    if (publishBusy || !repoName.trim()) return;
+    setPublishBusy(true);
+    setPublishError("");
+    try {
+      const url = await gitPublishGithub({
+        name: repoName.trim(),
+        visibility: repoVisibility,
+        description: repoDesc.trim() || undefined,
+        push: remoteInfo?.hasCommits ?? false,
+      });
+      setPublishModal(false);
+      setPublishNotice({
+        text: remoteInfo?.hasCommits
+          ? "Repository created on GitHub and pushed."
+          : "Repository created on GitHub. Make a commit to push.",
+        url: url.startsWith("http") ? url : undefined,
+      });
+      setRefresh((v) => v + 1);
+    } catch (e) {
+      setPublishError(String(e));
+    } finally {
+      setPublishBusy(false);
+    }
+  };
+  const submitAddRemote = async () => {
+    if (publishBusy || !remoteUrl.trim()) return;
+    setPublishBusy(true);
+    setPublishError("");
+    try {
+      const url = await gitAddRemote({
+        name: remoteName.trim() || "origin",
+        url: remoteUrl.trim(),
+        push: pushAfterLink && (remoteInfo?.hasCommits ?? false),
+      });
+      setPublishModal(false);
+      setPublishNotice({
+        text:
+          pushAfterLink && remoteInfo?.hasCommits
+            ? `Remote "${remoteName.trim() || "origin"}" linked and pushed.`
+            : `Remote "${remoteName.trim() || "origin"}" configured.`,
+        url: url.startsWith("http") ? url : undefined,
+      });
+      setRefresh((v) => v + 1);
+    } catch (e) {
+      setPublishError(String(e));
+    } finally {
+      setPublishBusy(false);
+    }
+  };
   const action = async (action: string, path?: string) => {
     if (busy) return;
+    if (action === "push" && remoteInfo && remoteInfo.remotes.length === 0) {
+      void openPublishModal();
+      return;
+    }
     setBusy(true);
     try {
       await call("git_action", { action, path, message });
@@ -1020,6 +1184,7 @@ function App() {
         setSettings(false);
         setHistory(false);
         setMenu(false);
+        if (!publishBusy) setPublishModal(false);
       }
       if (!hasModifier(e)) return;
       const key = e.key.toLowerCase();
@@ -1072,7 +1237,7 @@ function App() {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [tabs, active, folder, activeView, viewers]);
+  }, [tabs, active, folder, activeView, viewers, publishBusy]);
   const drag = (
     e: React.PointerEvent,
     which: "leftWidth" | "rightWidth" | "terminalHeight",
@@ -1344,38 +1509,52 @@ function App() {
                 <ChevronDown size={11} />
               </button>
               {branchMenu && (
-                <div className="dropdown branch-dropdown">
-                  <div className="branch-create">
-                    <input
-                      placeholder="New branch…"
-                      value={newBranchName}
-                      onChange={(e) => setNewBranchName(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === "Enter")
-                          void switchBranch(newBranchName, true);
-                        if (e.key === "Escape") setBranchMenu(false);
-                      }}
-                    />
-                    <button
-                      disabled={!newBranchName.trim() || busy}
-                      onClick={() => void switchBranch(newBranchName, true)}
-                    >
-                      <Plus size={12} />
-                    </button>
+                <>
+                  <div
+                    className="menu-scrim"
+                    onClick={() => setBranchMenu(false)}
+                  />
+                  <div className="dropdown branch-dropdown">
+                    <div className="branch-create">
+                      <input
+                        placeholder="New branch…"
+                        value={newBranchName}
+                        onChange={(e) => setNewBranchName(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter")
+                            void switchBranch(newBranchName, true);
+                          if (e.key === "Escape") setBranchMenu(false);
+                        }}
+                      />
+                      <button
+                        title="Create branch"
+                        disabled={!newBranchName.trim() || busy}
+                        onClick={() => void switchBranch(newBranchName, true)}
+                      >
+                        <Plus size={12} />
+                      </button>
+                    </div>
+                    <div className="dropdown-sep" />
+                    {branches.length === 0 ? (
+                      <div className="branch-empty">
+                        On <b>{branch}</b> (make a first commit to create
+                        branches)
+                      </div>
+                    ) : (
+                      branches.map((b) => (
+                        <button
+                          key={b}
+                          className={b === branch ? "current" : ""}
+                          onClick={() => void switchBranch(b)}
+                        >
+                          <GitBranch size={12} />
+                          <span>{b}</span>
+                          {b === branch && <Check size={12} />}
+                        </button>
+                      ))
+                    )}
                   </div>
-                  <div className="dropdown-sep" />
-                  {branches.map((b) => (
-                    <button
-                      key={b}
-                      className={b === branch ? "current" : ""}
-                      onClick={() => void switchBranch(b)}
-                    >
-                      <GitBranch size={12} />
-                      <span>{b}</span>
-                      {b === branch && <Check size={12} />}
-                    </button>
-                  ))}
-                </div>
+                </>
               )}
             </div>
           )}
@@ -1392,7 +1571,7 @@ function App() {
       </div>
       <div className="changes-scroll">
         {gitError ? (
-          gitError.includes("not a git repository") ? (
+          gitError.toLowerCase().includes("not a git repository") ? (
             <div className="init-repo">
               <p>This folder is not a git repository.</p>
               <button
@@ -1402,12 +1581,45 @@ function App() {
               >
                 Initialize repository
               </button>
+              <button
+                className="secondary publish-inline-btn"
+                disabled={busy}
+                onClick={() => void openPublishModal("github")}
+              >
+                <UploadCloud size={13} />
+                Initialize &amp; publish…
+              </button>
             </div>
           ) : (
             <div className="panel-message">{gitError}</div>
           )
         ) : folder ? (
           <>
+            {publishNotice && (
+              <div className="publish-notice" role="status">
+                <span>{publishNotice.text}</span>
+                <div className="publish-notice-actions">
+                  {publishNotice.url && (
+                    <button
+                      onClick={() =>
+                        void openUrl(publishNotice.url!).catch((e) =>
+                          report(String(e)),
+                        )
+                      }
+                    >
+                      Open
+                    </button>
+                  )}
+                  <button
+                    title="Dismiss"
+                    aria-label="Dismiss notice"
+                    onClick={() => setPublishNotice(null)}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+              </div>
+            )}
             {shared.length > 0 && (
               <div className="overlap-banner" role="status">
                 <div className="overlap-title">
@@ -1466,7 +1678,21 @@ function App() {
               <div className="clean">
                 <GitPullRequestArrow size={23} />
                 <p>All caught up</p>
-                <span>Your working tree is clean.</span>
+                <span>
+                  {remoteInfo && remoteInfo.remotes.length === 0
+                    ? "Your working tree is clean, but no remote repository is configured yet."
+                    : "Your working tree is clean."}
+                </span>
+                {remoteInfo && remoteInfo.remotes.length === 0 && (
+                  <button
+                    className="secondary publish-clean-btn"
+                    disabled={busy}
+                    onClick={() => void openPublishModal()}
+                  >
+                    <UploadCloud size={13} />
+                    Publish repository…
+                  </button>
+                )}
               </div>
             )}
           </>
@@ -1586,22 +1812,43 @@ function App() {
               : "Commit all changes"}
           <kbd>⌘ ↵</kbd>
         </button>
-        <div className="sync-actions">
-          <button
-            disabled={!branch || busy}
-            onClick={() => void action("pull")}
-          >
-            <ArrowDown size={13} />
-            Pull
-          </button>
-          <button
-            disabled={!branch || busy}
-            onClick={() => void action("push")}
-          >
-            <ArrowUp size={13} />
-            Push
-          </button>
-        </div>
+        {branch && remoteInfo && remoteInfo.remotes.length === 0 ? (
+          <div className="sync-actions">
+            <button
+              className="publish-repo-btn"
+              disabled={busy}
+              title="Create a new GitHub repository or link an existing remote URL"
+              onClick={() => void openPublishModal()}
+            >
+              <UploadCloud size={13} />
+              Publish repository…
+            </button>
+          </div>
+        ) : (
+          <div className="sync-actions">
+            <button
+              disabled={!branch || busy}
+              onClick={() => void action("pull")}
+            >
+              <ArrowDown size={13} />
+              Pull
+            </button>
+            <button
+              disabled={!branch || busy}
+              title={
+                remoteInfo && !remoteInfo.hasUpstream && branch
+                  ? `Publish branch "${branch}" and set upstream`
+                  : "Push commits to remote"
+              }
+              onClick={() => void action("push")}
+            >
+              <ArrowUp size={13} />
+              {remoteInfo && !remoteInfo.hasUpstream && branch
+                ? "Publish branch"
+                : "Push"}
+            </button>
+          </div>
+        )}
       </div>
     </section>
   );
@@ -1736,6 +1983,10 @@ function App() {
                 <button role="menuitem" onClick={() => void openProjectTab()}>
                   <Plus size={13} />
                   Open project in new tab…
+                </button>
+                <button role="menuitem" onClick={openNewRepoModal}>
+                  <GitBranch size={13} />
+                  New project / repo…
                 </button>
                 <button role="menuitem" onClick={() => void newWindow()}>
                   <Plus size={13} />
@@ -2244,14 +2495,26 @@ function App() {
                       <ArrowUpRight size={15} />
                     </button>
                     {!folder && (
-                      <button onClick={() => void openScratch()}>
-                        <Sparkles size={17} />
-                        <span>
-                          <b>Scratch space</b>
-                          <small>Chat and research without a project</small>
-                        </span>
-                        <ArrowUpRight size={15} />
-                      </button>
+                      <>
+                        <button onClick={openNewRepoModal}>
+                          <GitBranch size={17} />
+                          <span>
+                            <b>New project / repo</b>
+                            <small>
+                              Create a folder and initialize a git repository
+                            </small>
+                          </span>
+                          <ArrowUpRight size={15} />
+                        </button>
+                        <button onClick={() => void openScratch()}>
+                          <Sparkles size={17} />
+                          <span>
+                            <b>Scratch space</b>
+                            <small>Chat and research without a project</small>
+                          </span>
+                          <ArrowUpRight size={15} />
+                        </button>
+                      </>
                     )}
                     <button onClick={() => addTab("Local")}>
                       <Bot size={17} />
@@ -2534,6 +2797,176 @@ function App() {
         </div>
       </footer>
       {dialog}
+      {newRepoModal && (
+        <div className="modal-backdrop" onClick={() => setNewRepoModal(false)}>
+          <section
+            className="modal new-repo-modal"
+            role="dialog"
+            aria-label="New project / repository"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-title">
+              New project / repository
+              <button title="Close" onClick={() => setNewRepoModal(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="new-repo-body">
+              <label>
+                <span>Project name</span>
+                <input
+                  autoFocus
+                  placeholder="my-new-app"
+                  value={newRepoName}
+                  onChange={(e) => setNewRepoName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void submitNewRepo();
+                    if (e.key === "Escape") setNewRepoModal(false);
+                  }}
+                />
+              </label>
+              <label>
+                <span>Location</span>
+                <div className="new-repo-path-row">
+                  <input
+                    value={newRepoParent}
+                    onChange={(e) => setNewRepoParent(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={async () => {
+                      const picked = await call<string | null>("pick_folder");
+                      if (picked) setNewRepoParent(picked);
+                    }}
+                  >
+                    Browse…
+                  </button>
+                </div>
+              </label>
+              <label className="new-repo-check">
+                <input
+                  type="checkbox"
+                  checked={newRepoGit}
+                  onChange={(e) => setNewRepoGit(e.target.checked)}
+                />
+                <span>Initialize git repository (git init)</span>
+              </label>
+              <label className="new-repo-check">
+                <input
+                  type="checkbox"
+                  checked={newRepoReadme}
+                  onChange={(e) => setNewRepoReadme(e.target.checked)}
+                />
+                <span>Create README.md</span>
+              </label>
+              <div className="new-repo-actions">
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => setNewRepoModal(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="commit"
+                  disabled={!newRepoName.trim() || creatingRepo}
+                  onClick={() => void submitNewRepo()}
+                >
+                  <GitBranch size={14} />
+                  {creatingRepo ? "Creating…" : "Create & Open"}
+                </button>
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
+      {newRepoModal && (
+        <div className="modal-backdrop" onClick={() => setNewRepoModal(false)}>
+          <section
+            className="modal new-repo-modal"
+            role="dialog"
+            aria-label="New project / repository"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-title">
+              New project / repository
+              <button title="Close" onClick={() => setNewRepoModal(false)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="new-repo-body">
+              <label>
+                <span>Project name</span>
+                <input
+                  autoFocus
+                  placeholder="my-new-app"
+                  value={newRepoName}
+                  onChange={(e) => setNewRepoName(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void submitNewRepo();
+                    if (e.key === "Escape") setNewRepoModal(false);
+                  }}
+                />
+              </label>
+              <label>
+                <span>Location</span>
+                <div className="new-repo-path-row">
+                  <input
+                    value={newRepoParent}
+                    onChange={(e) => setNewRepoParent(e.target.value)}
+                  />
+                  <button
+                    type="button"
+                    className="secondary"
+                    onClick={async () => {
+                      const picked = await call<string | null>("pick_folder");
+                      if (picked) setNewRepoParent(picked);
+                    }}
+                  >
+                    Browse…
+                  </button>
+                </div>
+              </label>
+              <label className="new-repo-check">
+                <input
+                  type="checkbox"
+                  checked={newRepoGit}
+                  onChange={(e) => setNewRepoGit(e.target.checked)}
+                />
+                <span>Initialize git repository (git init)</span>
+              </label>
+              <label className="new-repo-check">
+                <input
+                  type="checkbox"
+                  checked={newRepoReadme}
+                  onChange={(e) => setNewRepoReadme(e.target.checked)}
+                />
+                <span>Create README.md</span>
+              </label>
+              <div className="new-repo-actions">
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => setNewRepoModal(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="commit"
+                  disabled={!newRepoName.trim() || creatingRepo}
+                  onClick={() => void submitNewRepo()}
+                >
+                  <GitBranch size={14} />
+                  {creatingRepo ? "Creating…" : "Create & Open"}
+                </button>
+              </div>
+            </div>
+          </section>
+        </div>
+      )}
       {palette && (
         <CommandPalette
           onClose={() => setPalette(false)}
@@ -2594,6 +3027,18 @@ function App() {
                 label: "Quick open file…",
                 shortcut: "⌘ P",
                 run: () => void openQuick(),
+              },
+              {
+                id: "new-project-repo",
+                category: "Workspace",
+                label: "New project / initialize git repo…",
+                run: openNewRepoModal,
+              },
+              {
+                id: "git-init-here",
+                category: "Git",
+                label: "Initialize git repository in current folder",
+                run: () => void action("init"),
               },
               {
                 id: "open-project-tab",
@@ -2661,6 +3106,18 @@ function App() {
                 category: "Git",
                 label: "Refresh git status",
                 run: () => loadStatus(),
+              },
+              {
+                id: "git-init",
+                category: "Git",
+                label: "Initialize git repository",
+                run: () => void action("init"),
+              },
+              {
+                id: "git-publish",
+                category: "Git",
+                label: "Publish repository / Configure remote…",
+                run: () => void openPublishModal(),
               },
               {
                 id: "git-pull",
@@ -2815,6 +3272,277 @@ function App() {
           onError={report}
           confirm={confirm}
         />
+      )}
+      {publishModal && (
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            if (!publishBusy) setPublishModal(false);
+          }}
+        >
+          <section
+            className="modal publish-modal"
+            role="dialog"
+            aria-label="Publish repository"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-title">
+              Publish repository
+              <button
+                title="Close"
+                aria-label="Close publish dialog"
+                disabled={publishBusy}
+                onClick={() => setPublishModal(false)}
+              >
+                <X size={16} />
+              </button>
+            </div>
+            <div className="modal-tabs" role="tablist">
+              <button
+                role="tab"
+                aria-selected={publishTab === "github"}
+                className={publishTab === "github" ? "on" : ""}
+                onClick={() => {
+                  setPublishError("");
+                  setPublishTab("github");
+                }}
+              >
+                <UploadCloud size={13} />
+                Create on GitHub
+              </button>
+              <button
+                role="tab"
+                aria-selected={publishTab === "remote"}
+                className={publishTab === "remote" ? "on" : ""}
+                onClick={() => {
+                  setPublishError("");
+                  setPublishTab("remote");
+                }}
+              >
+                <Link2 size={13} />
+                Link remote URL
+              </button>
+            </div>
+
+            {publishTab === "github" ? (
+              <form
+                className="publish-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void submitPublishGithub();
+                }}
+              >
+                <div className="publish-gh-status">
+                  {ghChecking ? (
+                    <span className="muted">Checking GitHub CLI…</span>
+                  ) : ghInfo?.authenticated ? (
+                    <span className="gh-ok">
+                      <span className="local-dot" />
+                      Signed in to GitHub
+                      {ghInfo.user ? (
+                        <>
+                          {" "}
+                          as <b>{ghInfo.user}</b>
+                        </>
+                      ) : null}
+                    </span>
+                  ) : ghInfo?.installed ? (
+                    <span className="gh-warn">
+                      GitHub CLI is installed but not signed in. Run{" "}
+                      <code>gh auth login</code> in the terminal, or switch to
+                      Link remote URL.
+                    </span>
+                  ) : (
+                    <span className="gh-warn">
+                      GitHub CLI (<code>gh</code>) not found. Install it with{" "}
+                      <code>brew install gh</code> and run{" "}
+                      <code>gh auth login</code>, or switch to Link remote URL.
+                    </span>
+                  )}
+                  {!ghChecking && !ghInfo?.authenticated && (
+                    <button
+                      type="button"
+                      className="publish-recheck"
+                      onClick={() => void refreshGhStatus()}
+                    >
+                      Recheck
+                    </button>
+                  )}
+                </div>
+
+                {remoteInfo?.remotes.some((r) => r.name === "origin") && (
+                  <div className="publish-hint">
+                    Remote <code>origin</code> is already configured. Switch to{" "}
+                    <b>Link remote URL</b> to inspect or update it.
+                  </div>
+                )}
+
+                <label className="publish-field">
+                  <span>Repository name</span>
+                  <input
+                    autoFocus
+                    value={repoName}
+                    onChange={(e) => setRepoName(e.target.value)}
+                    placeholder="my-project"
+                    disabled={publishBusy}
+                  />
+                </label>
+
+                <label className="publish-field">
+                  <span>Description (optional)</span>
+                  <input
+                    value={repoDesc}
+                    onChange={(e) => setRepoDesc(e.target.value)}
+                    placeholder="What this project does"
+                    disabled={publishBusy}
+                  />
+                </label>
+
+                <div className="publish-field">
+                  <span>Visibility</span>
+                  <div className="publish-visibility" role="radiogroup">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={repoVisibility === "private"}
+                      className={repoVisibility === "private" ? "on" : ""}
+                      disabled={publishBusy}
+                      onClick={() => setRepoVisibility("private")}
+                    >
+                      <Lock size={13} />
+                      Private
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={repoVisibility === "public"}
+                      className={repoVisibility === "public" ? "on" : ""}
+                      disabled={publishBusy}
+                      onClick={() => setRepoVisibility("public")}
+                    >
+                      <Globe size={13} />
+                      Public
+                    </button>
+                  </div>
+                </div>
+
+                <p className="publish-note">
+                  {remoteInfo?.hasCommits
+                    ? `Creates a ${repoVisibility} GitHub repo, sets origin, and pushes ${branch || "your branch"}.`
+                    : `Creates a ${repoVisibility} GitHub repo and sets origin. Make your first commit to push.`}
+                </p>
+
+                {publishError && (
+                  <div className="publish-error" role="alert">
+                    {publishError}
+                  </div>
+                )}
+
+                <div className="dialog-actions">
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={publishBusy}
+                    onClick={() => setPublishModal(false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="commit"
+                    disabled={
+                      publishBusy ||
+                      !repoName.trim() ||
+                      !ghInfo?.authenticated ||
+                      Boolean(
+                        remoteInfo?.remotes.some((r) => r.name === "origin"),
+                      )
+                    }
+                  >
+                    <UploadCloud size={14} />
+                    {publishBusy
+                      ? "Publishing…"
+                      : remoteInfo?.hasCommits
+                        ? "Create & push"
+                        : "Create repository"}
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <form
+                className="publish-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void submitAddRemote();
+                }}
+              >
+                <label className="publish-field">
+                  <span>Remote name</span>
+                  <input
+                    value={remoteName}
+                    onChange={(e) => setRemoteName(e.target.value)}
+                    placeholder="origin"
+                    disabled={publishBusy}
+                  />
+                </label>
+
+                <label className="publish-field">
+                  <span>Remote URL</span>
+                  <input
+                    autoFocus
+                    value={remoteUrl}
+                    onChange={(e) => setRemoteUrl(e.target.value)}
+                    placeholder="https://github.com/user/repo.git or git@github.com:user/repo.git"
+                    disabled={publishBusy}
+                  />
+                </label>
+
+                <label className="publish-checkbox">
+                  <input
+                    type="checkbox"
+                    checked={pushAfterLink && Boolean(remoteInfo?.hasCommits)}
+                    disabled={publishBusy || !remoteInfo?.hasCommits}
+                    onChange={(e) => setPushAfterLink(e.target.checked)}
+                  />
+                  <span>
+                    {remoteInfo?.hasCommits
+                      ? `Push ${branch || "current branch"} and set upstream`
+                      : "Make a commit first to push"}
+                  </span>
+                </label>
+
+                {publishError && (
+                  <div className="publish-error" role="alert">
+                    {publishError}
+                  </div>
+                )}
+
+                <div className="dialog-actions">
+                  <button
+                    type="button"
+                    className="secondary"
+                    disabled={publishBusy}
+                    onClick={() => setPublishModal(false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="submit"
+                    className="commit"
+                    disabled={publishBusy || !remoteUrl.trim()}
+                  >
+                    <Link2 size={14} />
+                    {publishBusy
+                      ? "Saving…"
+                      : pushAfterLink && remoteInfo?.hasCommits
+                        ? "Add remote & push"
+                        : "Save remote"}
+                  </button>
+                </div>
+              </form>
+            )}
+          </section>
+        </div>
       )}
       {quick && (
         <div className="modal-backdrop" onClick={() => setQuick(false)}>

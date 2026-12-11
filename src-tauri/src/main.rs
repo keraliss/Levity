@@ -214,6 +214,20 @@ fn askpass_script() -> Option<PathBuf> {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).ok()?;
     Some(path)
 }
+/// Ensures Homebrew/local bin directories are on PATH for macOS GUI launches
+/// (e.g. git credential helpers like `gh auth git-credential`).
+fn augmented_path() -> std::ffi::OsString {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    for extra in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        let p = PathBuf::from(extra);
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| std::ffi::OsString::from("/usr/bin:/bin"))
+}
 /// Runs git for commands that may sign, prompt or touch the network: off the main thread,
 /// without a terminal (so nothing can block on a hidden prompt), passphrases via a native
 /// dialog, and with a timeout.
@@ -224,6 +238,7 @@ async fn git_slow(state: &Workspace, label: &str, args: &[&str]) -> Reply<String
         .current_dir(root(state, label)?)
         .args(args)
         .stdin(std::process::Stdio::null())
+        .env("PATH", augmented_path())
         .env("GIT_TERMINAL_PROMPT", "0")
         .kill_on_drop(true);
     if let Some(askpass) = askpass_script() {
@@ -400,6 +415,41 @@ fn scratch_folder() -> Reply<String> {
     let dir = PathBuf::from(home).join("Levity Scratch");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.to_string_lossy().into_owned())
+}
+/// Creates `<parent>/<name>`, optionally runs `git init` and writes `README.md`, and returns its path.
+#[tauri::command]
+fn create_project(parent: String, name: String, git_init: bool, readme: bool) -> Reply<String> {
+    let name = name.trim();
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        return Err("Enter a valid folder name (no slashes)".into());
+    }
+    let parent_path = if parent.trim().is_empty() {
+        let home = std::env::var_os("HOME").ok_or("Home directory unavailable")?;
+        PathBuf::from(home).join("projects")
+    } else {
+        settings::expand_tilde(&parent)
+    };
+    std::fs::create_dir_all(&parent_path).map_err(|e| e.to_string())?;
+    let target = parent_path.join(name);
+    if target.exists() {
+        return Err(format!("Folder already exists: {}", target.display()));
+    }
+    std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+    if readme {
+        let _ = std::fs::write(target.join("README.md"), format!("# {name}\n"));
+    }
+    if git_init {
+        let out = Command::new("git")
+            .arg("init")
+            .current_dir(&target)
+            .output()
+            .map_err(|e| format!("Failed to run git init: {e}"))?;
+        if !out.status.success() {
+            return Err(git_error(&out));
+        }
+    }
+    let canonical = canonical_dir(&target.to_string_lossy())?;
+    Ok(canonical.to_string_lossy().into_owned())
 }
 #[tauri::command]
 fn workspace_state_get(data: State<'_, AppData>, path: String) -> Option<serde_json::Value> {
@@ -701,10 +751,341 @@ async fn git_action(
             }
         }
         "init" => git(&state, label, &["init"]),
-        "push" => git_slow(&state, label, &["push"]).await,
+        "push" => {
+            if git(
+                &state,
+                label,
+                &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+            )
+            .is_ok()
+            {
+                git_slow(&state, label, &["push"]).await
+            } else {
+                let remotes =
+                    parse_git_remotes(&git(&state, label, &["remote", "-v"]).unwrap_or_default());
+                if remotes.iter().any(|r| r.name == "origin") {
+                    git_slow(&state, label, &["push", "-u", "origin", "HEAD"]).await
+                } else if remotes.len() == 1 {
+                    let remote = remotes[0].name.clone();
+                    git_slow(&state, label, &["push", "-u", &remote, "HEAD"]).await
+                } else if remotes.is_empty() {
+                    Err(
+                        "No remote repository configured. Use Publish repository to create one on GitHub or link a remote URL."
+                            .into(),
+                    )
+                } else {
+                    git_slow(&state, label, &["push"]).await
+                }
+            }
+        }
         "pull" => git_slow(&state, label, &["pull", "--ff-only"]).await,
         _ => Err("Unsupported git action".into()),
     }
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RemoteEntry {
+    name: String,
+    url: String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GitRemoteInfo {
+    remotes: Vec<RemoteEntry>,
+    has_upstream: bool,
+    has_commits: bool,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GhStatus {
+    installed: bool,
+    authenticated: bool,
+    user: Option<String>,
+}
+/// Parses `git remote -v` output into unique `(name, url)` entries, preferring `(push)`.
+fn parse_git_remotes(raw: &str) -> Vec<RemoteEntry> {
+    let mut entries: Vec<RemoteEntry> = Vec::new();
+    for line in raw.lines() {
+        let Some((name, rest)) = line.split_once('\t') else {
+            continue;
+        };
+        let name = name.trim();
+        let rest = rest.trim();
+        let is_push = rest.ends_with("(push)");
+        let url = rest
+            .strip_suffix("(push)")
+            .or_else(|| rest.strip_suffix("(fetch)"))
+            .unwrap_or(rest)
+            .trim();
+        if name.is_empty() || url.is_empty() {
+            continue;
+        }
+        if let Some(existing) = entries.iter_mut().find(|e| e.name == name) {
+            if is_push {
+                existing.url = url.to_owned();
+            }
+        } else {
+            entries.push(RemoteEntry {
+                name: name.to_owned(),
+                url: url.to_owned(),
+            });
+        }
+    }
+    entries
+}
+/// Extracts the GitHub account login from `gh auth status` output.
+fn parse_gh_user(text: &str) -> Option<String> {
+    for line in text.lines() {
+        for marker in ["account ", " as "] {
+            if let Some(idx) = line.find(marker) {
+                let after = &line[idx + marker.len()..];
+                let user = after
+                    .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+                    .next()
+                    .unwrap_or("")
+                    .trim();
+                if !user.is_empty() {
+                    return Some(user.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+fn validate_repo_name(name: &str) -> Reply<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') {
+        return Err("Enter a valid repository name".into());
+    }
+    let parts: Vec<&str> = trimmed.split('/').collect();
+    if parts.len() > 2
+        || parts.iter().any(|p| {
+            p.is_empty()
+                || p.starts_with('-')
+                || *p == "."
+                || *p == ".."
+                || !p
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        })
+    {
+        return Err(
+            "Repository name may only contain letters, numbers, '.', '-', '_' (or owner/repo)"
+                .into(),
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+fn validate_remote_name(name: &str) -> Reply<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return Err("Invalid remote name".into());
+    }
+    Ok(trimmed.to_owned())
+}
+fn validate_remote_url(url: &str) -> Reply<String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Enter a valid remote URL".into());
+    }
+    Ok(trimmed.to_owned())
+}
+#[tauri::command]
+async fn git_remote_info(
+    window: tauri::WebviewWindow,
+    state: State<'_, Workspace>,
+) -> Reply<GitRemoteInfo> {
+    let label = window.label();
+    let raw = git(&state, label, &["remote", "-v"])?;
+    let remotes = parse_git_remotes(&raw);
+    let has_commits = git(&state, label, &["rev-parse", "--verify", "HEAD"]).is_ok();
+    let has_upstream = git(
+        &state,
+        label,
+        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+    )
+    .is_ok();
+    Ok(GitRemoteInfo {
+        remotes,
+        has_upstream,
+        has_commits,
+    })
+}
+#[tauri::command]
+async fn gh_status() -> GhStatus {
+    let Ok(bin) = cli::discover("gh") else {
+        return GhStatus {
+            installed: false,
+            authenticated: false,
+            user: None,
+        };
+    };
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(["auth", "status"])
+        .stdin(std::process::Stdio::null())
+        .env("PATH", augmented_path())
+        .kill_on_drop(true);
+    let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await
+    else {
+        return GhStatus {
+            installed: true,
+            authenticated: false,
+            user: None,
+        };
+    };
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let authenticated = out.status.success();
+    let user = if authenticated {
+        parse_gh_user(&combined)
+    } else {
+        None
+    };
+    GhStatus {
+        installed: true,
+        authenticated,
+        user,
+    }
+}
+#[tauri::command]
+async fn git_publish_github(
+    window: tauri::WebviewWindow,
+    state: State<'_, Workspace>,
+    name: String,
+    visibility: String,
+    description: Option<String>,
+    push: Option<bool>,
+) -> Reply<String> {
+    let label = window.label();
+    let repo_name = validate_repo_name(&name)?;
+    let vis_flag = match visibility.as_str() {
+        "private" => "--private",
+        "public" => "--public",
+        _ => return Err("Visibility must be private or public".into()),
+    };
+    let gh = cli::discover("gh").map_err(|_| {
+        "GitHub CLI (gh) was not found. Install it (`brew install gh`) and run `gh auth login`, or link a remote URL instead."
+            .to_owned()
+    })?;
+    let dir = root(&state, label)?;
+    if git(&state, label, &["rev-parse", "--git-dir"]).is_err() {
+        git(&state, label, &["init"])?;
+    }
+    if git(&state, label, &["remote", "get-url", "origin"]).is_ok() {
+        return Err(
+            "Remote 'origin' already exists. Push directly or update it in Link remote URL.".into(),
+        );
+    }
+    let has_commits = git(&state, label, &["rev-parse", "--verify", "HEAD"]).is_ok();
+    let should_push = push.unwrap_or(true) && has_commits;
+    let mut args: Vec<String> = vec![
+        "repo".into(),
+        "create".into(),
+        repo_name,
+        vis_flag.into(),
+        "--source=.".into(),
+        "--remote=origin".into(),
+    ];
+    if let Some(desc) = description
+        .map(|d| d.trim().to_owned())
+        .filter(|d| !d.is_empty())
+    {
+        args.push("--description".into());
+        args.push(desc);
+    }
+    if should_push {
+        args.push("--push".into());
+    }
+    let mut command = tokio::process::Command::new(gh);
+    command
+        .current_dir(&dir)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .env("PATH", augmented_path())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .kill_on_drop(true);
+    if let Some(askpass) = askpass_script() {
+        command
+            .env("SSH_ASKPASS", &askpass)
+            .env("SSH_ASKPASS_REQUIRE", "force")
+            .env("DISPLAY", ":0");
+    }
+    // SAFETY: setsid is async-signal-safe; it detaches gh/git from any controlling terminal.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    let out = tokio::time::timeout(std::time::Duration::from_secs(120), command.output())
+        .await
+        .map_err(|_| "gh repo create timed out after 2 minutes".to_owned())?
+        .map_err(|e| format!("Failed to run gh: {e}"))?;
+    if !out.status.success() {
+        let err = [&out.stderr, &out.stdout]
+            .iter()
+            .map(|b| String::from_utf8_lossy(b).trim().to_owned())
+            .find(|t| !t.is_empty())
+            .unwrap_or_else(|| format!("gh repo create failed ({})", out.status));
+        return Err(err);
+    }
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let url = combined
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("https://") || l.starts_with("http://"))
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            git(&state, label, &["remote", "get-url", "origin"])
+                .unwrap_or_default()
+                .trim()
+                .to_owned()
+        });
+    Ok(url)
+}
+#[tauri::command]
+async fn git_add_remote(
+    window: tauri::WebviewWindow,
+    state: State<'_, Workspace>,
+    url: String,
+    name: Option<String>,
+    push: Option<bool>,
+) -> Reply<String> {
+    let label = window.label();
+    let remote_name = validate_remote_name(name.as_deref().unwrap_or("origin"))?;
+    let remote_url = validate_remote_url(&url)?;
+    if git(&state, label, &["rev-parse", "--git-dir"]).is_err() {
+        git(&state, label, &["init"])?;
+    }
+    if git(&state, label, &["remote", "get-url", &remote_name]).is_ok() {
+        git(
+            &state,
+            label,
+            &["remote", "set-url", &remote_name, &remote_url],
+        )?;
+    } else {
+        git(&state, label, &["remote", "add", &remote_name, &remote_url])?;
+    }
+    if push.unwrap_or(false) && git(&state, label, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+        git_slow(&state, label, &["push", "-u", &remote_name, "HEAD"]).await?;
+    }
+    Ok(remote_url)
 }
 fn scrub_agent_environment(command: &mut CommandBuilder) {
     // API keys, and the marker of a parent Claude Code session.
@@ -1084,6 +1465,7 @@ fn main() {
             windows_list,
             window_focus,
             scratch_folder,
+            create_project,
             pick_folder,
             list_files,
             read_file,
@@ -1096,6 +1478,10 @@ fn main() {
             git_branches,
             git_checkout,
             git_action,
+            git_remote_info,
+            gh_status,
+            git_publish_github,
+            git_add_remote,
             workspace_state_get,
             workspace_state_set,
             recent_folders,
@@ -1242,5 +1628,52 @@ mod tests {
         let _ = child.kill();
         let _ = child.wait();
         assert!(result.unwrap().contains("received:levity-pty-ok"));
+    }
+
+    #[test]
+    fn remote_parsing_and_validation() {
+        let parsed = parse_git_remotes(
+            "origin\thttps://github.com/u/repo.git (fetch)\n\
+             origin\tgit@github.com:u/repo.git (push)\n\
+             upstream\thttps://github.com/org/repo.git (fetch)\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                RemoteEntry {
+                    name: "origin".into(),
+                    url: "git@github.com:u/repo.git".into(),
+                },
+                RemoteEntry {
+                    name: "upstream".into(),
+                    url: "https://github.com/org/repo.git".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            parse_gh_user("github.com\n  ✓ Logged in to github.com account keraliss (keyring)\n"),
+            Some("keraliss".into())
+        );
+        assert_eq!(
+            parse_gh_user("  ✓ Logged in to github.com as octocat (/Users/x/.config/gh)\n"),
+            Some("octocat".into())
+        );
+        assert_eq!(validate_repo_name("levity").unwrap(), "levity");
+        assert_eq!(
+            validate_repo_name("org/my_app.rs").unwrap(),
+            "org/my_app.rs"
+        );
+        assert!(validate_repo_name("").is_err());
+        assert!(validate_repo_name("--evil").is_err());
+        assert!(validate_repo_name("a/b/c").is_err());
+        assert!(validate_repo_name("bad name").is_err());
+        assert_eq!(validate_remote_name("origin").unwrap(), "origin");
+        assert!(validate_remote_name("-bad").is_err());
+        assert_eq!(
+            validate_remote_url("git@github.com:u/repo.git").unwrap(),
+            "git@github.com:u/repo.git"
+        );
+        assert!(validate_remote_url("--upload-pack=x").is_err());
+        assert!(validate_remote_url("https://example.com/a b").is_err());
     }
 }

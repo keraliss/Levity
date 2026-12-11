@@ -261,6 +261,30 @@ export type BranchList = { current: string; branches: string[] };
 export const gitBranches = () => call<BranchList>("git_branches");
 export const gitCheckout = (branch: string, create = false) =>
   call<string>("git_checkout", { branch, create });
+export type RemoteEntry = { name: string; url: string };
+export type GitRemoteInfo = {
+  remotes: RemoteEntry[];
+  hasUpstream: boolean;
+  hasCommits: boolean;
+};
+export type GhStatus = {
+  installed: boolean;
+  authenticated: boolean;
+  user?: string;
+};
+export const gitRemoteInfo = () => call<GitRemoteInfo>("git_remote_info");
+export const ghStatus = () => call<GhStatus>("gh_status");
+export const gitPublishGithub = (args: {
+  name: string;
+  visibility: "private" | "public";
+  description?: string;
+  push?: boolean;
+}) => call<string>("git_publish_github", args);
+export const gitAddRemote = (args: {
+  url: string;
+  name?: string;
+  push?: boolean;
+}) => call<string>("git_add_remote", args);
 
 /** Subscribe to every chat-event. Resolves to an unsubscribe function. */
 export function onChatEvent(

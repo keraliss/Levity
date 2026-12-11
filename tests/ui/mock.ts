@@ -466,6 +466,17 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
         noLocalModels: false,
         untracked: false,
         diffFails: false,
+        gitStatusError: "" as string,
+        remoteInfo: {
+          remotes: [{ name: "origin", url: "https://github.com/u/sample.git" }],
+          hasUpstream: true,
+          hasCommits: true,
+        } as any,
+        ghStatus: {
+          installed: true,
+          authenticated: true,
+          user: "octocat",
+        } as any,
         contextTokens: 1500,
         cliModelsFail: false,
         send: null as any,
@@ -564,10 +575,35 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
                   ];
           if (command === "read_file")
             return `// ${args.path}\nexport const value = 1;`;
-          if (command === "git_status")
+          if (command === "git_status") {
+            if (w.__test.gitStatusError)
+              throw new Error(w.__test.gitStatusError);
             return `## main\0${staged ? "M " : " M"} alpha.ts\0${
               w.__test.tor ? " M tor.sh\0" : ""
             }${w.__test.untracked ? "?? new.ts\0" : ""}`;
+          }
+          if (command === "git_remote_info") return w.__test.remoteInfo;
+          if (command === "gh_status") return w.__test.ghStatus;
+          if (command === "git_publish_github") {
+            const url = `https://github.com/${w.__test.ghStatus?.user ?? "user"}/${args.name}`;
+            w.__test.gitStatusError = "";
+            w.__test.remoteInfo = {
+              remotes: [{ name: "origin", url: `${url}.git` }],
+              hasUpstream: Boolean(args.push),
+              hasCommits: Boolean(w.__test.remoteInfo?.hasCommits),
+            };
+            return url;
+          }
+          if (command === "git_add_remote") {
+            const name = args.name || "origin";
+            w.__test.gitStatusError = "";
+            w.__test.remoteInfo = {
+              remotes: [{ name, url: args.url }],
+              hasUpstream: Boolean(args.push),
+              hasCommits: Boolean(w.__test.remoteInfo?.hasCommits),
+            };
+            return args.url;
+          }
           if (command === "git_file_diff") {
             if (w.__test.diffFails) throw new Error("git exploded");
             if (args.path === "new.ts")
