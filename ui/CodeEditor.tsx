@@ -83,8 +83,8 @@ const levityTheme = EditorView.theme(
   {
     "&": {
       height: "100%",
-      backgroundColor: "#14161a",
-      color: "#d4d9e3",
+      backgroundColor: "#151515",
+      color: "var(--text-primary, #e0e0e0)",
       fontSize: "13px",
       fontFamily: '"SFMono-Regular", Menlo, Monaco, Consolas, monospace',
     },
@@ -93,40 +93,41 @@ const levityTheme = EditorView.theme(
       lineHeight: "1.6",
     },
     ".cm-gutters": {
-      backgroundColor: "#14161a",
-      color: "#555e6e",
-      borderRight: "1px solid #22262f",
+      backgroundColor: "#151515",
+      color: "var(--text-faint, #5e5e5e)",
+      borderRight: "1px solid var(--island-border, #262626)",
       paddingRight: "4px",
     },
     ".cm-activeLineGutter": {
-      backgroundColor: "#1b1f27",
-      color: "#9aa5b8",
+      backgroundColor: "var(--bg-hover, #1e1e1e)",
+      color: "var(--text-secondary, #b0b0b0)",
     },
     ".cm-activeLine": {
-      backgroundColor: "rgba(158, 174, 255, 0.055)",
+      backgroundColor: "var(--bg-hover, rgba(255, 255, 255, 0.04))",
     },
     ".cm-selectionBackground, ::selection": {
-      backgroundColor: "rgba(122, 146, 255, 0.28) !important",
+      backgroundColor:
+        "var(--accent-soft, rgba(224, 164, 88, 0.22)) !important",
     },
     ".cm-cursor": {
-      borderLeftColor: "#9eaeff",
+      borderLeftColor: "var(--accent, #e0a458)",
     },
     ".cm-panels": {
-      backgroundColor: "#181b21",
-      color: "#c9ced8",
-      borderColor: "#262b35",
+      backgroundColor: "var(--island-bg-strong, #1c1c1c)",
+      color: "var(--text-secondary, #c4c4c4)",
+      borderColor: "var(--island-border, #2a2a2a)",
     },
     ".cm-textfield": {
-      backgroundColor: "#121418",
-      color: "#e2e6ef",
-      border: "1px solid #303746",
+      backgroundColor: "var(--island-surface, #141414)",
+      color: "var(--text-primary, #ececec)",
+      border: "1px solid var(--island-border-strong, #333333)",
       borderRadius: "4px",
     },
     ".cm-button": {
       backgroundImage: "none",
-      backgroundColor: "#252a35",
-      color: "#d5dbe6",
-      border: "1px solid #343b4a",
+      backgroundColor: "var(--island-elevated, #262626)",
+      color: "var(--text-primary, #e0e0e0)",
+      border: "1px solid var(--island-border-strong, #383838)",
       borderRadius: "4px",
     },
   },
@@ -138,6 +139,7 @@ export function CodeEditor({
   text,
   error,
   dirty,
+  jumpTo,
   onChange,
   onSave,
   onAskAi,
@@ -149,8 +151,9 @@ export function CodeEditor({
   text: string;
   error?: string;
   dirty: boolean;
+  jumpTo?: { line: number; seq: number };
   onChange: (next: string) => void;
-  onSave: (content: string) => Promise<void>;
+  onSave: (content: string) => Promise<boolean | void>;
   onAskAi: (prompt: string) => void;
   onRefresh: () => void;
   onEditor: () => void;
@@ -177,9 +180,11 @@ export function CodeEditor({
     if (!view || saving) return;
     setSaving(true);
     try {
-      await callbacks.current.onSave(view.state.doc.toString());
-      setJustSaved(true);
-      window.setTimeout(() => setJustSaved(false), 1500);
+      const saved = await callbacks.current.onSave(view.state.doc.toString());
+      if (saved !== false) {
+        setJustSaved(true);
+        window.setTimeout(() => setJustSaved(false), 1500);
+      }
     } finally {
       setSaving(false);
     }
@@ -285,6 +290,20 @@ export function CodeEditor({
       });
     }
   }, [text, dirty]);
+
+  // Navigate to a requested line (e.g., clicking a match in SearchModal).
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view || !jumpTo || jumpTo.line < 1) return;
+    const lineNum = Math.min(Math.max(1, jumpTo.line), view.state.doc.lines);
+    const lineInfo = view.state.doc.line(lineNum);
+    view.dispatch({
+      selection: { anchor: lineInfo.from },
+      effects: EditorView.scrollIntoView(lineInfo.from, { y: "center" }),
+    });
+    setCursor({ line: lineInfo.number, col: 1 });
+    view.focus();
+  }, [jumpTo?.line, jumpTo?.seq, text]);
 
   return (
     <div className="viewer editor-viewer">

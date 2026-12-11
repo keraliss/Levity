@@ -79,7 +79,17 @@ pub fn scrubbed_variables() -> impl Iterator<Item = &'static str> {
     levity::agents::env::SCRUBBED_VARIABLES
         .iter()
         .copied()
-        .chain(["CLAUDECODE"])
+        .chain([
+            "CLAUDECODE",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "CODEX_API_KEY",
+            "ANTHROPIC_BASE_URL",
+            "OPENAI_BASE_URL",
+            "CLAUDE_CODE_USE_BEDROCK",
+            "CLAUDE_CODE_USE_VERTEX",
+            "CLAUDE_CODE_USE_FOUNDRY",
+        ])
 }
 
 pub fn signal_group(pid: u32, signal: i32) {
@@ -190,10 +200,24 @@ impl CliProcess {
         let (tx, lines) = mpsc::unbounded_channel();
         if let Some(stdout) = child.stdout.take() {
             tokio::spawn(async move {
-                let mut reader = BufReader::new(stdout).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    if tx.send(line).is_err() {
-                        break;
+                let mut reader = BufReader::new(stdout);
+                let mut buf = Vec::new();
+                loop {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if buf.ends_with(b"\n") {
+                                buf.pop();
+                            }
+                            if buf.ends_with(b"\r") {
+                                buf.pop();
+                            }
+                            let line = String::from_utf8_lossy(&buf).into_owned();
+                            if tx.send(line).is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
             });
@@ -202,17 +226,26 @@ impl CliProcess {
         if let Some(err) = child.stderr.take() {
             let tail = stderr.clone();
             tokio::spawn(async move {
-                let mut reader = BufReader::new(err).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
-                    let line = line.trim().to_owned();
-                    if line.is_empty() || line.starts_with("Reading additional input from stdin") {
-                        continue;
+                let mut reader = BufReader::new(err);
+                let mut buf = Vec::new();
+                loop {
+                    buf.clear();
+                    match reader.read_until(b'\n', &mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            let line = String::from_utf8_lossy(&buf).trim().to_owned();
+                            if line.is_empty()
+                                || line.starts_with("Reading additional input from stdin")
+                            {
+                                continue;
+                            }
+                            let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
+                            if tail.len() == 20 {
+                                tail.pop_front();
+                            }
+                            tail.push_back(line);
+                        }
                     }
-                    let mut tail = tail.lock().unwrap_or_else(|e| e.into_inner());
-                    if tail.len() == 20 {
-                        tail.pop_front();
-                    }
-                    tail.push_back(line);
                 }
             });
         }
@@ -257,9 +290,7 @@ impl CliProcess {
 
     /// Kills the whole process group and reaps the child.
     pub async fn kill(&mut self) {
-        if self.alive() {
-            signal_group(self.pid, libc::SIGKILL);
-        }
+        signal_group(self.pid, libc::SIGKILL);
         let _ = self.child.kill().await;
     }
 
@@ -286,9 +317,7 @@ impl CliProcess {
 
 impl Drop for CliProcess {
     fn drop(&mut self) {
-        if self.alive() {
-            signal_group(self.pid, libc::SIGKILL);
-        }
+        signal_group(self.pid, libc::SIGKILL);
     }
 }
 

@@ -7,11 +7,14 @@ type Walk = {
 };
 const cache = new Map<string, Walk>();
 
-async function walk(): Promise<Entry[]> {
+async function walk(projectPath: string): Promise<Entry[]> {
   const files: Entry[] = [];
   const queue = [""];
   while (queue.length && files.length < 10000) {
-    const entries = await call<Entry[]>("list_files", { path: queue.shift()! });
+    const entries = await call<Entry[]>("list_files", {
+      path: queue.shift()!,
+      projectPath,
+    });
     for (const e of entries) {
       if (e.directory) queue.push(e.path);
       else files.push(e);
@@ -28,7 +31,7 @@ export function folderFiles(folder: string): Promise<Entry[]> {
   const entry = cache.get(folder) ?? { files: null, stale: true };
   cache.set(folder, entry);
   if (entry.stale && !entry.running) {
-    entry.running = walk().then(
+    entry.running = walk(folder).then(
       (files) => {
         entry.files = files;
         entry.stale = false;

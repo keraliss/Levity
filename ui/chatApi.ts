@@ -250,17 +250,44 @@ export type FileDiff = {
   oldPath?: string;
   hunks: DiffHunk[];
 };
-export const gitFileDiff = (path: string, staged: boolean) =>
-  call<FileDiff>("git_file_diff", { path, staged });
+export const gitFileDiff = (
+  path: string,
+  staged: boolean,
+  projectPath?: string,
+) =>
+  call<FileDiff>("git_file_diff", {
+    path,
+    staged,
+    ...(projectPath ? { projectPath } : {}),
+  });
 export const gitStageHunk = (
   path: string,
   hunkIndex: number,
   staged: boolean,
-) => call<null>("git_stage_hunk", { path, hunkIndex, staged });
+  projectPath?: string,
+) =>
+  call<null>("git_stage_hunk", {
+    path,
+    hunkIndex,
+    staged,
+    ...(projectPath ? { projectPath } : {}),
+  });
 export type BranchList = { current: string; branches: string[] };
-export const gitBranches = () => call<BranchList>("git_branches");
-export const gitCheckout = (branch: string, create = false) =>
-  call<string>("git_checkout", { branch, create });
+export const gitBranches = (projectPath?: string) =>
+  call<BranchList>(
+    "git_branches",
+    projectPath ? { projectPath } : undefined,
+  );
+export const gitCheckout = (
+  branch: string,
+  create = false,
+  projectPath?: string,
+) =>
+  call<string>("git_checkout", {
+    branch,
+    create,
+    ...(projectPath ? { projectPath } : {}),
+  });
 export type RemoteEntry = { name: string; url: string };
 export type GitRemoteInfo = {
   remotes: RemoteEntry[];
@@ -272,7 +299,11 @@ export type GhStatus = {
   authenticated: boolean;
   user?: string;
 };
-export const gitRemoteInfo = () => call<GitRemoteInfo>("git_remote_info");
+export const gitRemoteInfo = (projectPath?: string) =>
+  call<GitRemoteInfo>(
+    "git_remote_info",
+    projectPath ? { projectPath } : undefined,
+  );
 export const ghStatus = () => call<GhStatus>("gh_status");
 export const gitPublishGithub = (args: {
   name: string;
@@ -311,35 +342,46 @@ export const formatGb = (bytes: number) =>
 // One runtime status shared by every panel and the footer.
 let runtime: RuntimeStatus = { state: "stopped" };
 const watchers = new Set<() => void>();
+let runtimeEventSeq = 0;
 const publish = (status: RuntimeStatus) => {
+  runtimeEventSeq++;
   runtime = status;
   watchers.forEach((w) => w());
 };
 let unlistenRuntime: (() => void) | null = null;
 let subscribers = 0;
+let runtimeGen = 0;
 
 /** Live status of the managed local runtime, shared across the app. */
 export function useRuntime(): RuntimeStatus {
   useEffect(() => {
     subscribers++;
-    let disposed = false;
     if (subscribers === 1) {
-      void onRuntimeStatus(publish)
+      const gen = ++runtimeGen;
+      const startSeq = runtimeEventSeq;
+      void onRuntimeStatus((status) => {
+        if (gen !== runtimeGen) return;
+        publish(status);
+      })
         .then((fn) => {
-          if (disposed && subscribers === 0) fn();
-          else unlistenRuntime = fn;
+          if (subscribers === 0 || gen !== runtimeGen) fn();
+          else {
+            unlistenRuntime?.();
+            unlistenRuntime = fn;
+          }
         })
         .catch(() => {});
       runtimeStatus()
         .then((s) => {
-          if (runtime.state === "stopped") publish(s);
+          if (gen !== runtimeGen || runtimeEventSeq !== startSeq) return;
+          publish(s);
         })
         .catch(() => {});
     }
     return () => {
-      disposed = true;
       subscribers--;
       if (subscribers === 0) {
+        runtimeGen++;
         unlistenRuntime?.();
         unlistenRuntime = null;
       }

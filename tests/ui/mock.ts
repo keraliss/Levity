@@ -527,7 +527,7 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
               : null;
           if (command === "pick_folder") {
             if (w.__test.failPick) throw new Error("Picker unavailable");
-            return "/tmp/sample";
+            return w.__test.pickFolderResult ?? "/tmp/sample";
           }
           if (command === "open_path")
             return {
@@ -553,10 +553,13 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
             command === "open_url" ||
             command === "notify" ||
             command === "chat_compact" ||
-            command === "chat_rewind"
+            command === "chat_rewind" ||
+            command === "close_project_path" ||
+            command === "cancel_search"
           )
             return null;
-          if (command === "list_files")
+          if (command === "list_files") {
+            if (w.__test.onListFiles) return await w.__test.onListFiles(args);
             return args.path === "src"
               ? [
                   {
@@ -573,9 +576,22 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
                     { name: "alpha.ts", path: "alpha.ts", directory: false },
                     { name: "beta.ts", path: "beta.ts", directory: false },
                   ];
-          if (command === "read_file")
+          }
+          if (command === "read_file") {
+            if (w.__test.onReadFile) return await w.__test.onReadFile(args);
             return `// ${args.path}\nexport const value = 1;`;
+          }
+          if (command === "write_file") {
+            if (w.__test.onWriteFile) return await w.__test.onWriteFile(args);
+            return null;
+          }
+          if (command === "search_files") {
+            if (w.__test.onSearchFiles)
+              return await w.__test.onSearchFiles(args);
+            return [];
+          }
           if (command === "git_status") {
+            if (w.__test.onGitStatus) return await w.__test.onGitStatus(args);
             if (w.__test.gitStatusError)
               throw new Error(w.__test.gitStatusError);
             return `## main\0${staged ? "M " : " M"} alpha.ts\0${
@@ -690,6 +706,7 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
           }
           if (command === "git_diff") return "@@ -1 +1 @@\n-old\n+new";
           if (command === "git_action") {
+            if (w.__test.onGitAction) return await w.__test.onGitAction(args);
             if (args.action === "stage") staged = true;
             if (args.action === "unstage") staged = false;
             return "";
@@ -709,6 +726,7 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
           )
             return null;
           if (command === "plugin:event|listen") {
+            if (w.__test.onListen) await w.__test.onListen(args);
             const id = sequence++;
             listeners.set(id, { event: args.event, handler: args.handler });
             return id;

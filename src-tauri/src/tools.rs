@@ -340,6 +340,89 @@ pub fn apply_edit(
     }
 }
 
+/// Applies an edit while preserving unrelated line endings in mixed-ending files.
+/// Tries exact matching first; if that finds 0 matches and CRLF is involved, matches
+/// newline-tolerantly and splices only the matched spans back into the original text.
+pub fn apply_edit_preserving_endings(
+    content: &str,
+    old: &str,
+    new: &str,
+    replace_all: bool,
+) -> Result<(String, usize), String> {
+    if old.is_empty() {
+        return Err("old_string must not be empty (use write_file to create a file)".into());
+    }
+    if old == new {
+        return Err("old_string and new_string are identical".into());
+    }
+    let exact_count = content.matches(old).count();
+    if exact_count > 0 {
+        return apply_edit(content, old, new, replace_all);
+    }
+    if !content.contains("\r\n") && !old.contains("\r\n") {
+        return apply_edit(content, old, new, replace_all);
+    }
+
+    // Build LF-normalized content alongside a byte-offset map back into `content`.
+    let bytes = content.as_bytes();
+    let mut norm = String::with_capacity(content.len());
+    let mut map: Vec<usize> = Vec::with_capacity(content.len() + 1);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            map.push(i);
+            norm.push('\n');
+            i += 2;
+        } else {
+            let ch = content[i..].chars().next().unwrap();
+            let ch_len = ch.len_utf8();
+            for offset in 0..ch_len {
+                map.push(i + offset);
+            }
+            norm.push(ch);
+            i += ch_len;
+        }
+    }
+    map.push(content.len());
+
+    let norm_old = old.replace("\r\n", "\n");
+    let norm_new = new.replace("\r\n", "\n");
+    if norm_old == norm_new {
+        return Err("old_string and new_string are identical".into());
+    }
+
+    let matches: Vec<(usize, usize)> = norm
+        .match_indices(&norm_old)
+        .map(|(start, m)| (map[start], map[start + m.len()]))
+        .collect();
+    match matches.len() {
+        0 => Err("old_string was not found in the file. Read the file and copy the text exactly, including whitespace.".into()),
+        n if n > 1 && !replace_all => Err(format!(
+            "old_string appears {n} times in the file. Include more surrounding context to make it unique, or set replace_all to true."
+        )),
+        n => {
+            let mut out = String::with_capacity(content.len());
+            let mut cursor = 0;
+            for (orig_start, orig_end) in matches {
+                out.push_str(&content[cursor..orig_start]);
+                let span = &content[orig_start..orig_end];
+                let has_crlf = span.contains("\r\n");
+                let has_lf = span.replace("\r\n", "").contains('\n');
+                if has_crlf && !has_lf {
+                    out.push_str(&norm_new.replace('\n', "\r\n"));
+                } else if !has_crlf && has_lf {
+                    out.push_str(&norm_new);
+                } else {
+                    out.push_str(new);
+                }
+                cursor = orig_end;
+            }
+            out.push_str(&content[cursor..]);
+            Ok((out, n))
+        }
+    }
+}
+
 fn edit_file(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     let given = required(args, "path")?;
     let old = required(args, "old_string")?;
@@ -347,8 +430,10 @@ fn edit_file(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     let path = resolve(&ctx.cwd, given);
     let content =
         std::fs::read_to_string(&path).map_err(|e| format!("Cannot read {given}: {e}"))?;
-    let (updated, n) = apply_edit(&content, old, new, bool_arg(args, "replace_all"))?;
-    std::fs::write(&path, updated).map_err(|e| format!("Cannot write {given}: {e}"))?;
+    let (updated, n) =
+        apply_edit_preserving_endings(&content, old, new, bool_arg(args, "replace_all"))?;
+    crate::fs_safe::replace_existing_file(&path, updated.as_bytes())
+        .map_err(|e| format!("Cannot write {given}: {e}"))?;
     Ok(format!(
         "Edited {given} ({n} replacement{})",
         if n == 1 { "" } else { "s" }
@@ -525,16 +610,107 @@ impl Drop for GroupKill {
     }
 }
 
+const BASH_CAPTURE_LIMIT: usize = 256 * 1024;
+const BASH_CAPTURE_HEAD: usize = BASH_CAPTURE_LIMIT / 2;
+const BASH_CAPTURE_TAIL: usize = BASH_CAPTURE_LIMIT - BASH_CAPTURE_HEAD;
+const BASH_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct BoundedCapture {
+    head: Vec<u8>,
+    tail: std::collections::VecDeque<u8>,
+    dropped: usize,
+    head_limit: usize,
+    tail_limit: usize,
+}
+
+impl BoundedCapture {
+    fn new(head_limit: usize, tail_limit: usize) -> Self {
+        Self {
+            head: Vec::new(),
+            tail: std::collections::VecDeque::new(),
+            dropped: 0,
+            head_limit,
+            tail_limit,
+        }
+    }
+
+    fn push(&mut self, mut slice: &[u8]) {
+        if self.head.len() < self.head_limit {
+            let take = (self.head_limit - self.head.len()).min(slice.len());
+            self.head.extend_from_slice(&slice[..take]);
+            slice = &slice[take..];
+        }
+        if slice.is_empty() {
+            return;
+        }
+        if self.tail_limit == 0 {
+            self.dropped += slice.len();
+            return;
+        }
+        if slice.len() >= self.tail_limit {
+            self.dropped += self.tail.len() + (slice.len() - self.tail_limit);
+            self.tail.clear();
+            self.tail.extend(&slice[slice.len() - self.tail_limit..]);
+        } else {
+            let overflow = (self.tail.len() + slice.len()).saturating_sub(self.tail_limit);
+            if overflow > 0 {
+                self.tail.drain(..overflow);
+                self.dropped += overflow;
+            }
+            self.tail.extend(slice);
+        }
+    }
+
+    fn render(&self) -> String {
+        if self.dropped == 0 {
+            let mut combined = Vec::with_capacity(self.head.len() + self.tail.len());
+            combined.extend_from_slice(&self.head);
+            combined.extend(self.tail.iter().copied());
+            String::from_utf8_lossy(&combined).into_owned()
+        } else {
+            let head_str = String::from_utf8_lossy(&self.head);
+            let tail_bytes: Vec<u8> = self.tail.iter().copied().collect();
+            let tail_str = String::from_utf8_lossy(&tail_bytes);
+            format!(
+                "{head_str}\n… ({} bytes omitted) …\n{tail_str}",
+                self.dropped
+            )
+        }
+    }
+}
+
 fn spawn_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
     pipe: Option<R>,
-) -> tokio::task::JoinHandle<Vec<u8>> {
-    tokio::spawn(async move {
-        let mut buf = Vec::new();
+) -> (
+    std::sync::Arc<std::sync::Mutex<BoundedCapture>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let shared = std::sync::Arc::new(std::sync::Mutex::new(BoundedCapture::new(
+        BASH_CAPTURE_HEAD,
+        BASH_CAPTURE_TAIL,
+    )));
+    let buf_ref = shared.clone();
+    let handle = tokio::spawn(async move {
         if let Some(mut pipe) = pipe {
-            let _ = pipe.read_to_end(&mut buf).await;
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut guard = buf_ref.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.push(&chunk[..n]);
+                    }
+                }
+            }
         }
-        buf
-    })
+    });
+    (shared, handle)
+}
+
+async fn drain_reader(mut handle: tokio::task::JoinHandle<()>, deadline: tokio::time::Instant) {
+    if tokio::time::timeout_at(deadline, &mut handle).await.is_err() {
+        handle.abort();
+    }
 }
 
 async fn bash(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
@@ -556,6 +732,9 @@ async fn bash(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
         .env("NO_COLOR", "1")
         .env("GIT_PAGER", "cat")
         .env("PAGER", "cat")
+        .env("GIT_EDITOR", "true")
+        .env("EDITOR", "true")
+        .env_remove("CLAUDECODE")
         .kill_on_drop(true)
         .process_group(0);
     levity::agents::env::scrub(&mut command);
@@ -563,25 +742,21 @@ async fn bash(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
         .spawn()
         .map_err(|e| format!("Cannot start shell: {e}"))?;
     let mut group = GroupKill(child.id());
-    let stdout = spawn_reader(child.stdout.take());
-    let stderr = spawn_reader(child.stderr.take());
+    let (stdout_buf, stdout_task) = spawn_reader(child.stdout.take());
+    let (stderr_buf, stderr_task) = spawn_reader(child.stderr.take());
     let status = tokio::time::timeout(Duration::from_secs(secs), child.wait()).await;
     let timed_out = status.is_err();
     if !timed_out {
         group.0 = None; // shell exited; leave any intentionally backgrounded jobs alone
     }
     drop(group);
-    let collect = |h: tokio::task::JoinHandle<Vec<u8>>| async move {
-        tokio::time::timeout(Duration::from_secs(2), h)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or_default()
-    };
-    let out = collect(stdout).await;
-    let err = collect(stderr).await;
-    let mut text = String::from_utf8_lossy(&out).into_owned();
-    let err = String::from_utf8_lossy(&err);
+    let drain_deadline = tokio::time::Instant::now() + BASH_DRAIN_TIMEOUT;
+    tokio::join!(
+        drain_reader(stdout_task, drain_deadline),
+        drain_reader(stderr_task, drain_deadline),
+    );
+    let mut text = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).render();
+    let err = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).render();
     if !err.trim().is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -829,5 +1004,70 @@ mod tests {
             "<html><head><style>x{}</style><script>var a;</script></head><body><h1>Title</h1><p>a &amp; b</p></body></html>",
         );
         assert_eq!(t, "Title\n\na & b");
+    }
+
+    #[test]
+    fn mixed_line_endings_are_preserved_outside_edited_spans() {
+        let mixed = "line1\r\nline2\nline3\n";
+        // Exact LF edit inside a file that has an earlier CRLF must not rewrite the CRLF or convert LF to CRLF.
+        let (updated, n) =
+            apply_edit_preserving_endings(mixed, "line2\nline3", "LINE2\nLINE3", false).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(updated, "line1\r\nLINE2\nLINE3\n");
+
+        // Newline-tolerant edit on the CRLF span adapts only that span and keeps trailing LF intact.
+        let (updated, n) =
+            apply_edit_preserving_endings(mixed, "line1\nline2", "ONE\nTWO", false).unwrap();
+        assert_eq!(n, 1);
+        assert_eq!(updated, "ONE\r\nTWO\nline3\n");
+    }
+
+    #[tokio::test]
+    async fn edit_file_follows_symlink_and_preserves_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("deploy.sh");
+        std::fs::write(&target, "#!/bin/sh\necho v1\n").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = dir.path().join("link.sh");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        let c = ctx(dir.path());
+        let r = execute(
+            "edit_file",
+            &json!({"path": "link.sh", "old_string": "echo v1", "new_string": "echo v2"}),
+            &c,
+        )
+        .await;
+        assert!(r.ok, "{}", r.output);
+        assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "#!/bin/sh\necho v2\n"
+        );
+        assert_eq!(target.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+    }
+
+    #[tokio::test]
+    async fn bounded_capture_keeps_head_and_tail_and_drain_aborts_stuck_reader() {
+        let mut cap = BoundedCapture::new(16, 16);
+        cap.push(b"HEAD_0123456789_");
+        cap.push(&vec![b'x'; 200]);
+        cap.push(b"FINAL_ERROR_LINE");
+        let rendered = cap.render();
+        assert!(rendered.starts_with("HEAD_0123456789_"), "{rendered}");
+        assert!(rendered.ends_with("FINAL_ERROR_LINE"), "{rendered}");
+        assert!(rendered.contains("200 bytes omitted"), "{rendered}");
+
+        // Verify a hung reader task is aborted once the shared drain deadline expires.
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let stuck = tokio::spawn(async move {
+            let _guard = tx;
+            std::future::pending::<()>().await;
+        });
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(30);
+        drain_reader(stuck, deadline).await;
+        // Once aborted, the task drops `_guard`, closing `rx`.
+        assert!(rx.await.is_err(), "stuck reader task was not aborted");
     }
 }

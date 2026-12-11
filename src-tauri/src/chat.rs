@@ -288,11 +288,39 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    use std::io::Write as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let existing_mode = std::fs::symlink_metadata(path)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.permissions().mode() & 0o7777);
+    let tmp = parent.join(format!(".levity-tmp-{}", uuid::Uuid::new_v4().simple()));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    let write_res = file.write_all(bytes).and_then(|_| file.flush());
+    if let Err(e) = write_res {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
     }
-    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+    if let Some(mode) = existing_mode
+        && let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(mode))
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    drop(file);
     std::fs::rename(&tmp, path).map_err(|e| {
         let _ = std::fs::remove_file(&tmp);
         e.to_string()
@@ -2477,19 +2505,68 @@ async fn codex_turn(
             let _ = tokio::time::timeout(STOP_GRACE, proc.child.wait()).await;
             Ok(())
         }
-        Some(Some(error)) => Err(Some(error)),
-        None => {
-            if thread.is_some() && turn.data().codex_thread == thread {
-                // A thread that can't be resumed would fail forever; start fresh next time.
-                let message = proc.exit_message("Codex").await;
-                if message.contains("resume") || message.contains("thread") {
-                    turn.data().codex_thread = None;
-                }
-                return Err(Some(message));
+        Some(Some(error)) => {
+            if thread.is_some()
+                && turn.data().codex_thread == thread
+                && is_codex_resume_error(&error)
+            {
+                turn.data().codex_thread = None;
             }
-            Err(Some(proc.exit_message("Codex").await))
+            Err(Some(error))
+        }
+        None => {
+            let message = proc.exit_message("Codex").await;
+            if thread.is_some()
+                && turn.data().codex_thread == thread
+                && is_codex_resume_error(&message)
+            {
+                turn.data().codex_thread = None;
+            }
+            Err(Some(message))
         }
     }
+}
+
+/// Returns true only when `message` specifically indicates that a Codex resume thread
+/// no longer exists or cannot be resumed (never on generic missing-dependency "not found").
+fn is_codex_resume_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("no such thread")
+        || lower.contains("thread not found")
+        || lower.contains("thread_not_found")
+        || lower.contains("invalid thread")
+        || lower.contains("unknown thread")
+        || lower.contains("session not found")
+        || lower.contains("cannot resume")
+        || lower.contains("failed to resume")
+        || (lower.contains("thread")
+            && (lower.contains("not found")
+                || lower.contains("does not exist")
+                || lower.contains("expired")))
+        || (lower.contains("resume")
+            && (lower.contains("not found")
+                || lower.contains("does not exist")
+                || lower.contains("invalid")))
+}
+
+/// Returns true only when `message` specifically indicates that an Antigravity conversation
+/// cannot be resumed (never on generic missing-dependency "not found").
+fn is_agy_resume_error(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("unknown conversation")
+        || lower.contains("invalid conversation")
+        || lower.contains("conversation not found")
+        || lower.contains("no such conversation")
+        || lower.contains("cannot resume")
+        || lower.contains("failed to resume")
+        || (lower.contains("conversation")
+            && (lower.contains("not found")
+                || lower.contains("does not exist")
+                || lower.contains("expired")))
+        || (lower.contains("resume")
+            && (lower.contains("not found")
+                || lower.contains("does not exist")
+                || lower.contains("invalid")))
 }
 
 async fn agy_turn(
@@ -2550,7 +2627,15 @@ async fn agy_turn(
             let _ = tokio::time::timeout(STOP_GRACE, proc.child.wait()).await;
             Ok(())
         }
-        Some(Some(error)) => Err(Some(error)),
+        Some(Some(error)) => {
+            if conversation.is_some()
+                && turn.data().agy_conversation == conversation
+                && is_agy_resume_error(&error)
+            {
+                turn.data().agy_conversation = None;
+            }
+            Err(Some(error))
+        }
         None => {
             let status = tokio::time::timeout(STOP_GRACE, proc.child.wait())
                 .await
@@ -2559,14 +2644,14 @@ async fn agy_turn(
             if status.is_some_and(|s| s.success()) {
                 Ok(())
             } else {
-                if conversation.is_some() && turn.data().agy_conversation == conversation {
-                    let message = proc.exit_message("Antigravity").await;
-                    if message.contains("conversation") || message.contains("resume") {
-                        turn.data().agy_conversation = None;
-                    }
-                    return Err(Some(message));
+                let message = proc.exit_message("Antigravity").await;
+                if conversation.is_some()
+                    && turn.data().agy_conversation == conversation
+                    && is_agy_resume_error(&message)
+                {
+                    turn.data().agy_conversation = None;
                 }
-                Err(Some(proc.exit_message("Antigravity").await))
+                Err(Some(message))
             }
         }
     }
@@ -4538,5 +4623,35 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
         // The transcript keeps the newest parts within its budget.
         let text = render_transcript(&history, 60);
         assert!(text.contains("a6") && !text.contains("u1"));
+    }
+
+    #[test]
+    fn resume_error_classifiers_ignore_generic_not_found() {
+        // Generic missing dependencies / files must NOT clear a saved resume id.
+        for generic in [
+            "sh: node: command not found",
+            "Error: ENOENT: file not found",
+            "ModuleNotFoundError: No module named foo (not found)",
+        ] {
+            assert!(!is_codex_resume_error(generic), "codex misclassified: {generic}");
+            assert!(!is_agy_resume_error(generic), "agy misclassified: {generic}");
+        }
+        // Provider-specific resume failures MUST be classified as resume errors.
+        for codex_err in [
+            "Error: no such thread thr_123",
+            "thread_not_found",
+            "Cannot resume session: invalid thread id",
+            "Thread thr_9 does not exist",
+        ] {
+            assert!(is_codex_resume_error(codex_err), "codex missed: {codex_err}");
+        }
+        for agy_err in [
+            "Error: unknown conversation conv-1",
+            "Conversation conv-1 not found",
+            "Cannot resume expired conversation",
+            "invalid conversation id",
+        ] {
+            assert!(is_agy_resume_error(agy_err), "agy missed: {agy_err}");
+        }
     }
 }

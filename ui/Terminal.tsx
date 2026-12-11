@@ -5,6 +5,21 @@ import { listen } from "@tauri-apps/api/event";
 import { call } from "./ipc";
 import { isAppShortcut } from "./keys";
 import "@xterm/xterm/css/xterm.css";
+
+/** xterm colours from the active theme's CSS variables (neutral fallbacks). */
+function terminalTheme() {
+  const css = getComputedStyle(document.documentElement);
+  const v = (name: string, fallback: string) =>
+    css.getPropertyValue(name).trim() || fallback;
+  const light = css.colorScheme === "light";
+  return {
+    background: light ? "#fafafa" : "#151515",
+    foreground: v("--text-primary", light ? "#1f1f1f" : "#d6d6d6"),
+    cursor: v("--accent", "#e0a458"),
+    cursorAccent: light ? "#fafafa" : "#151515",
+    selectionBackground: light ? "#d6d6d6" : "#3a3a3a",
+  };
+}
 export type SessionKind = "shell" | "claude" | "codex" | "agy";
 export type SessionStatus = "starting" | "running" | "exited" | "error";
 export function Terminal({
@@ -35,12 +50,15 @@ export function Terminal({
       cursorBlink: true,
       scrollback: 10000,
       allowProposedApi: false,
-      theme: {
-        background: "#15171a",
-        foreground: "#c9ced8",
-        cursor: "#9eaeff",
-        selectionBackground: "#3d4566",
-      },
+      theme: terminalTheme(),
+    });
+    // Follow the app theme: xterm paints on a canvas, so it needs real colours.
+    const themeObserver = new MutationObserver(() => {
+      term.options.theme = terminalTheme();
+    });
+    themeObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
     });
     terminalRef.current = term;
     // Let app shortcuts (toggle terminal, new tab, ...) bubble to the window
@@ -147,6 +165,7 @@ export function Terminal({
     return () => {
       disposed = true;
       observer.disconnect();
+      themeObserver.disconnect();
       input.dispose();
       unlisteners.forEach((fn) => fn());
       if (id !== undefined) void call("terminal_close", { id }).catch(() => {});

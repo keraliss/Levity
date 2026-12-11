@@ -3,6 +3,7 @@ mod chat;
 mod claude_cli;
 mod cli;
 mod codex_cli;
+mod fs_safe;
 mod git_diff;
 mod providers;
 mod runtime;
@@ -15,13 +16,13 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use settings::Settings;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io::{Read, Write},
     path::{Path, PathBuf},
     process::Command,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
 };
 use tauri::{Emitter, Manager, State};
@@ -41,10 +42,14 @@ struct Terminal {
 #[derive(Default)]
 struct Workspace {
     roots: Mutex<HashMap<String, PathBuf>>,
+    /// All project roots currently open as tabs in each window (for project-scoped IPC).
+    open_roots: Mutex<HashMap<String, HashSet<PathBuf>>>,
     terminals: Mutex<HashMap<u32, Terminal>>,
     next: AtomicU32,
     /// Watches each window's root; replaced on folder switch, dropped on window close.
     watchers: Mutex<HashMap<String, workspace::FolderWatcher>>,
+    /// Active search cancellation token per window, replaced when a newer search starts.
+    searches: Mutex<HashMap<String, Arc<AtomicBool>>>,
 }
 impl Workspace {
     fn root_of(&self, label: &str) -> Option<PathBuf> {
@@ -53,6 +58,43 @@ impl Workspace {
             .unwrap_or_else(|e| e.into_inner())
             .get(label)
             .cloned()
+    }
+    fn resolve_root(&self, label: &str, project_path: Option<&str>) -> Reply<PathBuf> {
+        if let Some(p) = project_path.map(str::trim).filter(|p| !p.is_empty()) {
+            let canonical = canonical_dir(p)?;
+            let is_active = self.root_of(label).as_deref() == Some(canonical.as_path());
+            let is_open = self
+                .open_roots
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(label)
+                .is_some_and(|set| set.contains(&canonical));
+            if is_active || is_open {
+                return Ok(canonical);
+            }
+            return Err("Project is not open in this window".into());
+        }
+        self.root_of(label).ok_or("Open a folder first".into())
+    }
+    fn register_root(&self, label: &str, root: &Path, keep_existing: bool) {
+        self.roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(label.to_owned(), root.to_owned());
+        let mut open = self.open_roots.lock().unwrap_or_else(|e| e.into_inner());
+        if keep_existing {
+            open.entry(label.to_owned())
+                .or_default()
+                .insert(root.to_owned());
+        } else {
+            open.insert(label.to_owned(), HashSet::from([root.to_owned()]));
+        }
+    }
+    fn close_root(&self, label: &str, root: &Path) {
+        let mut open = self.open_roots.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = open.get_mut(label) {
+            set.remove(root);
+        }
     }
 }
 /// First `w<N>` label not in `used` (the first window keeps the config label `main`).
@@ -118,15 +160,13 @@ fn kill_terminals(state: &Workspace, label: &str) {
         }
     }
 }
-/// Sets `label`'s folder: replaces its terminals, root, watcher and title.
-fn set_window_root(app: &tauri::AppHandle, label: &str, root: &Path) {
+/// Sets `label`'s folder: updates its root, watcher and title; kills terminals unless `keep_terminals` is true.
+fn set_window_root(app: &tauri::AppHandle, label: &str, root: &Path, keep_terminals: bool) {
     let state = app.state::<Workspace>();
-    kill_terminals(&state, label);
-    state
-        .roots
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(label.to_owned(), root.to_owned());
+    if !keep_terminals {
+        kill_terminals(&state, label);
+    }
+    state.register_root(label, root, keep_terminals);
     watch_folder(app, label, Some(root));
     if let Some(window) = app.get_webview_window(label) {
         let _ = window.set_title(&window_title(Some(root)));
@@ -171,13 +211,13 @@ struct Folder {
 fn root(state: &Workspace, label: &str) -> Reply<PathBuf> {
     state.root_of(label).ok_or("Open a folder first".into())
 }
-fn safe(state: &Workspace, label: &str, path: &str) -> Reply<PathBuf> {
-    levity::paths::resolve(&root(state, label)?, Path::new(path)).map_err(|e| e.to_string())
+fn safe_in(base: &Path, path: &str) -> Reply<PathBuf> {
+    levity::paths::resolve(base, Path::new(path)).map_err(|e| e.to_string())
 }
-fn git(state: &Workspace, label: &str, args: &[&str]) -> Reply<String> {
+fn git_in(dir: &Path, args: &[&str]) -> Reply<String> {
     let out = Command::new("git")
         .arg("--literal-pathspecs")
-        .current_dir(root(state, label)?)
+        .current_dir(dir)
         .args(args)
         .output()
         .map_err(|e| e.to_string())?;
@@ -185,6 +225,9 @@ fn git(state: &Workspace, label: &str, args: &[&str]) -> Reply<String> {
         return Err(git_error(&out));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+fn git(state: &Workspace, label: &str, args: &[&str]) -> Reply<String> {
+    git_in(&root(state, label)?, args)
 }
 /// Git's failure text: stderr, or stdout for commands like `commit` that report there.
 fn git_error(out: &std::process::Output) -> String {
@@ -231,11 +274,11 @@ fn augmented_path() -> std::ffi::OsString {
 /// Runs git for commands that may sign, prompt or touch the network: off the main thread,
 /// without a terminal (so nothing can block on a hidden prompt), passphrases via a native
 /// dialog, and with a timeout.
-async fn git_slow(state: &Workspace, label: &str, args: &[&str]) -> Reply<String> {
+async fn git_slow_in(dir: PathBuf, args: &[&str]) -> Reply<String> {
     let mut command = tokio::process::Command::new("git");
     command
         .arg("--literal-pathspecs")
-        .current_dir(root(state, label)?)
+        .current_dir(dir)
         .args(args)
         .stdin(std::process::Stdio::null())
         .env("PATH", augmented_path())
@@ -262,6 +305,9 @@ async fn git_slow(state: &Workspace, label: &str, args: &[&str]) -> Reply<String
         return Err(git_error(&out));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+async fn git_slow(state: &Workspace, label: &str, args: &[&str]) -> Reply<String> {
+    git_slow_in(root(state, label)?, args).await
 }
 #[tauri::command]
 fn workspace(window: tauri::WebviewWindow, state: State<'_, Workspace>) -> Reply<Option<Folder>> {
@@ -300,9 +346,15 @@ async fn open_path(
     app: tauri::AppHandle,
     state: State<'_, Workspace>,
     path: String,
+    keep_terminals: Option<bool>,
 ) -> Reply<Option<Folder>> {
     let picked = canonical_dir(&path)?;
-    set_window_root(&app, window.label(), &picked);
+    set_window_root(
+        &app,
+        window.label(),
+        &picked,
+        keep_terminals.unwrap_or(false),
+    );
     workspace(window, state)
 }
 #[derive(Serialize)]
@@ -345,11 +397,7 @@ fn open_window(app: &tauri::AppHandle, path: Option<&str>) -> Reply<String> {
     config.title = window_title(picked.as_deref());
     if let Some(picked) = &picked {
         // Register the folder first so the new window's `workspace` call sees it on load.
-        state
-            .roots
-            .lock()
-            .map_err(|e| e.to_string())?
-            .insert(label.clone(), picked.clone());
+        state.register_root(&label, picked, false);
     }
     let built =
         tauri::WebviewWindowBuilder::from_config(app, &config).and_then(|builder| builder.build());
@@ -476,13 +524,25 @@ fn notify(title: String, body: String) -> Reply<()> {
     workspace::notify(&title, &body)
 }
 #[tauri::command]
+fn close_project_path(
+    window: tauri::WebviewWindow,
+    state: State<'_, Workspace>,
+    path: String,
+) -> Reply<()> {
+    if let Ok(canonical) = canonical_dir(&path) {
+        state.close_root(window.label(), &canonical);
+    }
+    Ok(())
+}
+#[tauri::command]
 async fn list_files(
     window: tauri::WebviewWindow,
     state: State<'_, Workspace>,
     path: String,
+    project_path: Option<String>,
 ) -> Reply<Vec<Entry>> {
-    let base = root(&state, window.label())?;
-    let dir = safe(&state, window.label(), &path)?;
+    let base = state.resolve_root(window.label(), project_path.as_deref())?;
+    let dir = safe_in(&base, &path)?;
     let mut entries = Vec::new();
     for entry in ignore::WalkBuilder::new(dir)
         .max_depth(Some(1))
@@ -522,8 +582,10 @@ async fn read_file(
     window: tauri::WebviewWindow,
     state: State<'_, Workspace>,
     path: String,
+    project_path: Option<String>,
 ) -> Reply<String> {
-    let path = safe(&state, window.label(), &path)?;
+    let base = state.resolve_root(window.label(), project_path.as_deref())?;
+    let path = safe_in(&base, &path)?;
     let meta = path.metadata().map_err(|e| e.to_string())?;
     if meta.is_dir() {
         return Err("That is a folder, not a file — open it in the file tree instead".into());
@@ -543,23 +605,272 @@ async fn write_file(
     state: State<'_, Workspace>,
     path: String,
     content: String,
+    project_path: Option<String>,
+    expected_sha256: Option<String>,
 ) -> Reply<()> {
-    let path = safe(&state, window.label(), &path)?;
-    if path.is_dir() {
-        return Err("Cannot overwrite a folder".into());
+    let base = state.resolve_root(window.label(), project_path.as_deref())?;
+    fs_safe::write_workspace_file(
+        &base,
+        Path::new(&path),
+        content.as_bytes(),
+        expected_sha256.as_deref(),
+    )
+}
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchMatch {
+    path: String,
+    line: u32,
+    text: String,
+}
+
+const SEARCH_MAX_PER_FILE: usize = 20;
+const SEARCH_MAX_FILE_BYTES: u64 = 1_000_000;
+const SEARCH_RG_STDOUT_BUDGET: usize = 4 * 1024 * 1024;
+const SEARCH_WALK_BYTES_BUDGET: usize = 32 * 1024 * 1024;
+
+fn parse_rg_json_match(raw_line: &str) -> Option<SearchMatch> {
+    let v: serde_json::Value = serde_json::from_str(raw_line).ok()?;
+    if v.get("type")?.as_str()? != "match" {
+        return None;
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    let data = v.get("data")?;
+    let path = data.get("path")?.get("text")?.as_str()?;
+    let line = data.get("line_number")?.as_u64()? as u32;
+    let text = data.get("lines")?.get("text")?.as_str()?;
+    Some(SearchMatch {
+        path: path.trim_start_matches("./").to_owned(),
+        line,
+        text: text.trim().chars().take(240).collect(),
+    })
+}
+
+fn search_with_rg(
+    rg: &Path,
+    base: &Path,
+    query: &str,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Option<Vec<SearchMatch>> {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mut child = Command::new(rg)
+        .args([
+            "--json",
+            "--smart-case",
+            "--fixed-strings",
+            "--no-require-git",
+            "--max-count",
+            "20",
+            "--max-filesize",
+            "1M",
+            "--max-columns",
+            "1000",
+            "--max-columns-preview",
+            "--glob",
+            "!.git",
+            "--glob",
+            "!node_modules",
+            "--glob",
+            "!target",
+            "--glob",
+            "!.venv*",
+            "--",
+            query,
+        ])
+        .current_dir(base)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    let stdout = child.stdout.take()?;
+    let mut reader = BufReader::new(stdout);
+    let mut matches = Vec::new();
+    let mut buf = Vec::new();
+    let mut bytes_read = 0usize;
+    let mut stopped_early = false;
+
+    loop {
+        if cancel.load(Ordering::Relaxed)
+            || matches.len() >= limit
+            || bytes_read >= SEARCH_RG_STDOUT_BUDGET
+        {
+            stopped_early = true;
+            break;
+        }
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes_read = bytes_read.saturating_add(n);
+                if let Ok(line) = std::str::from_utf8(&buf)
+                    && let Some(m) = parse_rg_json_match(line)
+                {
+                    matches.push(m);
+                }
+            }
+            Err(_) => {
+                stopped_early = true;
+                break;
+            }
+        }
     }
-    std::fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())
+
+    if stopped_early {
+        let _ = child.kill();
+        let _ = child.wait();
+        if cancel.load(Ordering::Relaxed) {
+            return Some(Vec::new());
+        }
+        return Some(matches);
+    }
+
+    let status = child.wait().ok()?;
+    if status.success() || status.code() == Some(1) {
+        Some(matches)
+    } else {
+        None
+    }
+}
+
+fn search_with_walk(
+    base: &Path,
+    query: &str,
+    limit: usize,
+    cancel: &AtomicBool,
+) -> Vec<SearchMatch> {
+    let case_sensitive = query.chars().any(|c| c.is_uppercase());
+    let needle_lower = if case_sensitive {
+        String::new()
+    } else {
+        query.to_lowercase()
+    };
+    let mut matches = Vec::new();
+    let mut scanned_bytes = 0usize;
+
+    for entry in ignore::WalkBuilder::new(base)
+        .hidden(true)
+        .git_ignore(true)
+        .ignore(true)
+        .require_git(false)
+        .filter_entry(|e| {
+            let n = e.file_name().to_string_lossy();
+            n != ".git" && n != "node_modules" && n != "target" && !n.starts_with(".venv")
+        })
+        .build()
+        .flatten()
+    {
+        if cancel.load(Ordering::Relaxed)
+            || matches.len() >= limit
+            || scanned_bytes >= SEARCH_WALK_BYTES_BUDGET
+        {
+            break;
+        }
+        if !entry.file_type().is_some_and(|f| f.is_file()) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.len() > SEARCH_MAX_FILE_BYTES {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(entry.path()) else {
+            continue;
+        };
+        scanned_bytes = scanned_bytes.saturating_add(bytes.len());
+        if bytes.iter().take(4096).any(|&b| b == 0) {
+            continue;
+        }
+        let Ok(rel) = entry.path().strip_prefix(base) else {
+            continue;
+        };
+        let rel_str = rel.to_string_lossy().into_owned();
+        let mut per_file = 0usize;
+        for (idx, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return Vec::new();
+            }
+            let hit = if case_sensitive {
+                line.contains(query)
+            } else {
+                line.to_lowercase().contains(&needle_lower)
+            };
+            if hit {
+                matches.push(SearchMatch {
+                    path: rel_str.clone(),
+                    line: (idx + 1) as u32,
+                    text: line.trim().chars().take(240).collect(),
+                });
+                per_file += 1;
+                if matches.len() >= limit || per_file >= SEARCH_MAX_PER_FILE {
+                    break;
+                }
+            }
+        }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Vec::new();
+    }
+    matches
+}
+
+#[tauri::command]
+fn cancel_search(window: tauri::WebviewWindow, state: State<'_, Workspace>) {
+    if let Some(prev) = state
+        .searches
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(window.label())
+    {
+        prev.store(true, Ordering::Relaxed);
+    }
+}
+
+#[tauri::command]
+async fn search_files(
+    window: tauri::WebviewWindow,
+    state: State<'_, Workspace>,
+    query: String,
+    max_results: Option<usize>,
+    project_path: Option<String>,
+) -> Reply<Vec<SearchMatch>> {
+    let query = query.trim().to_owned();
+    let label = window.label().to_owned();
+    // Cancel any previous in-flight search for this window.
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = state.searches.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(prev) = guard.insert(label, cancel.clone()) {
+            prev.store(true, Ordering::Relaxed);
+        }
+    }
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let base = state.resolve_root(window.label(), project_path.as_deref())?;
+    let limit = max_results.unwrap_or(150).clamp(1, 500);
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Some(rg) = tools::find_rg()
+            && let Some(matches) = search_with_rg(&rg, &base, &query, limit, &cancel)
+        {
+            return Ok(matches);
+        }
+        Ok(search_with_walk(&base, &query, limit, &cancel))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 async fn open_in_editor(
     window: tauri::WebviewWindow,
     state: State<'_, Workspace>,
     path: String,
+    project_path: Option<String>,
 ) -> Reply<()> {
-    let path = safe(&state, window.label(), &path)?;
+    let base = state.resolve_root(window.label(), project_path.as_deref())?;
+    let path = safe_in(&base, &path)?;
     Command::new("/usr/bin/open")
         .arg("-t")
         .arg(path)
@@ -568,12 +879,27 @@ async fn open_in_editor(
     Ok(())
 }
 #[tauri::command]
-async fn git_status(window: tauri::WebviewWindow, state: State<'_, Workspace>) -> Reply<String> {
-    git(
-        &state,
-        window.label(),
-        &["status", "--porcelain=v1", "--branch", "-z", "-uall"],
-    )
+async fn git_status(
+    window: tauri::WebviewWindow,
+    state: State<'_, Workspace>,
+    project_path: Option<String>,
+) -> Reply<String> {
+    let dir = state.resolve_root(window.label(), project_path.as_deref())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let out = Command::new("git")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .arg("--literal-pathspecs")
+            .current_dir(dir)
+            .args(["status", "--porcelain=v1", "--branch", "-z", "-uall"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(git_error(&out));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 async fn git_file_diff(
@@ -581,8 +907,9 @@ async fn git_file_diff(
     state: State<'_, Workspace>,
     path: String,
     staged: bool,
+    project_path: Option<String>,
 ) -> Reply<git_diff::FileDiff> {
-    let root = root(&state, window.label())?;
+    let root = state.resolve_root(window.label(), project_path.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || git_diff::file_diff(&root, &path, staged))
         .await
         .map_err(|e| e.to_string())?
@@ -594,8 +921,9 @@ async fn git_stage_hunk(
     path: String,
     hunk_index: usize,
     staged: bool,
+    project_path: Option<String>,
 ) -> Reply<()> {
-    let root = root(&state, window.label())?;
+    let root = state.resolve_root(window.label(), project_path.as_deref())?;
     tauri::async_runtime::spawn_blocking(move || {
         git_diff::apply_hunk(&root, &path, hunk_index, staged)
     })
@@ -611,15 +939,15 @@ struct BranchList {
 async fn git_branches(
     window: tauri::WebviewWindow,
     state: State<'_, Workspace>,
+    project_path: Option<String>,
 ) -> Reply<BranchList> {
-    let label = window.label();
-    let current = git(&state, label, &["rev-parse", "--abbrev-ref", "HEAD"])
+    let dir = state.resolve_root(window.label(), project_path.as_deref())?;
+    let current = git_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"])
         .unwrap_or_default()
         .trim()
         .to_owned();
-    let raw = git(
-        &state,
-        label,
+    let raw = git_in(
+        &dir,
         &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
     )?;
     let branches: Vec<String> = raw
@@ -636,16 +964,17 @@ async fn git_checkout(
     state: State<'_, Workspace>,
     branch: String,
     create: Option<bool>,
+    project_path: Option<String>,
 ) -> Reply<String> {
     let branch = branch.trim();
     if branch.is_empty() || branch.starts_with('-') {
         return Err("Invalid branch name".into());
     }
-    let label = window.label();
+    let dir = state.resolve_root(window.label(), project_path.as_deref())?;
     if create.unwrap_or(false) {
-        git(&state, label, &["checkout", "-b", branch])
+        git_in(&dir, &["switch", "-c", branch])
     } else {
-        git(&state, label, &["checkout", branch])
+        git_in(&dir, &["switch", branch])
     }
 }
 #[tauri::command]
@@ -654,6 +983,7 @@ async fn git_diff(
     state: State<'_, Workspace>,
     path: String,
     staged: bool,
+    project_path: Option<String>,
 ) -> Reply<String> {
     // Git also supports deleted files, so reject lexical escapes without requiring existence.
     if Path::new(&path).is_absolute()
@@ -663,6 +993,7 @@ async fn git_diff(
     {
         return Err("Invalid relative path".into());
     }
+    let dir = state.resolve_root(window.label(), project_path.as_deref())?;
     let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
     if staged {
         args.push("--cached");
@@ -670,7 +1001,42 @@ async fn git_diff(
     if !path.is_empty() {
         args.extend(["--", &path]);
     }
-    git(&state, window.label(), &args)
+    git_in(&dir, &args)
+}
+fn discard_path(dir: &Path, path: &str) -> Reply<String> {
+    let rel = Path::new(path);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Invalid relative path".into());
+    }
+    let untracked = git_in(
+        dir,
+        &["ls-files", "--others", "--exclude-standard", "--", path],
+    )?;
+    if !untracked.trim().is_empty() {
+        // Confine only the parent directory so symlinks are unlinked themselves,
+        // never following through to delete their target!
+        let parent_rel = rel.parent().unwrap_or(Path::new(""));
+        let parent_abs = if parent_rel.as_os_str().is_empty() {
+            dir.to_path_buf()
+        } else {
+            levity::paths::resolve(dir, parent_rel).map_err(|e| e.to_string())?
+        };
+        let file_name = rel.file_name().ok_or("Invalid file path")?;
+        let target = parent_abs.join(file_name);
+        if let Ok(meta) = std::fs::symlink_metadata(&target)
+            && (meta.is_file() || meta.file_type().is_symlink())
+        {
+            std::fs::remove_file(&target).map_err(|e| e.to_string())?;
+        }
+        Ok(String::new())
+    } else {
+        // Revert only unstaged worktree edits from the index so staged changes are preserved.
+        git_in(dir, &["restore", "--worktree", "--", path])
+    }
 }
 #[tauri::command]
 async fn git_action(
@@ -679,15 +1045,16 @@ async fn git_action(
     action: String,
     path: Option<String>,
     message: Option<String>,
+    project_path: Option<String>,
 ) -> Reply<String> {
-    let label = window.label();
+    let dir = state.resolve_root(window.label(), project_path.as_deref())?;
     match action.as_str() {
-        "stage-all" => git(&state, label, &["add", "-A"]),
+        "stage-all" => git_in(&dir, &["add", "-A"]),
         "unstage-all" => {
-            if git(&state, label, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-                git(&state, label, &["reset", "HEAD"])
+            if git_in(&dir, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+                git_in(&dir, &["reset", "HEAD"])
             } else {
-                git(&state, label, &["rm", "--cached", "-r", "--", "."])
+                git_in(&dir, &["rm", "--cached", "-r", "--", "."])
             }
         }
         "stage" | "unstage" => {
@@ -700,85 +1067,67 @@ async fn git_action(
                 return Err("Invalid relative path".into());
             }
             if action == "stage" {
-                git(&state, label, &["add", "--", &path])
+                git_in(&dir, &["add", "--", &path])
+            } else if git_in(&dir, &["rev-parse", "--verify", "HEAD"]).is_ok() {
+                git_in(&dir, &["restore", "--staged", "--", &path])
             } else {
-                if git(&state, label, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-                    git(&state, label, &["restore", "--staged", "--", &path])
-                } else {
-                    git(&state, label, &["rm", "--cached", "--", &path])
-                }
+                git_in(&dir, &["rm", "--cached", "--", &path])
             }
         }
-        "commit" => {
+        "commit" | "amend" => {
             let message = message.ok_or("Missing commit message")?;
             if message.trim().is_empty() {
                 return Err("Enter a commit message".into());
             }
-            // Like VS Code's smart commit: with nothing staged, commit every change.
-            let nothing_staged = Command::new("git")
-                .args(["diff", "--cached", "--quiet"])
-                .current_dir(root(&state, label)?)
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if nothing_staged {
-                git(&state, label, &["add", "-A"])?;
+            let is_amend = action == "amend";
+            if !is_amend {
+                // Like VS Code's smart commit: with nothing staged, commit every change.
+                let nothing_staged = Command::new("git")
+                    .args(["diff", "--cached", "--quiet"])
+                    .current_dir(&dir)
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if nothing_staged {
+                    git_in(&dir, &["add", "-A"])?;
+                }
+                git_slow_in(dir, &["commit", "-m", &message]).await
+            } else {
+                git_slow_in(dir, &["commit", "--amend", "-m", &message]).await
             }
-            git_slow(&state, label, &["commit", "-m", &message]).await
         }
         "discard" => {
             let path = path.ok_or("Missing path")?;
-            if Path::new(&path).is_absolute()
-                || Path::new(&path)
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return Err("Invalid relative path".into());
-            }
-            let untracked = git(
-                &state,
-                label,
-                &["ls-files", "--others", "--exclude-standard", "--", &path],
-            )?;
-            if !untracked.trim().is_empty() {
-                let target = safe(&state, label, &path)?;
-                if target.is_file() || target.is_symlink() {
-                    std::fs::remove_file(&target).map_err(|e| e.to_string())?;
-                }
-                Ok(String::new())
-            } else {
-                git(&state, label, &["checkout", "--", &path])
-            }
+            discard_path(&dir, &path)
         }
-        "init" => git(&state, label, &["init"]),
+        "init" => git_in(&dir, &["init"]),
         "push" => {
-            if git(
-                &state,
-                label,
+            if git_in(
+                &dir,
                 &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
             )
             .is_ok()
             {
-                git_slow(&state, label, &["push"]).await
+                git_slow_in(dir, &["push"]).await
             } else {
                 let remotes =
-                    parse_git_remotes(&git(&state, label, &["remote", "-v"]).unwrap_or_default());
+                    parse_git_remotes(&git_in(&dir, &["remote", "-v"]).unwrap_or_default());
                 if remotes.iter().any(|r| r.name == "origin") {
-                    git_slow(&state, label, &["push", "-u", "origin", "HEAD"]).await
+                    git_slow_in(dir, &["push", "-u", "origin", "HEAD"]).await
                 } else if remotes.len() == 1 {
                     let remote = remotes[0].name.clone();
-                    git_slow(&state, label, &["push", "-u", &remote, "HEAD"]).await
+                    git_slow_in(dir, &["push", "-u", &remote, "HEAD"]).await
                 } else if remotes.is_empty() {
                     Err(
                         "No remote repository configured. Use Publish repository to create one on GitHub or link a remote URL."
                             .into(),
                     )
                 } else {
-                    git_slow(&state, label, &["push"]).await
+                    git_slow_in(dir, &["push"]).await
                 }
             }
         }
-        "pull" => git_slow(&state, label, &["pull", "--ff-only"]).await,
+        "pull" => git_slow_in(dir, &["pull", "--ff-only"]).await,
         _ => Err("Unsupported git action".into()),
     }
 }
@@ -903,22 +1252,26 @@ fn validate_remote_url(url: &str) -> Reply<String> {
 async fn git_remote_info(
     window: tauri::WebviewWindow,
     state: State<'_, Workspace>,
+    project_path: Option<String>,
 ) -> Reply<GitRemoteInfo> {
-    let label = window.label();
-    let raw = git(&state, label, &["remote", "-v"])?;
-    let remotes = parse_git_remotes(&raw);
-    let has_commits = git(&state, label, &["rev-parse", "--verify", "HEAD"]).is_ok();
-    let has_upstream = git(
-        &state,
-        label,
-        &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-    )
-    .is_ok();
-    Ok(GitRemoteInfo {
-        remotes,
-        has_upstream,
-        has_commits,
+    let dir = state.resolve_root(window.label(), project_path.as_deref())?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let raw = git_in(&dir, &["remote", "-v"])?;
+        let remotes = parse_git_remotes(&raw);
+        let has_commits = git_in(&dir, &["rev-parse", "--verify", "HEAD"]).is_ok();
+        let has_upstream = git_in(
+            &dir,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        )
+        .is_ok();
+        Ok(GitRemoteInfo {
+            remotes,
+            has_upstream,
+            has_commits,
+        })
     })
+    .await
+    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 async fn gh_status() -> GhStatus {
@@ -1428,7 +1781,7 @@ fn main() {
             let chat = ChatManager::new(&data_dir);
             app.manage(AppData(data_dir));
             if let Some(root) = app.state::<Workspace>().root_of("main") {
-                set_window_root(app.handle(), "main", &root);
+                set_window_root(app.handle(), "main", &root, false);
             }
             install_menu(app)?;
             let handle = app.handle().clone();
@@ -1461,6 +1814,7 @@ fn main() {
             chat_delete,
             workspace,
             open_path,
+            close_project_path,
             window_open,
             windows_list,
             window_focus,
@@ -1470,6 +1824,8 @@ fn main() {
             list_files,
             read_file,
             write_file,
+            search_files,
+            cancel_search,
             open_in_editor,
             git_status,
             git_diff,
@@ -1510,6 +1866,19 @@ fn main() {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(label);
+                state
+                    .open_roots
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(label);
+                if let Some(cancel) = state
+                    .searches
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(label)
+                {
+                    cancel.store(true, Ordering::Relaxed);
+                }
                 kill_terminals(&state, label);
                 // Chat sessions are app-wide; the UI closes its own on window close.
                 if !app.webview_windows().keys().any(|l| l != label) {
@@ -1675,5 +2044,114 @@ mod tests {
         );
         assert!(validate_remote_url("--upload-pack=x").is_err());
         assert!(validate_remote_url("https://example.com/a b").is_err());
+    }
+
+    #[test]
+    fn git_discard_preserves_staged_edits_and_handles_unborn_and_untracked() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        git_in(d, &["init"]).unwrap();
+        git_in(d, &["config", "user.email", "test@example.com"]).unwrap();
+        git_in(d, &["config", "user.name", "Test"]).unwrap();
+        git_in(d, &["config", "commit.gpgsign", "false"]).unwrap();
+
+        // Unborn HEAD: staged addition + unstaged edit (AM) -> discard keeps staged content.
+        std::fs::write(d.join("new.txt"), "staged-new\n").unwrap();
+        git_in(d, &["add", "new.txt"]).unwrap();
+        std::fs::write(d.join("new.txt"), "unstaged-new\n").unwrap();
+        discard_path(d, "new.txt").unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("new.txt")).unwrap(), "staged-new\n");
+
+        // Commit base, then stage one edit and make a second unstaged edit (MM).
+        git_in(d, &["commit", "-m", "init"]).unwrap();
+        std::fs::write(d.join("new.txt"), "staged-v2\n").unwrap();
+        git_in(d, &["add", "new.txt"]).unwrap();
+        std::fs::write(d.join("new.txt"), "unstaged-v3\n").unwrap();
+        let before = git_in(d, &["status", "--porcelain=v1"]).unwrap();
+        assert!(before.contains("MM new.txt"), "{before:?}");
+
+        discard_path(d, "new.txt").unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("new.txt")).unwrap(), "staged-v2\n");
+        let after = git_in(d, &["status", "--porcelain=v1"]).unwrap();
+        assert!(after.contains("M  new.txt"), "staged edit lost: {after:?}");
+        assert!(!after.contains("MM new.txt"), "{after:?}");
+
+        // Untracked symlink is unlinked itself without touching external target.
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("keep.txt");
+        std::fs::write(&secret, "safe").unwrap();
+        std::os::unix::fs::symlink(&secret, d.join("sym.txt")).unwrap();
+        discard_path(d, "sym.txt").unwrap();
+        assert!(d.join("sym.txt").symlink_metadata().is_err());
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "safe");
+    }
+
+    #[test]
+    fn search_handles_colons_smart_case_hidden_files_and_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("a:b:c.txt"), "hello Needle\nhello needle\n").unwrap();
+        std::fs::write(d.join(".env"), "SECRET=Needle\n").unwrap();
+        std::fs::write(d.join(".gitignore"), "ignored.txt\n").unwrap();
+        std::fs::write(d.join("ignored.txt"), "Needle\n").unwrap();
+
+        let cancel = AtomicBool::new(false);
+
+        // Structured rg JSON parser preserves colon-containing filenames.
+        let parsed = parse_rg_json_match(
+            r#"{"type":"match","data":{"path":{"text":"dir/foo:bar:baz.rs"},"lines":{"text":"let x = 1;\n"},"line_number":42}}"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.path, "dir/foo:bar:baz.rs");
+        assert_eq!(parsed.line, 42);
+
+        // Fallback walk: lowercase is case-insensitive, skips hidden .env & .gitignore, handles colons.
+        let walk_lower = search_with_walk(d, "needle", 50, &cancel);
+        assert_eq!(walk_lower.len(), 2, "{walk_lower:?}");
+        assert!(walk_lower.iter().all(|m| m.path == "a:b:c.txt"));
+
+        // Fallback walk: uppercase triggers case-sensitive smart-case.
+        let walk_upper = search_with_walk(d, "Needle", 50, &cancel);
+        assert_eq!(walk_upper.len(), 1, "{walk_upper:?}");
+        assert_eq!(walk_upper[0].line, 1);
+
+        // If ripgrep is available, both backends agree identically.
+        if let Some(rg) = tools::find_rg() {
+            let rg_lower = search_with_rg(&rg, d, "needle", 50, &cancel).unwrap();
+            let rg_upper = search_with_rg(&rg, d, "Needle", 50, &cancel).unwrap();
+            assert_eq!(rg_lower, walk_lower);
+            assert_eq!(rg_upper, walk_upper);
+        }
+
+        // Cancelled token returns empty immediately.
+        let cancelled = AtomicBool::new(true);
+        assert!(search_with_walk(d, "needle", 50, &cancelled).is_empty());
+    }
+
+    #[test]
+    fn open_roots_scope_project_resolution() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let c = tempfile::tempdir().unwrap();
+        let ca = a.path().canonicalize().unwrap();
+        let cb = b.path().canonicalize().unwrap();
+        let cc = c.path().canonicalize().unwrap();
+
+        let state = Workspace::default();
+        state.register_root("main", &ca, false);
+        state.register_root("main", &cb, true);
+
+        assert_eq!(
+            state.resolve_root("main", Some(ca.to_str().unwrap())).unwrap(),
+            ca
+        );
+        assert_eq!(
+            state.resolve_root("main", Some(cb.to_str().unwrap())).unwrap(),
+            cb
+        );
+        assert!(state.resolve_root("main", Some(cc.to_str().unwrap())).is_err());
+
+        state.close_root("main", &ca);
+        assert!(state.resolve_root("main", Some(ca.to_str().unwrap())).is_err());
     }
 }

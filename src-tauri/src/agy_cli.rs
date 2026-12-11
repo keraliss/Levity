@@ -250,6 +250,7 @@ pub struct AgyMapper {
     cwd: PathBuf,
     prefix: String,
     streamed_text: bool,
+    emitted_any_text: bool,
     emitted_tools: HashSet<String>,
     pub completed: bool,
     pub failed: Option<String>,
@@ -261,6 +262,7 @@ impl AgyMapper {
             cwd: cwd.to_owned(),
             prefix: prefix.to_owned(),
             streamed_text: false,
+            emitted_any_text: false,
             emitted_tools: HashSet::new(),
             completed: false,
             failed: None,
@@ -279,6 +281,7 @@ impl AgyMapper {
         let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
             // Plain text fallback if the CLI emits non-JSON output.
             self.streamed_text = true;
+            self.emitted_any_text = true;
             return vec![CliOut::Text(format!("{line}\n"))];
         };
 
@@ -316,6 +319,7 @@ impl AgyMapper {
                         let delta = s(su, "text_delta");
                         if !delta.is_empty() {
                             self.streamed_text = true;
+                            self.emitted_any_text = true;
                             out.push(CliOut::Text(delta.to_owned()));
                         }
                         if state == "DONE" && self.streamed_text {
@@ -402,9 +406,10 @@ impl AgyMapper {
                     out.push(CliOut::TurnDone(Some(err)));
                 } else {
                     let response = s(res, "response");
-                    if !response.is_empty() && !self.streamed_text {
-                        // Only emit if we never emitted any agent_response deltas in this turn.
-                        // (If a previous agent_response already streamed & ended, we don't duplicate.)
+                    if !response.is_empty() && !self.emitted_any_text {
+                        self.emitted_any_text = true;
+                        out.push(CliOut::Text(response.to_owned()));
+                        out.push(CliOut::EndMessage);
                     }
                     self.completed = true;
                     out.push(CliOut::TurnDone(None));
@@ -501,5 +506,20 @@ mod tests {
         );
         assert!(m.completed);
         assert!(d.contains(&CliOut::TurnDone(None)));
+    }
+
+    #[test]
+    fn plain_text_fallback_marks_emitted_any_text_so_result_does_not_repeat() {
+        let mut m = AgyMapper::new(Path::new("/w"), "t2");
+        let a = m.feed_line("Plain text reply");
+        assert_eq!(a, vec![CliOut::Text("Plain text reply\n".into())]);
+        let b = m.feed_line(
+            r#"{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"Plain text reply"}}"#,
+        );
+        assert!(
+            !b.iter().any(|o| matches!(o, CliOut::Text(_))),
+            "result repeated plain-text answer: {b:?}"
+        );
+        assert!(b.contains(&CliOut::TurnDone(None)));
     }
 }

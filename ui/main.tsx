@@ -24,6 +24,7 @@ import {
   Link2,
   Lock,
   Minus,
+  Palette,
   PanelLeftClose,
   PanelRightClose,
   Plus,
@@ -69,8 +70,12 @@ import {
 import { DiffView } from "./DiffView";
 import { CodeEditor } from "./CodeEditor";
 import { CommandPalette, type PaletteAction } from "./CommandPalette";
+import { SearchModal } from "./SearchModal";
 import { folderFiles, invalidateFiles } from "./files";
+import { sha256Hex } from "./sha256";
+import { THEMES, applyTheme, loadTheme, type ThemeId } from "./themes";
 import "./styles.css";
+import "./themes.css";
 
 type Change = { path: string; x: string; y: string };
 type Tab = {
@@ -106,13 +111,23 @@ type Viewer = {
   path: string;
   projectPath?: string;
   text: string;
+  /** SHA-256 hex of the last loaded/saved disk text, for optimistic conflict checks on save. */
+  baseSha256?: string;
   draft?: string;
   dirty?: boolean;
   diff: boolean;
   staged?: boolean;
   fileDiff?: FileDiff;
   error?: string;
+  jumpTo?: { line: number; seq: number };
 };
+const viewerKey = (
+  projectPath: string | undefined,
+  path: string,
+  diff: boolean,
+  staged = false,
+) =>
+  `${projectPath ?? ""}::${diff ? (staged ? "diff-staged" : "diff-unstaged") : "file"}::${path}`;
 const agentOf = (kind: Tab["kind"]) =>
   kind === "Antigravity"
     ? "agy"
@@ -165,17 +180,22 @@ function parseStatus(raw: string) {
     changes.push({ x: p[0], y: p[1], path: p.slice(3) });
     if (/[RC]/.test(p.slice(0, 2))) i++;
   }
+  const aheadMatch = header.match(/ahead (\d+)/);
+  const behindMatch = header.match(/behind (\d+)/);
   return {
     branch: header
       .replace(/^## /, "")
       .replace(/^No commits yet on /, "")
       .replace(/^Initial commit on /, "")
       .split("...")[0],
+    ahead: aheadMatch ? Number(aheadMatch[1]) : 0,
+    behind: behindMatch ? Number(behindMatch[1]) : 0,
     changes,
   };
 }
 function FileTree({
   path = "",
+  projectPath,
   refresh,
   fsChange,
   touchedBy,
@@ -184,6 +204,7 @@ function FileTree({
   onError,
 }: {
   path?: string;
+  projectPath?: string;
   refresh: number;
   fsChange: FsChange;
   touchedBy?: (path: string) => Tab[];
@@ -199,15 +220,20 @@ function FileTree({
   }, [fsChange]);
   useEffect(() => {
     let alive = true;
-    call<Entry[]>("list_files", { path })
+    call<Entry[]>("list_files", {
+      path,
+      ...(projectPath ? { projectPath } : {}),
+    })
       .then((e) => {
         if (alive) setEntries(e);
       })
-      .catch((e) => onError(String(e)));
+      .catch((e) => {
+        if (alive) onError(String(e));
+      });
     return () => {
       alive = false;
     };
-  }, [path, refresh, version]);
+  }, [path, projectPath, refresh, version]);
   return (
     <>
       {entries.map((entry) => (
@@ -274,6 +300,7 @@ function FileTree({
             <div className="tree-children">
               <FileTree
                 path={entry.path}
+                projectPath={projectPath}
                 refresh={refresh}
                 fsChange={fsChange}
                 touchedBy={touchedBy}
@@ -358,6 +385,23 @@ function App() {
   const [menu, setMenu] = useState(false);
   const [settings, setSettings] = useState(false);
   const [palette, setPalette] = useState(false);
+  const [theme, setTheme] = useState<ThemeId>(loadTheme);
+  const [themeMenu, setThemeMenu] = useState(false);
+  useEffect(() => {
+    applyTheme(theme);
+  }, [theme]);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [activityOpen, setActivityOpen] = useState(false);
+  const [amendByProject, setAmendByProject] = useState<Record<string, boolean>>(
+    {},
+  );
+  const amendCommit = folder ? Boolean(amendByProject[folder.path]) : false;
+  const setAmendCommit = (checked: boolean) => {
+    if (!folder) return;
+    const p = folder.path;
+    setAmendByProject((m) => ({ ...m, [p]: checked }));
+  };
+  const [aheadBehind, setAheadBehind] = useState({ ahead: 0, behind: 0 });
   const [newRepoModal, setNewRepoModal] = useState(false);
   const [newRepoName, setNewRepoName] = useState("");
   const [newRepoParent, setNewRepoParent] = useState("~/projects");
@@ -421,7 +465,18 @@ function App() {
     ]);
     setActiveView(value.key);
   };
-  const closeViewer = (key: string) => {
+  const closeViewer = (key: string, force = false) => {
+    const target = viewers.find((item) => item.key === key);
+    if (!force && target?.dirty) {
+      void confirm(
+        "Unsaved changes",
+        `"${target.path}" has unsaved edits. Close without saving?`,
+        "Discard changes",
+      ).then((ok) => {
+        if (ok) closeViewer(key, true);
+      });
+      return;
+    }
     setViewers((items) => items.filter((item) => item.key !== key));
     if (activeView === key) setActiveView(null);
   };
@@ -438,14 +493,83 @@ function App() {
   const [recents, setRecents] = useState<RecentFolder[]>([]);
   const [folderMenu, setFolderMenu] = useState(false);
   const [windows, setWindows] = useState<WindowInfo[]>([]);
+  const folderRef = useRef(folder);
+  folderRef.current = folder;
+  const projectsRef = useRef(projects);
+  projectsRef.current = projects;
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const activeViewRef = useRef(activeView);
+  activeViewRef.current = activeView;
   const chatStatesRef = useRef(chatStates);
   chatStatesRef.current = chatStates;
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
+  const viewersRef = useRef(viewers);
+  viewersRef.current = viewers;
+  /** Latest async request generation per viewer key (to reject superseded reads). */
+  const viewerReqGen = useRef(new Map<string, number>());
+  const jumpSeq = useRef(1);
+  /** Monotonic generation for git_status + git_remote_info responses. */
+  const gitStatusGen = useRef(0);
   /** Files each chat tab wrote to (workspace-relative). */
   const [touched, setTouched] = useState<Record<number, string[]>>({});
-  /** Folder whose saved workspace has been applied; saving waits for it. */
-  const restoredFor = useRef<string | null>(null);
+  /** Projects whose saved workspace has been restored; saving waits per project. */
+  const restoredProjects = useRef(new Set<string>());
+  const buildSavedWorkspace = useCallback(
+    (
+      projectPath: string,
+      sel?: { active: number; activeView: string | null },
+    ): SavedWorkspace => {
+      const pTabs = tabsRef.current.filter(
+        (t) => !t.projectPath || t.projectPath === projectPath,
+      );
+      const pViewers = viewersRef.current.filter(
+        (v) => !v.projectPath || v.projectPath === projectPath,
+      );
+      const effActive =
+        sel?.active ??
+        (folderRef.current?.path === projectPath
+          ? activeRef.current
+          : (projectSelection.current.get(projectPath)?.active ?? 0));
+      const effView =
+        sel !== undefined
+          ? sel.activeView
+          : folderRef.current?.path === projectPath
+            ? activeViewRef.current
+            : (projectSelection.current.get(projectPath)?.activeView ?? null);
+      return {
+        version: 1,
+        tabs: pTabs.map((t) => ({
+          kind: t.kind,
+          ...(t.terminal ? { terminal: true } : {}),
+          ...(t.conversation && !t.terminal
+            ? { conversation: t.conversation }
+            : {}),
+          ...(t.title ? { title: t.title } : {}),
+        })),
+        active: Math.max(
+          0,
+          pTabs.findIndex((t) => t.id === effActive),
+        ),
+        viewers: pViewers.map((v) => ({
+          path: v.path,
+          diff: v.diff,
+          ...(v.diff ? { staged: Boolean(v.staged) } : {}),
+        })),
+        activeViewer: pViewers.findIndex((v) => v.key === effView),
+      };
+    },
+    [],
+  );
+  const flushWorkspaceState = useCallback(
+    (projectPath: string, sel?: { active: number; activeView: string | null }) => {
+      if (!desktop || !restoredProjects.current.has(projectPath)) return;
+      const state = buildSavedWorkspace(projectPath, sel);
+      void workspaceStateSet(projectPath, state).catch(() => {});
+    },
+    [buildSavedWorkspace],
+  );
   useEffect(() => {
     if (!projectTabs.some((t) => t.id === active))
       setActive(projectTabs[0]?.id ?? 0);
@@ -468,7 +592,7 @@ function App() {
             ),
           );
           setTerminalProjects((m) => ({ ...m, 1: f.path }));
-          void restoreWorkspace(f);
+          void restoreWorkspace(f, { replace: true });
         }
       })
       .catch(report);
@@ -479,23 +603,55 @@ function App() {
     [layout],
   );
   const loadStatus = useCallback(() => {
-    if (!folder) {
+    const reqGen = ++gitStatusGen.current;
+    const targetPath = folder?.path;
+    if (!targetPath) {
+      setBranch("");
+      setAheadBehind({ ahead: 0, behind: 0 });
+      setChanges([]);
+      setGitError("");
       setRemoteInfo(null);
       return;
     }
-    void call<string>("git_status")
+    void call<string>("git_status", { projectPath: targetPath })
       .then((raw) => {
+        if (
+          gitStatusGen.current !== reqGen ||
+          folderRef.current?.path !== targetPath
+        )
+          return;
         const s = parseStatus(raw);
         setBranch(s.branch);
+        setAheadBehind({ ahead: s.ahead, behind: s.behind });
         setChanges(s.changes);
         setGitError("");
-        void gitRemoteInfo()
-          .then((info) => setRemoteInfo(info))
-          .catch(() => setRemoteInfo(null));
+        void gitRemoteInfo(targetPath)
+          .then((info) => {
+            if (
+              gitStatusGen.current !== reqGen ||
+              folderRef.current?.path !== targetPath
+            )
+              return;
+            setRemoteInfo(info);
+          })
+          .catch(() => {
+            if (
+              gitStatusGen.current !== reqGen ||
+              folderRef.current?.path !== targetPath
+            )
+              return;
+            setRemoteInfo(null);
+          });
       })
       .catch((e) => {
+        if (
+          gitStatusGen.current !== reqGen ||
+          folderRef.current?.path !== targetPath
+        )
+          return;
         setGitError(String(e));
         setBranch("");
+        setAheadBehind({ ahead: 0, behind: 0 });
         setChanges([]);
         setRemoteInfo(null);
       });
@@ -516,6 +672,7 @@ function App() {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
+    const watchProject = folder.path;
     void onFsChanged(({ paths }) => {
       if (paths.length) {
         const dirs = new Set<string>();
@@ -525,8 +682,46 @@ function App() {
           dirs.add(cut < 0 ? "" : path.slice(0, cut));
           dirs.add(path);
         }
-        invalidateFiles(folder.path);
+        invalidateFiles(watchProject);
         setFsChange((c) => ({ n: c.n + 1, dirs: [...dirs] }));
+        // Auto-reload clean open file buffers for this project when agents/terminals edit them on disk.
+        const touchedSet = new Set(
+          paths.map((r) => r.replace(/^\.\//, "").replace(/\/+$/, "")),
+        );
+        for (const v of viewersRef.current) {
+          if (
+            !v.diff &&
+            !v.dirty &&
+            v.projectPath === watchProject &&
+            touchedSet.has(v.path)
+          ) {
+            const reqId = (viewerReqGen.current.get(v.key) ?? 0) + 1;
+            viewerReqGen.current.set(v.key, reqId);
+            void call<string>("read_file", {
+              path: v.path,
+              projectPath: watchProject,
+            })
+              .then((fresh) => {
+                if (viewerReqGen.current.get(v.key) !== reqId) return;
+                const freshSha = sha256Hex(fresh);
+                setViewers((items) =>
+                  items.map((item) =>
+                    item.key === v.key &&
+                    item.projectPath === watchProject &&
+                    !item.dirty
+                      ? {
+                          ...item,
+                          text: fresh,
+                          baseSha256: freshSha,
+                          error: undefined,
+                        }
+                      : item,
+                  ),
+                );
+              })
+              .catch(() => {});
+          }
+        }
       }
       clearTimeout(timer);
       timer = setTimeout(loadStatus, 120);
@@ -598,11 +793,16 @@ function App() {
               (state === "working" || state === "waiting") &&
               !tabsRef.current.find((t) => t.id === Number(id))?.terminal,
           );
+          const hasDirty = viewersRef.current.some((v) => v.dirty);
           if (
-            working &&
+            (working || hasDirty) &&
             !(await confirmRef.current(
               "Close window?",
-              "An agent is still working in this window. Stop it and close the window? Conversations stay in history.",
+              working && hasDirty
+                ? "An agent is still working and you have unsaved file edits. Close the window anyway?"
+                : working
+                  ? "An agent is still working in this window. Stop it and close the window? Conversations stay in history."
+                  : "You have unsaved file edits in this window. Close without saving?",
               "Close window",
             ))
           ) {
@@ -668,22 +868,45 @@ function App() {
   const openPath = async (path: string) => {
     setFolderMenu(false);
     try {
-      if (
-        folder &&
-        !(await confirm(
-          "Switch project?",
-          "Running agents and terminals in this project will be stopped.",
-          "Switch project",
-        ))
-      )
-        return;
+      const dirtyFiles = viewersRef.current.filter((v) => v.dirty);
+      if (folder || dirtyFiles.length > 0) {
+        const dirtySummary = dirtyFiles
+          .slice(0, 3)
+          .map((v) => `"${v.path}"`)
+          .join(", ");
+        const extraCount =
+          dirtyFiles.length > 3 ? ` and ${dirtyFiles.length - 3} more` : "";
+        const body =
+          dirtyFiles.length > 0
+            ? `You have unsaved edits in ${dirtySummary}${extraCount}. Switching projects will discard those unsaved edits and stop running agents and terminals.`
+            : "Running agents and terminals in this project will be stopped.";
+        if (
+          !(await confirm(
+            "Switch project?",
+            body,
+            dirtyFiles.length > 0 ? "Discard & switch" : "Switch project",
+          ))
+        )
+          return;
+      }
+      if (folder) flushWorkspaceState(folder.path);
       const f = await call<Folder | null>("open_path", { path });
       if (f) {
-        restoredFor.current = null;
+        restoredProjects.current.clear();
+        viewerReqGen.current.clear();
+        projectSelection.current.clear();
+        gitStatusGen.current++;
         setFolder(f);
         setProjects([f]);
         setViewers([]);
         setActiveView(null);
+        setAmendByProject({});
+        setMessage("");
+        setBranch("");
+        setAheadBehind({ ahead: 0, behind: 0 });
+        setChanges([]);
+        setGitError("");
+        setRemoteInfo(null);
         const firstTab = nextTab.current++;
         setActive(firstTab);
         setTabs([{ id: firstTab, kind: "Claude", projectPath: f.path }]);
@@ -697,7 +920,7 @@ function App() {
         setAllFiles([]);
         setRefresh((v) => v + 1);
         loadRecents();
-        void restoreWorkspace(f);
+        void restoreWorkspace(f, { replace: true });
       }
     } catch (e) {
       report(String(e));
@@ -712,12 +935,24 @@ function App() {
         activeView,
         activeTerminal,
       });
+      flushWorkspaceState(folder.path, { active, activeView });
     }
     try {
-      await call<Folder | null>("open_path", { path: target.path });
+      gitStatusGen.current++;
+      await call<Folder | null>("open_path", {
+        path: target.path,
+        keepTerminals: true,
+      });
       setFolder(target);
+      setBranch("");
+      setAheadBehind({ ahead: 0, behind: 0 });
+      setChanges([]);
+      setGitError("");
+      setRemoteInfo(null);
       const saved = projectSelection.current.get(target.path);
-      const targetTabs = tabs.filter((t) => t.projectPath === target.path);
+      const targetTabs = tabsRef.current.filter(
+        (t) => t.projectPath === target.path,
+      );
       const targetTerms = terminals.filter(
         (id) => terminalProjects[id] === target.path,
       );
@@ -750,12 +985,22 @@ function App() {
         activeView,
         activeTerminal,
       });
-      const f = await call<Folder | null>("open_path", { path: targetPath });
+      flushWorkspaceState(folder.path, { active, activeView });
+      gitStatusGen.current++;
+      const f = await call<Folder | null>("open_path", {
+        path: targetPath,
+        keepTerminals: true,
+      });
       if (!f) return;
       setProjects((list) =>
         list.some((p) => p.path === f.path) ? list : [...list, f],
       );
       setFolder(f);
+      setBranch("");
+      setAheadBehind({ ahead: 0, behind: 0 });
+      setChanges([]);
+      setGitError("");
+      setRemoteInfo(null);
       const newTabId = nextTab.current++;
       setTabs((list) => [
         ...list,
@@ -770,27 +1015,48 @@ function App() {
       setAllFiles([]);
       setRefresh((v) => v + 1);
       loadRecents();
+      void restoreWorkspace(f, { replace: false, placeholderTabId: newTabId });
     } catch (e) {
       report(String(e));
     }
   };
-  /** Close one project tab in this window, confirming if an agent is mid-turn there. */
+  /** Close one project tab in this window, confirming if an agent is mid-turn or buffers are dirty. */
   const closeProjectTab = async (path: string) => {
-    const pTabs = tabs.filter((t) => t.projectPath === path);
+    const pTabs = tabsRef.current.filter((t) => t.projectPath === path);
     const working = pTabs.some(
       (t) =>
         !t.terminal &&
-        (chatStates[t.id] === "working" || chatStates[t.id] === "waiting"),
+        (chatStatesRef.current[t.id] === "working" ||
+          chatStatesRef.current[t.id] === "waiting"),
     );
-    if (
-      working &&
-      !(await confirm(
-        "Close project tab?",
-        "An agent is still working in this project. Stop it and close the tab?",
-        "Close project",
-      ))
-    )
-      return;
+    const dirtyFiles = viewersRef.current.filter(
+      (v) => v.projectPath === path && v.dirty,
+    );
+    if (working || dirtyFiles.length > 0) {
+      const dirtySummary = dirtyFiles
+        .slice(0, 3)
+        .map((v) => `"${v.path}"`)
+        .join(", ");
+      const extraCount =
+        dirtyFiles.length > 3 ? ` and ${dirtyFiles.length - 3} more` : "";
+      const body =
+        working && dirtyFiles.length > 0
+          ? `An agent is still working and you have unsaved edits in ${dirtySummary}${extraCount}. Stop the agent, discard unsaved edits, and close this project tab?`
+          : dirtyFiles.length > 0
+            ? `You have unsaved edits in ${dirtySummary}${extraCount}. Close this project tab without saving?`
+            : "An agent is still working in this project. Stop it and close the tab?";
+      if (
+        !(await confirm(
+          "Close project tab?",
+          body,
+          dirtyFiles.length > 0 ? "Discard & close" : "Close project",
+        ))
+      )
+        return;
+    }
+    flushWorkspaceState(path);
+    restoredProjects.current.delete(path);
+    void call("close_project_path", { path }).catch(() => {});
     const remaining = projects.filter((p) => p.path !== path);
     const pTermIds = new Set(
       terminals.filter((id) => terminalProjects[id] === path),
@@ -798,6 +1064,11 @@ function App() {
     setProjects(remaining);
     setTabs((list) => list.filter((t) => t.projectPath !== path));
     setViewers((list) => list.filter((v) => v.projectPath !== path));
+    setAmendByProject((m) => {
+      const next = { ...m };
+      delete next[path];
+      return next;
+    });
     setTerminals((list) => list.filter((id) => !pTermIds.has(id)));
     setTerminalProjects((m) => {
       const next = { ...m };
@@ -810,6 +1081,7 @@ function App() {
       if (nextProj) {
         await switchProjectTab(nextProj);
       } else {
+        gitStatusGen.current++;
         setFolder(null);
         setActive(0);
         setActiveView(null);
@@ -818,10 +1090,19 @@ function App() {
     }
   };
   /** Reopen the tabs and viewers saved for this folder. */
-  const restoreWorkspace = async (f: Folder) => {
-    restoredFor.current = null;
+  const restoreWorkspace = async (
+    f: Folder,
+    opts: { replace: boolean; placeholderTabId?: number } = { replace: true },
+  ) => {
+    restoredProjects.current.delete(f.path);
     try {
       const saved = (await workspaceStateGet(f.path)) as SavedWorkspace | null;
+      if (
+        projectsRef.current.length > 0 &&
+        !projectsRef.current.some((p) => p.path === f.path)
+      ) {
+        return;
+      }
       if (saved && Array.isArray(saved.tabs) && saved.tabs.length) {
         const kinds: Tab["kind"][] = [
           "Claude",
@@ -843,28 +1124,54 @@ function App() {
             title: t.title,
           }));
         if (restored.length) {
-          setTabs(restored);
-          setActive((restored[saved.active] ?? restored[0]).id);
+          const restoredActive = (restored[saved.active] ?? restored[0]).id;
+          if (opts.replace) {
+            setTabs(restored);
+          } else {
+            setTabs((list) => [
+              ...list.filter(
+                (t) =>
+                  t.id !== opts.placeholderTabId && t.projectPath !== f.path,
+              ),
+              ...restored,
+            ]);
+          }
+          if (folderRef.current?.path === f.path) {
+            setActive(restoredActive);
+          } else {
+            const prev = projectSelection.current.get(f.path);
+            projectSelection.current.set(f.path, {
+              active: restoredActive,
+              activeView: prev?.activeView ?? null,
+              activeTerminal: prev?.activeTerminal ?? 0,
+            });
+          }
         }
       }
       const views = Array.isArray(saved?.viewers) ? saved.viewers : [];
       for (const v of views)
-        if (v.diff) await openDiff(v.path, Boolean(v.staged));
-        else await openFile(v.path);
+        if (v.diff) await openDiff(v.path, Boolean(v.staged), f.path);
+        else await openFile(v.path, { projectPath: f.path });
       if (views.length) {
         const target = views[saved!.activeViewer];
-        setActiveView(
-          target
-            ? target.diff
-              ? `${target.staged ? "staged" : "unstaged"}:${target.path}`
-              : target.path
-            : null,
-        );
+        const targetKey = target
+          ? viewerKey(f.path, target.path, Boolean(target.diff), Boolean(target.staged))
+          : null;
+        if (folderRef.current?.path === f.path) {
+          setActiveView(targetKey);
+        } else {
+          const prev = projectSelection.current.get(f.path);
+          projectSelection.current.set(f.path, {
+            active: prev?.active ?? 0,
+            activeView: targetKey,
+            activeTerminal: prev?.activeTerminal ?? 0,
+          });
+        }
       }
     } catch {
       /* nothing saved, or the backend can't restore: start fresh */
     }
-    restoredFor.current = f.path;
+    restoredProjects.current.add(f.path);
   };
   const closeAgent = async (id: number) => {
     const tab = tabs.find((t) => t.id === id);
@@ -930,50 +1237,118 @@ function App() {
       items.map((tab) => (tab.id === active ? { ...tab, started: true } : tab)),
     );
   };
-  const openFile = async (path: string) => {
+  const openFile = async (
+    path: string,
+    opts?: { line?: number; projectPath?: string; forceReload?: boolean },
+  ) => {
     // Folders are expanded in the tree, never opened as files.
     if (!path || path.endsWith("/")) return;
     setQuick(false);
+    const targetProject = opts?.projectPath ?? folderRef.current?.path;
+    const key = viewerKey(targetProject, path, false);
+    const jump =
+      opts?.line && opts.line > 0
+        ? { line: opts.line, seq: jumpSeq.current++ }
+        : undefined;
+
+    if (!opts?.forceReload) {
+      const existing = viewersRef.current.find((v) => v.key === key);
+      if (existing?.dirty) {
+        if (jump) {
+          setViewers((items) =>
+            items.map((item) =>
+              item.key === key ? { ...item, jumpTo: jump } : item,
+            ),
+          );
+        }
+        if (folderRef.current?.path === targetProject) setActiveView(key);
+        return;
+      }
+    }
+
+    const reqId = (viewerReqGen.current.get(key) ?? 0) + 1;
+    viewerReqGen.current.set(key, reqId);
+    const applyResult = (next: Viewer) => {
+      if (viewerReqGen.current.get(key) !== reqId) return;
+      if (
+        targetProject &&
+        projectsRef.current.length > 0 &&
+        !projectsRef.current.some((p) => p.path === targetProject)
+      ) {
+        return;
+      }
+      setViewers((items) => {
+        const prev = items.find((item) => item.key === key);
+        if (prev?.dirty && !opts?.forceReload) {
+          return jump
+            ? items.map((item) =>
+                item.key === key ? { ...item, jumpTo: jump } : item,
+              )
+            : items;
+        }
+        return [...items.filter((item) => item.key !== key), next];
+      });
+      if (folderRef.current?.path === targetProject) {
+        setActiveView(key);
+      }
+    };
     try {
-      setViewer({
-        key: path,
+      const text = await call<string>("read_file", {
         path,
-        projectPath: folder?.path,
-        text: await call<string>("read_file", { path }),
+        ...(targetProject ? { projectPath: targetProject } : {}),
+      });
+      applyResult({
+        key,
+        path,
+        projectPath: targetProject,
+        text,
+        baseSha256: sha256Hex(text),
         diff: false,
+        jumpTo: jump,
       });
     } catch (e) {
-      setViewer({
-        key: path,
+      applyResult({
+        key,
         path,
-        projectPath: folder?.path,
+        projectPath: targetProject,
         text: "",
         diff: false,
         error: String(e instanceof Error ? e.message : e),
       });
     }
   };
-  const openDiff = async (path: string, staged: boolean) => {
-    const key = `${staged ? "staged" : "unstaged"}:${path}`;
-    const base = {
+  const openDiff = async (
+    path: string,
+    staged: boolean,
+    projectPath?: string,
+  ) => {
+    const targetProject = projectPath ?? folderRef.current?.path;
+    const key = viewerKey(targetProject, path, true, staged);
+    const base: Viewer = {
       key,
       path,
-      projectPath: folder?.path,
+      projectPath: targetProject,
       text: "",
       diff: true,
       staged,
     };
+    const reqId = (viewerReqGen.current.get(key) ?? 0) + 1;
+    viewerReqGen.current.set(key, reqId);
     setViewers((items) => {
       const existing = items.find((item) => item.key === key);
       return [...items.filter((item) => item.key !== key), existing ?? base];
     });
-    setActiveView(key);
+    if (folderRef.current?.path === targetProject) {
+      setActiveView(key);
+    }
     try {
-      const fileDiff = await gitFileDiff(path, staged);
+      const fileDiff = await gitFileDiff(path, staged, targetProject);
+      if (viewerReqGen.current.get(key) !== reqId) return;
       setViewers((items) =>
         items.map((item) => (item.key === key ? { ...base, fileDiff } : item)),
       );
     } catch (e) {
+      if (viewerReqGen.current.get(key) !== reqId) return;
       const error = String(e instanceof Error ? e.message : e);
       setViewers((items) =>
         items.map((item) => (item.key === key ? { ...base, error } : item)),
@@ -1067,22 +1442,41 @@ function App() {
       setPublishBusy(false);
     }
   };
-  const action = async (action: string, path?: string) => {
-    if (busy) return;
-    if (action === "push" && remoteInfo && remoteInfo.remotes.length === 0) {
+  const action = async (act: string, path?: string): Promise<boolean> => {
+    if (busy) return false;
+    if (act === "push" && remoteInfo && remoteInfo.remotes.length === 0) {
       void openPublishModal();
-      return;
+      return false;
     }
+    const targetProject = folderRef.current?.path;
     setBusy(true);
     try {
-      await call("git_action", { action, path, message });
-      if (action === "commit") setMessage("");
+      await call("git_action", {
+        action: act,
+        path,
+        message,
+        ...(targetProject ? { projectPath: targetProject } : {}),
+      });
+      if (act === "commit" || act === "amend") {
+        setMessage("");
+        if (targetProject) {
+          setAmendByProject((m) => ({ ...m, [targetProject]: false }));
+        }
+      }
       setRefresh((v) => v + 1);
+      return true;
     } catch (e) {
       report(String(e));
+      return false;
     } finally {
       setBusy(false);
     }
+  };
+  const canSubmitCommit =
+    (changes.length > 0 || amendCommit) && Boolean(message.trim()) && !busy;
+  const submitCommit = () => {
+    if (!canSubmitCommit) return;
+    void action(amendCommit ? "amend" : "commit");
   };
   const addTab = (kind: Tab["kind"], extra: Partial<Tab> = {}) => {
     const id = nextTab.current++;
@@ -1103,28 +1497,37 @@ function App() {
   };
   /** Tabs that show the native chat UI. */
   const isChatTab = (t: Tab) =>
-    !t.terminal && (t.kind === "Local" || Boolean(folder && desktop));
-  /** Route text to the active (or newest) chat tab, or a specific agent kind. */
+    !t.terminal && (t.kind === "Local" || Boolean((t.projectPath || folder) && desktop));
+  /** Route text to the active (or newest) chat tab in the target project, or a specific agent kind. */
   const toChat = (
     text: string,
     mode: "insert" | "send" | "focus",
     preferredKind?: Tab["kind"],
+    targetProjectPath?: string,
   ) => {
+    const targetProject = targetProjectPath ?? folderRef.current?.path;
+    const scopedTabs = tabs.filter(
+      (t) => !targetProject || !t.projectPath || t.projectPath === targetProject,
+    );
     const target = preferredKind
-      ? (tabs.find(
+      ? (scopedTabs.find(
           (t) => t.id === active && isChatTab(t) && t.kind === preferredKind,
         ) ??
-        [...tabs]
+        [...scopedTabs]
           .reverse()
           .find((t) => isChatTab(t) && t.kind === preferredKind))
-      : (tabs.find((t) => t.id === active && isChatTab(t)) ??
-        [...tabs].reverse().find(isChatTab));
+      : (scopedTabs.find((t) => t.id === active && isChatTab(t)) ??
+        [...scopedTabs].reverse().find(isChatTab));
     let id: number;
     if (target) {
       id = target.id;
       setActive(id);
       setActiveView(null);
-    } else id = addTab(preferredKind ?? "Local");
+    } else
+      id = addTab(
+        preferredKind ?? "Local",
+        targetProject ? { projectPath: targetProject } : {},
+      );
     const handle = chatHandles.current.get(id);
     if (handle) {
       if (mode === "insert") handle.insert(text);
@@ -1179,11 +1582,17 @@ function App() {
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
-        if (viewer) closeViewer(viewer.key);
+        if (e.defaultPrevented) return;
+        const inEditor =
+          e.target instanceof Element &&
+          Boolean(e.target.closest(".cm-editor"));
+        if (viewer && !inEditor) closeViewer(viewer.key);
         setQuick(false);
         setSettings(false);
         setHistory(false);
         setMenu(false);
+        setSearchOpen(false);
+        setActivityOpen(false);
         if (!publishBusy) setPublishModal(false);
       }
       if (!hasModifier(e)) return;
@@ -1191,6 +1600,16 @@ function App() {
       if (key === "c" && e.shiftKey) {
         e.preventDefault();
         document.getElementById("commit")?.focus();
+      }
+      if (key === "f" && e.shiftKey) {
+        e.preventDefault();
+        if (folder) setSearchOpen(true);
+        return;
+      }
+      if (key === "a" && e.shiftKey) {
+        e.preventDefault();
+        setActivityOpen((v) => !v);
+        return;
       }
 
       if (key === "n" && e.shiftKey) {
@@ -1270,35 +1689,16 @@ function App() {
   };
   // Remember open tabs and viewers per folder (debounced).
   useEffect(() => {
-    if (!folder || !desktop || restoredFor.current !== folder.path) return;
-    const state: SavedWorkspace = {
-      version: 1,
-      tabs: tabs.map((t) => ({
-        kind: t.kind,
-        ...(t.terminal ? { terminal: true } : {}),
-        ...(t.conversation && !t.terminal
-          ? { conversation: t.conversation }
-          : {}),
-        ...(t.title ? { title: t.title } : {}),
-      })),
-      active: Math.max(
-        0,
-        tabs.findIndex((t) => t.id === active),
-      ),
-      viewers: viewers.map((v) => ({
-        path: v.path,
-        diff: v.diff,
-        ...(v.diff ? { staged: Boolean(v.staged) } : {}),
-      })),
-      activeViewer: viewers.findIndex((v) => v.key === activeView),
-    };
+    if (!folder || !desktop || !restoredProjects.current.has(folder.path))
+      return;
     const path = folder.path;
+    const state = buildSavedWorkspace(path, { active, activeView });
     const timer = setTimeout(
       () => void workspaceStateSet(path, state).catch(() => {}),
       400,
     );
     return () => clearTimeout(timer);
-  }, [folder, tabs, active, viewers, activeView]);
+  }, [folder, tabs, active, viewers, activeView, buildSavedWorkspace]);
   /** "Claude 2", or the conversation title. */
   const tabLabel = (tab: Tab) =>
     tab.title ??
@@ -1307,8 +1707,8 @@ function App() {
         .length
     }`;
   const touchedBy = (path: string) =>
-    tabs.filter((t) => touched[t.id]?.includes(path));
-  const touchedAll = new Set(Object.values(touched).flat());
+    projectTabs.filter((t) => touched[t.id]?.includes(path));
+  const touchedAll = new Set(projectTabs.flatMap((t) => touched[t.id] ?? []));
   const shared = [...touchedAll].filter((p) => touchedBy(p).length >= 2);
   const staged = changes.filter((c) => c.x !== " " && c.x !== "?");
   const unstaged = changes.filter((c) => c.y !== " " || c.x === "?");
@@ -1342,6 +1742,7 @@ function App() {
           <div className="tree">
             <FileTree
               key={folder.path}
+              projectPath={folder.path}
               refresh={refresh}
               fsChange={fsChange}
               touchedBy={touchedBy}
@@ -1372,7 +1773,7 @@ function App() {
     }
     setBranchMenu(true);
     try {
-      const list = await gitBranches();
+      const list = await gitBranches(folder?.path);
       setBranches(list.branches);
     } catch (e) {
       report(String(e));
@@ -1382,7 +1783,7 @@ function App() {
     if (!name.trim() || busy) return;
     setBusy(true);
     try {
-      await gitCheckout(name.trim(), create);
+      await gitCheckout(name.trim(), create, folder?.path);
       setBranchMenu(false);
       setNewBranchName("");
       setRefresh((v) => v + 1);
@@ -1780,36 +2181,44 @@ function App() {
           value={message}
           onChange={(e) => setMessage(e.target.value)}
           onKeyDown={(e) => {
-            if (
-              (e.metaKey || e.ctrlKey) &&
-              e.key === "Enter" &&
-              changes.length &&
-              message.trim() &&
-              !busy
-            )
-              void action("commit");
+            if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+              e.preventDefault();
+              submitCommit();
+            }
           }}
         />
+        <label className="amend-check">
+          <input
+            type="checkbox"
+            checked={amendCommit}
+            onChange={(e) => setAmendCommit(e.target.checked)}
+          />
+          <span>Amend last commit</span>
+        </label>
         <button
           className="commit"
-          disabled={!changes.length || !message.trim() || busy}
+          disabled={!canSubmitCommit}
           title={
-            !changes.length
+            !changes.length && !amendCommit
               ? "No changes to commit"
               : !message.trim()
                 ? "Write a commit message first"
-                : staged.length
-                  ? "Commit the staged changes"
-                  : "Nothing is staged: stage and commit every change"
+                : amendCommit
+                  ? "Amend the last commit with this message and staged changes"
+                  : staged.length
+                    ? "Commit the staged changes"
+                    : "Nothing is staged: stage and commit every change"
           }
-          onClick={() => void action("commit")}
+          onClick={submitCommit}
         >
           <GitCommitHorizontal size={15} />
           {busy
             ? "Working…"
-            : staged.length || !changes.length
-              ? "Commit changes"
-              : "Commit all changes"}
+            : amendCommit
+              ? "Amend commit"
+              : staged.length || !changes.length
+                ? "Commit changes"
+                : "Commit all changes"}
           <kbd>⌘ ↵</kbd>
         </button>
         {branch && remoteInfo && remoteInfo.remotes.length === 0 ? (
@@ -1831,7 +2240,7 @@ function App() {
               onClick={() => void action("pull")}
             >
               <ArrowDown size={13} />
-              Pull
+              Pull{aheadBehind.behind > 0 ? ` ↓${aheadBehind.behind}` : ""}
             </button>
             <button
               disabled={!branch || busy}
@@ -1845,7 +2254,7 @@ function App() {
               <ArrowUp size={13} />
               {remoteInfo && !remoteInfo.hasUpstream && branch
                 ? "Publish branch"
-                : "Push"}
+                : `Push${aheadBehind.ahead > 0 ? ` ↑${aheadBehind.ahead}` : ""}`}
             </button>
           </div>
         )}
@@ -2089,6 +2498,50 @@ function App() {
           </div>
         )}
         <div className="topbar-right">
+          <div className="theme-picker">
+            <button
+              className="theme-trigger"
+              title="Switch color theme"
+              aria-label="Switch color theme"
+              onClick={() => setThemeMenu((v) => !v)}
+            >
+              <span className="theme-swatch-mini" />
+              <Palette size={13} />
+            </button>
+            {themeMenu && (
+              <>
+                <div
+                  className="menu-scrim"
+                  onClick={() => setThemeMenu(false)}
+                />
+                <div className="dropdown theme-dropdown" role="menu">
+                  <div className="dropdown-label">COLOR THEME</div>
+                  {THEMES.map((t) => (
+                    <button
+                      key={t.id}
+                      role="menuitem"
+                      className={`theme-option ${theme === t.id ? "active" : ""}`}
+                      onClick={() => {
+                        setTheme(t.id);
+                        setThemeMenu(false);
+                      }}
+                    >
+                      <span className="theme-dots">
+                        {t.swatches.map((color, idx) => (
+                          <i key={idx} style={{ background: color }} />
+                        ))}
+                      </span>
+                      <span className="theme-option-text">
+                        <b>{t.name}</b>
+                        <small>{t.tagline}</small>
+                      </span>
+                      {theme === t.id && <Check size={13} />}
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
           <button
             className="palette-trigger"
             title="Command palette (⌘K)"
@@ -2363,19 +2816,22 @@ function App() {
                 onStage={() => {
                   const path = viewer.path;
                   const staged = Boolean(viewer.staged);
-                  void action(staged ? "unstage" : "stage", path).then(() => {
+                  const proj = viewer.projectPath;
+                  void action(staged ? "unstage" : "stage", path).then((ok) => {
+                    if (!ok) return;
                     closeViewer(viewer.key);
-                    void openDiff(path, !staged);
+                    void openDiff(path, !staged, proj);
                   });
                 }}
                 onStageHunk={(hunkIndex) => {
                   const path = viewer.path;
                   const staged = Boolean(viewer.staged);
+                  const proj = viewer.projectPath;
                   setBusy(true);
-                  void gitStageHunk(path, hunkIndex, staged)
+                  void gitStageHunk(path, hunkIndex, staged, proj)
                     .then(() => {
                       setRefresh((v) => v + 1);
-                      return openDiff(path, staged);
+                      return openDiff(path, staged, proj);
                     })
                     .catch((e) => report(String(e)))
                     .finally(() => setBusy(false));
@@ -2384,15 +2840,24 @@ function App() {
                   toChat(
                     `Please review this diff for \`${viewer.path}\`. Point out bugs, risky changes and anything unclear.\n\n\`\`\`diff\n${text}\n\`\`\``,
                     "send",
+                    undefined,
+                    viewer.projectPath,
                   )
                 }
                 onRefresh={() =>
-                  void openDiff(viewer.path, Boolean(viewer.staged))
+                  void openDiff(
+                    viewer.path,
+                    Boolean(viewer.staged),
+                    viewer.projectPath,
+                  )
                 }
                 onEditor={() =>
-                  void call("open_in_editor", { path: viewer.path }).catch(
-                    (e) => report(String(e)),
-                  )
+                  void call("open_in_editor", {
+                    path: viewer.path,
+                    ...(viewer.projectPath
+                      ? { projectPath: viewer.projectPath }
+                      : {}),
+                  }).catch((e) => report(String(e)))
                 }
                 onClose={() => closeViewer(viewer.key)}
               />
@@ -2403,6 +2868,7 @@ function App() {
                 text={viewer.draft ?? viewer.text}
                 error={viewer.error}
                 dirty={Boolean(viewer.dirty)}
+                jumpTo={viewer.jumpTo}
                 onChange={(next) =>
                   setViewers((items) =>
                     items.map((item) =>
@@ -2413,41 +2879,93 @@ function App() {
                   )
                 }
                 onSave={async (content) => {
-                  try {
-                    await call("write_file", { path: viewer.path, content });
+                  const targetKey = viewer.key;
+                  const targetPath = viewer.path;
+                  const targetProject = viewer.projectPath;
+                  const baseSha = viewer.baseSha256;
+                  const commitSuccess = () => {
+                    const nextSha = sha256Hex(content);
                     setViewers((items) =>
-                      items.map((item) =>
-                        item.key === viewer.key
-                          ? {
-                              ...item,
-                              text: content,
-                              draft: undefined,
-                              dirty: false,
-                            }
-                          : item,
-                      ),
+                      items.map((item) => {
+                        if (item.key !== targetKey) return item;
+                        const stillMatches =
+                          item.draft === undefined || item.draft === content;
+                        return {
+                          ...item,
+                          text: content,
+                          baseSha256: nextSha,
+                          draft: stillMatches ? undefined : item.draft,
+                          dirty: !stillMatches,
+                        };
+                      }),
                     );
                     setRefresh((v) => v + 1);
+                  };
+                  try {
+                    await call("write_file", {
+                      path: targetPath,
+                      content,
+                      ...(targetProject ? { projectPath: targetProject } : {}),
+                      ...(baseSha !== undefined
+                        ? { expectedSha256: baseSha }
+                        : {}),
+                    });
+                    commitSuccess();
+                    return true;
                   } catch (e) {
-                    report(String(e));
+                    const msg = String(e instanceof Error ? e.message : e);
+                    if (msg.includes("CONFLICT:")) {
+                      const overwrite = await confirm(
+                        "File changed on disk",
+                        `"${targetPath}" was modified on disk since you opened it. Overwrite it with your buffer?`,
+                        "Overwrite file",
+                      );
+                      if (!overwrite) return false;
+                      try {
+                        await call("write_file", {
+                          path: targetPath,
+                          content,
+                          ...(targetProject
+                            ? { projectPath: targetProject }
+                            : {}),
+                        });
+                        commitSuccess();
+                        return true;
+                      } catch (e2) {
+                        report(String(e2));
+                        throw e2;
+                      }
+                    }
+                    report(msg);
                     throw e;
                   }
                 }}
-                onAskAi={(prompt) => toChat(prompt, "insert")}
+                onAskAi={(prompt) =>
+                  toChat(prompt, "insert", undefined, viewer.projectPath)
+                }
                 onRefresh={() => {
+                  const targetKey = viewer.key;
+                  const targetPath = viewer.path;
+                  const targetProject = viewer.projectPath;
                   setViewers((items) =>
                     items.map((item) =>
-                      item.key === viewer.key
+                      item.key === targetKey
                         ? { ...item, draft: undefined, dirty: false }
                         : item,
                     ),
                   );
-                  void openFile(viewer.path);
+                  void openFile(targetPath, {
+                    projectPath: targetProject,
+                    forceReload: true,
+                  });
                 }}
                 onEditor={() =>
-                  void call("open_in_editor", { path: viewer.path }).catch(
-                    (e) => report(String(e)),
-                  )
+                  void call("open_in_editor", {
+                    path: viewer.path,
+                    ...(viewer.projectPath
+                      ? { projectPath: viewer.projectPath }
+                      : {}),
+                  }).catch((e) => report(String(e)))
                 }
                 onClose={() => closeViewer(viewer.key)}
               />
@@ -2757,7 +3275,12 @@ function App() {
                 (status) => status === "running",
               ).length;
             return (
-              <span className="footer-agents">
+              <button
+                type="button"
+                className="footer-agents"
+                title="View all active agents across projects (⌘⇧A)"
+                onClick={() => setActivityOpen((v) => !v)}
+              >
                 <span
                   className={`local-dot ${workingCount > 0 ? "working" : ""}`}
                 />
@@ -2767,7 +3290,7 @@ function App() {
                   </strong>
                 )}
                 {totalOpen} agent sessions open
-              </span>
+              </button>
             );
           })()}
           <button
@@ -2797,87 +3320,73 @@ function App() {
         </div>
       </footer>
       {dialog}
-      {newRepoModal && (
-        <div className="modal-backdrop" onClick={() => setNewRepoModal(false)}>
+      {searchOpen && folder && (
+        <SearchModal
+          projectPath={folder.path}
+          onClose={() => setSearchOpen(false)}
+          onOpenFile={(p, line, proj) =>
+            void openFile(p, { line, projectPath: proj })
+          }
+          onAskAi={(prompt, proj) => toChat(prompt, "insert", undefined, proj)}
+        />
+      )}
+      {activityOpen && (
+        <div className="modal-backdrop" onClick={() => setActivityOpen(false)}>
           <section
-            className="modal new-repo-modal"
+            className="modal activity-modal"
             role="dialog"
-            aria-label="New project / repository"
+            aria-label="Agent activity overview"
             onClick={(e) => e.stopPropagation()}
           >
             <div className="modal-title">
-              New project / repository
-              <button title="Close" onClick={() => setNewRepoModal(false)}>
+              Agent activity across projects
+              <button
+                title="Close overview"
+                onClick={() => setActivityOpen(false)}
+              >
                 <X size={16} />
               </button>
             </div>
-            <div className="new-repo-body">
-              <label>
-                <span>Project name</span>
-                <input
-                  autoFocus
-                  placeholder="my-new-app"
-                  value={newRepoName}
-                  onChange={(e) => setNewRepoName(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void submitNewRepo();
-                    if (e.key === "Escape") setNewRepoModal(false);
-                  }}
-                />
-              </label>
-              <label>
-                <span>Location</span>
-                <div className="new-repo-path-row">
-                  <input
-                    value={newRepoParent}
-                    onChange={(e) => setNewRepoParent(e.target.value)}
-                  />
+            <div className="activity-list">
+              {tabs.map((t) => {
+                const proj = projects.find((p) => p.path === t.projectPath);
+                const st = t.terminal
+                  ? sessionStates[t.id] || "idle"
+                  : chatStates[t.id] || "idle";
+                const files = touched[t.id] ?? [];
+                return (
                   <button
-                    type="button"
-                    className="secondary"
-                    onClick={async () => {
-                      const picked = await call<string | null>("pick_folder");
-                      if (picked) setNewRepoParent(picked);
+                    key={t.id}
+                    className="activity-row"
+                    onClick={() => {
+                      setActivityOpen(false);
+                      if (proj && proj.path !== folder?.path) {
+                        void switchProjectTab(proj).then(() => {
+                          setActive(t.id);
+                          setActiveView(null);
+                        });
+                      } else {
+                        setActive(t.id);
+                        setActiveView(null);
+                      }
                     }}
                   >
-                    Browse…
+                    <span
+                      className={`agent-dot ${agentOf(t.kind)} ${st === "working" || st === "waiting" ? `state-${st}` : ""}`}
+                    />
+                    <span className="activity-info">
+                      <b>{tabLabel(t)}</b>
+                      <small>
+                        {proj?.name || folder?.name || "Workspace"}
+                        {files.length > 0
+                          ? ` · ${files.length} file${files.length === 1 ? "" : "s"} edited`
+                          : ""}
+                      </small>
+                    </span>
+                    <span className={`activity-badge ${st}`}>{st}</span>
                   </button>
-                </div>
-              </label>
-              <label className="new-repo-check">
-                <input
-                  type="checkbox"
-                  checked={newRepoGit}
-                  onChange={(e) => setNewRepoGit(e.target.checked)}
-                />
-                <span>Initialize git repository (git init)</span>
-              </label>
-              <label className="new-repo-check">
-                <input
-                  type="checkbox"
-                  checked={newRepoReadme}
-                  onChange={(e) => setNewRepoReadme(e.target.checked)}
-                />
-                <span>Create README.md</span>
-              </label>
-              <div className="new-repo-actions">
-                <button
-                  type="button"
-                  className="secondary"
-                  onClick={() => setNewRepoModal(false)}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  className="commit"
-                  disabled={!newRepoName.trim() || creatingRepo}
-                  onClick={() => void submitNewRepo()}
-                >
-                  <GitBranch size={14} />
-                  {creatingRepo ? "Creating…" : "Create & Open"}
-                </button>
-              </div>
+                );
+              })}
             </div>
           </section>
         </div>
@@ -3022,6 +3531,22 @@ function App() {
                 run: () => setHistory(true),
               },
               {
+                id: "search-files",
+                category: "Editor",
+                label: "Search in files…",
+                shortcut: "⌘ ⇧ F",
+                run: () => {
+                  if (folder) setSearchOpen(true);
+                },
+              },
+              {
+                id: "agent-overview",
+                category: "Agent",
+                label: "Agent activity overview",
+                shortcut: "⌘ ⇧ A",
+                run: () => setActivityOpen(true),
+              },
+              {
                 id: "quick-open",
                 category: "Editor",
                 label: "Quick open file…",
@@ -3152,6 +3677,12 @@ function App() {
                 shortcut: "⌘ J",
                 run: () => setLayout((l) => ({ ...l, terminal: !l.terminal })),
               },
+              ...THEMES.map((t): PaletteAction => ({
+                id: `theme-${t.id}`,
+                category: "View",
+                label: `Theme: ${t.name}`,
+                run: () => setTheme(t.id),
+              })),
               {
                 id: "open-settings",
                 category: "View",

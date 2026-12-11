@@ -7,6 +7,6 @@ export function isAppShortcut(e: KeyboardEvent) {
   if (!hasModifier(e)) return false;
   const key = e.key.toLowerCase();
   if (["b", "j", "k", "p", "t", "w", "l", "n"].includes(key)) return true;
-  if (key === "c" && e.shiftKey) return true;
+  if (["c", "f", "a"].includes(key) && e.shiftKey) return true;
   return /^[1-9]$/.test(e.key);
 }

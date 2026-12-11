@@ -247,12 +247,13 @@ test("clicking a change opens a diff with gutters and colored lines", async ({
   expect((await calls(page, "git_file_diff"))[0].args).toEqual({
     path: "alpha.ts",
     staged: false,
+    projectPath: "/tmp/sample",
   });
   await expect(view.getByRole("button", { name: "Split" })).toHaveCount(1);
   await view.getByRole("button", { name: "Stage", exact: true }).click();
   await expect
     .poll(async () => (await calls(page, "git_file_diff")).at(-1)?.args)
-    .toEqual({ path: "alpha.ts", staged: true });
+    .toEqual({ path: "alpha.ts", staged: true, projectPath: "/tmp/sample" });
   expect((await calls(page, "git_action"))[0].args).toMatchObject({
     action: "stage",
     path: "alpha.ts",
