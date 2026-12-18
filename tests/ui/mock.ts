@@ -41,8 +41,13 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
         kvCacheType: "q8_0",
         systemPrompt: "",
         claudePermissionMode: "auto",
+        claudeDefaultModel: "",
         codexApproval: "never",
         codexSandbox: "workspace-write",
+        codexDefaultModel: "",
+        agyPath: "",
+        agyAutoApprove: true,
+        agyDefaultModel: "",
       };
       const GB = 1024 ** 3;
       const localModels = [
@@ -586,9 +591,11 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
             return null;
           }
           if (command === "search_files") {
-            if (w.__test.onSearchFiles)
-              return await w.__test.onSearchFiles(args);
-            return [];
+            const rows = await w.__test.onSearchFiles?.(args) ?? [];
+            return {
+              matches: rows.map((row: any) => ({column: 0, highlights: [], ...row})),
+              truncated: false,
+            };
           }
           if (command === "git_status") {
             if (w.__test.onGitStatus) return await w.__test.onGitStatus(args);
@@ -752,9 +759,52 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
             if (w.__test.cliModelsFail) throw new Error("claude not found");
             return cliModels[args.agent] ?? [];
           }
+          if (command === "cli_usage") {
+            return (
+              w.__test.cliUsage?.[args.agent] ?? {
+                agent: args.agent,
+                windows: [
+                  {
+                    label: "5h",
+                    usedPercent: 42,
+                    status: "allowed",
+                    resetsAt: "epoch:1770000000",
+                  },
+                ],
+                plan: "pro",
+                updatedAt: Date.now(),
+              }
+            );
+          }
           if (command === "local_models")
             return w.__test.noLocalModels ? [] : localModels;
           if (command === "runtime_status") return runtime;
+          if (command === "mcp_bridge_info")
+            return {
+              running: true,
+              url: "http://127.0.0.1:43210/mcp",
+              agySynced: true,
+              agents: [
+                {
+                  id: "claude",
+                  name: "Claude Code",
+                  available: true,
+                  detail: "/usr/local/bin/claude",
+                },
+                {
+                  id: "agy",
+                  name: "Antigravity",
+                  available: true,
+                  detail: "/usr/local/bin/agy",
+                },
+                {
+                  id: "codex",
+                  name: "Codex",
+                  available: false,
+                  detail: "not found",
+                },
+              ],
+            };
           if (command === "runtime_load") {
             const size =
               localModels.find((m) => m.path === args.model)?.sizeBytes ?? GB;

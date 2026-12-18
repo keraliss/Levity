@@ -1,7 +1,15 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from "react";
-import { Brain, ChevronRight, Pencil, RotateCcw, X } from "lucide-react";
+import {
+  ArrowRightLeft,
+  Brain,
+  ChevronRight,
+  Pencil,
+  RotateCcw,
+  X,
+} from "lucide-react";
 import {
   imageUrl,
+  type ChatAgent,
   type ChatItem,
   type ImageAttachment,
   type ToolStatus,
@@ -32,6 +40,8 @@ const toolNames: Record<string, string> = {
   command_execution: "Bash",
   file_change: "Edit",
   web_search: "Search",
+  ask_agent: "Ask agent",
+  list_agents: "List agents",
 };
 
 /** Human tool name: local snake_case tools and MCP names get tidied. */
@@ -485,26 +495,115 @@ export function Thumbs({
   );
 }
 
+const HANDOFF_TARGETS: { id: ChatAgent; label: string }[] = [
+  { id: "agy", label: "Antigravity" },
+  { id: "claude", label: "Claude Code" },
+  { id: "codex", label: "Codex" },
+  { id: "local", label: "Local agent" },
+];
+
+function HandoffMenu({
+  currentAgent,
+  onSelect,
+  onOpenChange,
+}: {
+  currentAgent?: ChatAgent;
+  onSelect: (target: ChatAgent) => void;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  const toggle = (next: boolean) => {
+    setOpen(next);
+    onOpenChange(next);
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    const onDocClick = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        toggle(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") toggle(false);
+    };
+    document.addEventListener("mousedown", onDocClick);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const targets = HANDOFF_TARGETS.filter((t) => t.id !== currentAgent);
+  return (
+    <div className="handoff-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className="handoff-button"
+        title="Hand off this response to another agent"
+        aria-label="Hand off to agent"
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => toggle(!open)}
+      >
+        <ArrowRightLeft size={12} />
+        Hand off
+      </button>
+      {open && (
+        <div
+          className="handoff-menu"
+          role="menu"
+          aria-label="Hand off to agent"
+        >
+          {targets.map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                toggle(false);
+                onSelect(t.id);
+              }}
+            >
+              <span className={`agent-dot ${t.id}`} />
+              {t.label}
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export const Message = memo(function Message({
   item,
   root,
+  currentAgent,
   onApprove,
   onImage,
   onEdit,
   onRetry,
+  onHandoff,
   progress,
 }: {
   item: UiItem;
   root?: string;
+  currentAgent?: ChatAgent;
   onApprove: (callId: string, allow: boolean) => void;
   onImage: (image: ImageAttachment) => void;
   /** Edit this (last) user message. */
   onEdit?: () => void;
   /** Re-run the last turn. */
   onRetry?: () => void;
+  /** Forward this assistant response to another agent tab in the same project. */
+  onHandoff?: (target: ChatAgent, text: string) => void;
   /** Narration between tool calls, as opposed to the answer. */
   progress?: boolean;
 }): ReactNode {
+  const [handoffOpen, setHandoffOpen] = useState(false);
   if (item.type === "user")
     return (
       <div className="msg-user">
@@ -552,8 +651,15 @@ export const Message = memo(function Message({
         </div>
       ) : null}
       {!live && !progress && (item.text || onRetry) && (
-        <div className="msg-actions">
+        <div className={`msg-actions${handoffOpen ? " menu-open" : ""}`}>
           {item.text && <CopyButton text={item.text} label="Copy" />}
+          {item.text && onHandoff && (
+            <HandoffMenu
+              currentAgent={currentAgent}
+              onOpenChange={setHandoffOpen}
+              onSelect={(target) => onHandoff(target, item.text)}
+            />
+          )}
           {onRetry && (
             <button
               className="copy-button"

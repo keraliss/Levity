@@ -12,8 +12,8 @@
 //!   message and a `result` with subtype `error_during_execution`; the process stays usable.
 //! - `--resume <session_id>` in a new process continues the same session id.
 
-use crate::chat::ToolStatus;
-use crate::cli::{CliModel, CliOut, CliProcess, one_line, rel};
+use crate::chat::{Level, ToolStatus};
+use crate::cli::{CliModel, CliOut, CliProcess, QuotaWindow, format_reset_value, one_line, rel};
 use crate::providers::Image;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -23,6 +23,17 @@ pub const INTERRUPTED: &str = "[Request interrupted by user]";
 
 /// Arguments for a long-lived `claude -p` stream-json session.
 pub fn args(permission_mode: &str, model: &str, effort: &str, resume: Option<&str>) -> Vec<String> {
+    args_with_mcp(permission_mode, model, effort, resume, None)
+}
+
+/// Arguments for a long-lived `claude -p` stream-json session, optionally attaching an MCP config.
+pub fn args_with_mcp(
+    permission_mode: &str,
+    model: &str,
+    effort: &str,
+    resume: Option<&str>,
+    mcp_config: Option<&str>,
+) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -50,6 +61,9 @@ pub fn args(permission_mode: &str, model: &str, effort: &str, resume: Option<&st
     }
     if let Some(id) = resume.filter(|s| !s.is_empty()) {
         args.extend(["--resume".into(), id.to_owned()]);
+    }
+    if let Some(cfg) = mcp_config.filter(|s| !s.trim().is_empty()) {
+        args.extend(["--mcp-config".into(), cfg.to_owned()]);
     }
     args
 }
@@ -237,6 +251,86 @@ fn retry_status(v: &Value) -> String {
         text.push_str(&one_line(&error, 200));
     }
     text
+}
+
+/// Parses a Claude `rate_limit_event` into one or more [`QuotaWindow`]s.
+pub fn parse_rate_limit(v: &Value) -> Vec<QuotaWindow> {
+    let info = v.get("rate_limit_info").unwrap_or(v);
+    let mut windows = Vec::new();
+    let label_for = |raw: &str| -> String {
+        match raw {
+            "five_hour" | "5h" | "session" => "5h".into(),
+            "seven_day" | "7d" | "weekly" => "7d".into(),
+            "seven_day_opus" => "7d Opus".into(),
+            "seven_day_sonnet" => "7d Sonnet".into(),
+            "overage" => "Extra usage".into(),
+            "" => "Rate limit".into(),
+            other => other.replace('_', " "),
+        }
+    };
+    let normalize_pct = |val: f64| -> f64 {
+        let pct = if val <= 1.0 && val >= 0.0 {
+            val * 100.0
+        } else {
+            val
+        };
+        pct.clamp(0.0, 100.0)
+    };
+    let push_obj = |windows: &mut Vec<QuotaWindow>, obj: &Value, default_label: &str| {
+        let status = Some(s(obj, "status").trim().to_owned()).filter(|x| !x.is_empty());
+        let raw_util = obj
+            .get("utilization")
+            .or_else(|| obj.get("usedPercent"))
+            .or_else(|| obj.get("used_percent"))
+            .and_then(Value::as_f64);
+        let rejected = matches!(
+            status.as_deref(),
+            Some("rejected" | "rate_limited" | "blocked")
+        );
+        let warning = matches!(status.as_deref(), Some("allowed_warning" | "warning"));
+        let used_percent = match raw_util {
+            Some(u) => normalize_pct(u),
+            None if rejected => 100.0,
+            None if warning => 85.0,
+            None => return,
+        };
+        let raw_type = s(obj, "rateLimitType");
+        let raw_type = if raw_type.is_empty() {
+            s(obj, "rate_limit_type")
+        } else {
+            raw_type
+        };
+        let label = if !raw_type.is_empty() {
+            label_for(raw_type)
+        } else {
+            label_for(default_label)
+        };
+        let resets_at = obj
+            .get("resetsAt")
+            .or_else(|| obj.get("resets_at"))
+            .and_then(format_reset_value);
+        windows.push(QuotaWindow {
+            label,
+            used_percent,
+            status,
+            resets_at,
+        });
+    };
+
+    if let Some(arr) = info.get("windows").and_then(Value::as_array) {
+        for item in arr {
+            push_obj(&mut windows, item, "");
+        }
+    }
+    for key in ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"] {
+        if let Some(sub) = info.get(key).filter(|x| x.is_object()) {
+            push_obj(&mut windows, sub, key);
+        }
+    }
+    if windows.is_empty() {
+        push_obj(&mut windows, info, "");
+    }
+    windows
 }
 
 pub const BACKGROUND: &str = "Running in the background…";
@@ -459,7 +553,26 @@ impl ClaudeMapper {
                 };
                 out.push(CliOut::TurnDone(error));
             }
-            _ => {} // rate_limit_event, control_response, future events
+            "rate_limit_event" => {
+                for window in parse_rate_limit(v) {
+                    if matches!(
+                        window.status.as_deref(),
+                        Some("rejected" | "rate_limited" | "blocked")
+                    ) {
+                        let reset = window
+                            .resets_at
+                            .as_deref()
+                            .map(|r| format!(" (resets {r})"))
+                            .unwrap_or_default();
+                        out.push(CliOut::Notice(
+                            Level::Error,
+                            format!("Claude {} limit reached{reset}", window.label),
+                        ));
+                    }
+                    out.push(CliOut::RateLimit(window));
+                }
+            }
+            _ => {} // control_response, future events
         }
         out
     }
@@ -617,13 +730,19 @@ pub fn fallback_models() -> Vec<CliModel> {
         .map(|value| CliModel {
             value: value.to_owned(),
             label: if value.is_empty() {
-                "Default".to_owned()
+                "Default (CLI default)".to_owned()
             } else {
                 value.to_owned()
             },
-            description: None,
+            description: if value.is_empty() {
+                Some("Claude CLI default model".to_owned())
+            } else {
+                None
+            },
             efforts: Vec::new(),
             default_effort: None,
+            context_window: None,
+            resolved_model: None,
         })
         .collect()
 }
@@ -644,7 +763,11 @@ pub fn parse_models(response: &Value) -> Vec<CliModel> {
                 "" => value.to_owned(),
                 name => name.to_owned(),
             };
-            if value != "default" && !resolved.is_empty() && resolved != value {
+            if value == "default" {
+                if !resolved.is_empty() {
+                    label = format!("Default ({resolved})");
+                }
+            } else if !resolved.is_empty() && resolved != value {
                 label.push_str(&format!(" ({resolved})"));
             }
             Some(CliModel {
@@ -663,6 +786,9 @@ pub fn parse_models(response: &Value) -> Vec<CliModel> {
                     .map(str::to_owned)
                     .collect(),
                 default_effort: None,
+                context_window: m.get("contextWindow").and_then(Value::as_u64),
+                resolved_model: (value == "default" && !resolved.is_empty())
+                    .then(|| resolved.to_owned()),
             })
         })
         .collect()
@@ -1143,7 +1269,11 @@ mod tests {
                 "claude-opus-5"
             ]
         );
-        assert_eq!(models[0].label, "Default (recommended)");
+        assert_eq!(models[0].label, "Default (claude-opus-5-5)");
+        assert_eq!(
+            models[0].resolved_model.as_deref(),
+            Some("claude-opus-5-5")
+        );
         assert_eq!(
             models[0].description.as_deref(),
             Some("Opus 5.5 · Best for everyday, complex tasks")
@@ -1158,6 +1288,53 @@ mod tests {
                    "description":"Fastest for quick answers","efforts":[]})
         );
         assert_eq!(fallback_models().len(), 5);
+    }
+
+    #[test]
+    fn rate_limit_events_parse_windows_and_rejections() {
+        let mut m = ClaudeMapper::new(Path::new("/w"));
+        // Plain status=allowed without utilization does not emit a fake 0% window.
+        assert!(
+            m.feed(&json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}))
+                .is_empty()
+        );
+        // Utilization in 0..1 converts to percentage.
+        let out = m.feed(&json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "rateLimitType": "five_hour",
+                "utilization": 0.62,
+                "resetsAt": 1770000000
+            }
+        }));
+        assert_eq!(
+            out,
+            vec![CliOut::RateLimit(QuotaWindow {
+                label: "5h".into(),
+                used_percent: 62.0,
+                status: Some("allowed".into()),
+                resets_at: Some("epoch:1770000000".into()),
+            })]
+        );
+        // Rejected emits an error notice + 100% window.
+        let rej = m.feed(&json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "rateLimitType": "seven_day",
+                "resetsAt": 1770100000
+            }
+        }));
+        assert!(matches!(&rej[0], CliOut::Notice(Level::Error, msg) if msg.contains("7d")));
+        assert!(matches!(
+            &rej[1],
+            CliOut::RateLimit(QuotaWindow {
+                label,
+                used_percent,
+                ..
+            }) if label == "7d" && (*used_percent - 100.0).abs() < 0.01
+        ));
     }
 
     /// Asks the installed `claude` for its models (`initialize` only: no model call, no cost).

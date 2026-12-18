@@ -2,9 +2,13 @@ import { useEffect, useState } from "react";
 import { Plus, X } from "lucide-react";
 import {
   SETTINGS_SAVED,
+  cliModels,
+  mcpBridgeInfo,
   settingsGet,
   settingsSet,
   type Approval,
+  type CliModel,
+  type McpBridgeInfo,
   type Provider,
   type Settings,
 } from "./chatApi";
@@ -48,14 +52,64 @@ function Select({
   );
 }
 
+function ModelSelect({
+  label,
+  value,
+  models,
+  onChange,
+}: {
+  label: string;
+  value: string;
+  models: CliModel[];
+  onChange: (value: string) => void;
+}) {
+  const options: CliModel[] = models.length
+    ? models
+    : [{ value: "", label: "Default (CLI default)", efforts: [] }];
+  const hasValue = options.some((m) => m.value === value);
+  const all = hasValue
+    ? options
+    : [...options, { value, label: value, efforts: [] }];
+  return (
+    <>
+      <label>{label}</label>
+      <select
+        aria-label={label}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+      >
+        {all.map((m) => (
+          <option key={m.value || "__default__"} value={m.value}>
+            {m.label}
+          </option>
+        ))}
+      </select>
+    </>
+  );
+}
+
 export function ModelSettings({ onError }: { onError: (e: string) => void }) {
   const [draft, setDraft] = useState<Settings | null>(null);
+  const [bridge, setBridge] = useState<McpBridgeInfo | null>(null);
+  const [agentModels, setAgentModels] = useState<
+    Record<"claude" | "codex" | "agy", CliModel[]>
+  >({ claude: [], codex: [], agy: [] });
   const [saved, setSaved] = useState(false);
   const [failed, setFailed] = useState("");
   useEffect(() => {
     settingsGet()
       .then(setDraft)
       .catch((e) => setFailed(String(e instanceof Error ? e.message : e)));
+    mcpBridgeInfo()
+      .then(setBridge)
+      .catch(() => {});
+    for (const agent of ["claude", "codex", "agy"] as const) {
+      cliModels({ agent })
+        .then((list) =>
+          setAgentModels((prev) => ({ ...prev, [agent]: list })),
+        )
+        .catch(() => {});
+    }
   }, []);
   if (failed) return <p className="form-hint">{failed}</p>;
   if (!draft) return <p className="form-hint">Loading…</p>;
@@ -303,11 +357,23 @@ export function ModelSettings({ onError }: { onError: (e: string) => void }) {
 
       <div className="form-section">CLAUDE CODE, CODEX &amp; ANTIGRAVITY</div>
       <div className="form-grid">
+        <ModelSelect
+          label="Claude default model"
+          value={draft.claudeDefaultModel ?? ""}
+          models={agentModels.claude}
+          onChange={(v) => set({ claudeDefaultModel: v })}
+        />
         <Select
           label="Claude permission mode"
           value={draft.claudePermissionMode}
           options={claudeModes}
           onChange={(v) => set({ claudePermissionMode: v })}
+        />
+        <ModelSelect
+          label="Codex default model"
+          value={draft.codexDefaultModel ?? ""}
+          models={agentModels.codex}
+          onChange={(v) => set({ codexDefaultModel: v })}
         />
         <Select
           label="Codex approval"
@@ -320,6 +386,12 @@ export function ModelSettings({ onError }: { onError: (e: string) => void }) {
           value={draft.codexSandbox}
           options={codexSandboxes}
           onChange={(v) => set({ codexSandbox: v })}
+        />
+        <ModelSelect
+          label="Antigravity default model"
+          value={draft.agyDefaultModel ?? ""}
+          models={agentModels.agy}
+          onChange={(v) => set({ agyDefaultModel: v })}
         />
         <label>Antigravity CLI path</label>
         <input
@@ -344,6 +416,48 @@ export function ModelSettings({ onError }: { onError: (e: string) => void }) {
         Changes to Claude, Codex, and Antigravity options apply to newly started
         tabs, not ones already running.
       </p>
+      {bridge && (
+        <>
+          <div className="form-section">AGENT-TO-AGENT MCP BRIDGE</div>
+          <div className="mcp-bridge-card">
+            <div className="mcp-bridge-head">
+              <span
+                className={`local-dot ${bridge.running ? "" : "offline"}`}
+              />
+              <b>
+                {bridge.running
+                  ? "Levity MCP bridge active"
+                  : "Levity MCP bridge stopped"}
+              </b>
+              {bridge.running && (
+                <code className="mcp-bridge-url">{bridge.url}</code>
+              )}
+            </div>
+            <p className="form-hint">
+              Agents can call <code>ask_agent</code> and{" "}
+              <code>list_agents</code> to delegate between Claude Code,
+              Antigravity, Codex, and Local (read-only plan mode by default).
+              {bridge.agySynced
+                ? " Synced to Antigravity MCP config while Levity is open."
+                : ""}
+            </p>
+            {bridge.agents.length > 0 && (
+              <div className="mcp-agent-pills">
+                {bridge.agents.map((a) => (
+                  <span
+                    key={a.id}
+                    className={`mcp-agent-pill ${a.available ? "on" : "off"}`}
+                    title={a.detail}
+                  >
+                    <span className={`agent-dot ${a.id}`} />
+                    {a.name}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        </>
+      )}
       <div className="settings-actions">
         <button className="commit" onClick={() => void save()}>
           Save settings

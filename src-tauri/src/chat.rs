@@ -2,7 +2,7 @@
 
 use crate::agy_cli::{self, AgyMapper};
 use crate::claude_cli::{self, ClaudeMapper};
-use crate::cli::{CliModel, CliOut, CliProcess};
+use crate::cli::{AgentUsage, CliModel, CliOut, CliProcess};
 use crate::codex_cli::{self, CodexMapper};
 use crate::providers::{self, Chunk, Image, Message, RequestOptions, ThinkSplitter, ToolCall};
 use crate::runtime::{self, LlamaRuntime, RuntimeConfig};
@@ -196,6 +196,10 @@ pub enum ChatEvent {
     /// Transient one-line progress of the running turn (e.g. an API retry); not stored.
     Status {
         text: String,
+    },
+    /// Subscription / account quota update for the agent (not stored).
+    UsageLimit {
+        usage: AgentUsage,
     },
     TurnEnd {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -476,6 +480,12 @@ struct Turn {
     cli_overrides: HashMap<String, PathBuf>,
     /// Test hook: host probed by the network check, per agent name.
     net_overrides: HashMap<String, String>,
+    /// Optional built-in Levity MCP bridge for agent-to-agent delegation.
+    mcp: Option<Arc<crate::mcp::McpBridge>>,
+    /// Shared per-agent quota cache (updated by stream events like Claude `rate_limit_event`).
+    usage_cache: Arc<Mutex<HashMap<String, AgentUsage>>>,
+    /// Snapshot of known context windows by `(agent, model)` from `model_cache`.
+    model_windows: HashMap<(String, String), u64>,
 }
 
 impl Turn {
@@ -792,6 +802,36 @@ impl Turn {
                     progress.context_limit = context_limit;
                 }
             }
+            CliOut::RateLimit(window) => {
+                let agent_key = match self.data().config.agent {
+                    Agent::Claude => "claude",
+                    Agent::Codex => "codex",
+                    Agent::Agy => "agy",
+                    Agent::Local => "local",
+                };
+                let snapshot = {
+                    let mut cache = lock(&self.usage_cache);
+                    let entry = cache
+                        .entry(agent_key.to_owned())
+                        .or_insert_with(|| AgentUsage {
+                            agent: agent_key.to_owned(),
+                            ..Default::default()
+                        });
+                    if let Some(existing) = entry
+                        .windows
+                        .iter_mut()
+                        .find(|w| w.label == window.label)
+                    {
+                        *existing = window;
+                    } else {
+                        entry.windows.push(window);
+                    }
+                    entry.note = None;
+                    entry.updated_at = now_ms();
+                    entry.clone()
+                };
+                self.emit(ChatEvent::UsageLimit { usage: snapshot });
+            }
             CliOut::Notice(level, text) => {
                 if !text.trim().is_empty() {
                     self.notice(level, text);
@@ -820,6 +860,10 @@ pub struct ChatManager {
     net_overrides: Mutex<HashMap<String, String>>,
     /// `cli_models` results per agent, kept for the app's lifetime.
     model_cache: tokio::sync::Mutex<HashMap<String, Vec<CliModel>>>,
+    /// Cached subscription / account quota per agent.
+    usage_cache: Arc<Mutex<HashMap<String, AgentUsage>>>,
+    /// Optional built-in Levity MCP bridge shared across agent turns.
+    mcp: Mutex<Option<Arc<crate::mcp::McpBridge>>>,
 }
 
 impl ChatManager {
@@ -838,7 +882,13 @@ impl ChatManager {
             cli_overrides: Mutex::new(HashMap::new()),
             net_overrides: Mutex::new(HashMap::new()),
             model_cache: tokio::sync::Mutex::new(HashMap::new()),
+            usage_cache: Arc::new(Mutex::new(HashMap::new())),
+            mcp: Mutex::new(None),
         }
+    }
+
+    pub fn set_mcp_bridge(&self, bridge: Arc<crate::mcp::McpBridge>) {
+        *lock(&self.mcp) = Some(bridge);
     }
 
     #[cfg(test)]
@@ -903,6 +953,49 @@ impl ChatManager {
                 None => codex_cli::cli_models(None).await,
             },
         })
+    }
+
+    /// Subscription / account quota usage for `claude` / `codex` / `agy`.
+    /// Cached for 60s unless `refresh` is true.
+    pub async fn cli_usage(&self, agent: &str, refresh: bool) -> Result<AgentUsage, String> {
+        if !matches!(agent, "claude" | "codex" | "agy") {
+            return Err(format!("Unknown agent `{agent}`"));
+        }
+        let now = now_ms();
+        {
+            let cache = lock(&self.usage_cache);
+            if let Some(cached) = cache.get(agent) {
+                if agent == "claude" {
+                    return Ok(cached.clone());
+                }
+                if !refresh
+                    && !cached.windows.is_empty()
+                    && now.saturating_sub(cached.updated_at) < 60_000
+                {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+        let fresh = match agent {
+            "claude" => AgentUsage {
+                agent: "claude".into(),
+                windows: Vec::new(),
+                plan: None,
+                note: Some("Updates automatically during Claude turns".into()),
+                updated_at: now,
+            },
+            "codex" => codex_cli::cli_usage(self.find_cli("codex").ok()).await,
+            "agy" => agy_cli::cli_usage(self.find_cli("agy").ok()).await,
+            _ => unreachable!(),
+        };
+        if !fresh.windows.is_empty() {
+            lock(&self.usage_cache).insert(agent.to_owned(), fresh.clone());
+        } else if let Some(prev) = lock(&self.usage_cache).get(agent).cloned()
+            && !prev.windows.is_empty()
+        {
+            return Ok(prev);
+        }
+        Ok(fresh)
     }
 
     /// The managed `llama-server` runtime used by the `local` provider.
@@ -1075,6 +1168,22 @@ impl ChatManager {
         let cwd = folder
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("/"));
+        let model_windows = self
+            .model_cache
+            .try_lock()
+            .ok()
+            .map(|cache| {
+                let mut map = HashMap::new();
+                for (agent_name, models) in cache.iter() {
+                    for m in models {
+                        if let Some(w) = m.context_window {
+                            map.insert((agent_name.clone(), m.value.clone()), w);
+                        }
+                    }
+                }
+                map
+            })
+            .unwrap_or_default();
         Arc::new(Turn {
             session,
             sink,
@@ -1086,6 +1195,9 @@ impl ChatManager {
             progress: Mutex::new(TurnProgress::default()),
             cli_overrides: lock(&self.cli_overrides).clone(),
             net_overrides: lock(&self.net_overrides).clone(),
+            mcp: lock(&self.mcp).clone(),
+            usage_cache: self.usage_cache.clone(),
+            model_windows,
         })
     }
 
@@ -1382,13 +1494,35 @@ fn finish_turn(turn: &Turn, outcome: Result<(), Option<String>>, started: Instan
     };
     save(turn, path);
     *lock(&turn.session.turn) = None;
+    let context_limit = progress.context_limit.or_else(|| {
+        progress.context_tokens?;
+        let data = turn.data();
+        let agent_key = match data.config.agent {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+            Agent::Agy => "agy",
+            Agent::Local => return None,
+        };
+        if let Some(&w) = turn
+            .model_windows
+            .get(&(agent_key.to_owned(), data.config.model.clone()))
+        {
+            return Some(w);
+        }
+        match data.config.agent {
+            Agent::Codex => Some(codex_cli::fallback_context_window(&data.config.model)),
+            Agent::Agy => Some(agy_cli::fallback_context_window(&data.config.model)),
+            Agent::Claude => Some(200_000),
+            Agent::Local => None,
+        }
+    });
     turn.emit(ChatEvent::TurnEnd {
         prompt_tokens: progress.prompt_tokens,
         completion_tokens: progress.completion_tokens,
         ms: started.elapsed().as_millis() as u64,
         cost_usd: progress.cost_usd,
         context_tokens: progress.context_tokens,
-        context_limit: progress.context_limit,
+        context_limit,
     });
     turn.emit(ChatEvent::State { state });
 }
@@ -1565,7 +1699,7 @@ async fn run_turn(turn: &Turn, path: &Path) -> Result<(), String> {
             &model,
         );
         let specs = if config.tools {
-            tools::specs()
+            tools::specs_with_bridge(turn.mcp.is_some())
         } else {
             Vec::new()
         };
@@ -2046,7 +2180,7 @@ async fn run_tool(turn: &Turn, config: &ChatConfig, call: ToolCall) {
     let ask = config.tools
         && match approval {
             Approval::Auto => false,
-            Approval::AskWrites => tools::is_write(&call.name),
+            Approval::AskWrites => tools::is_write_call(&call.name, &call.arguments),
             Approval::AskAll => true,
         };
     turn.data().items.push(ChatItem::Tool {
@@ -2101,6 +2235,7 @@ async fn run_tool(turn: &Turn, config: &ChatConfig, call: ToolCall) {
             let ctx = ToolContext {
                 cwd: turn.cwd.clone(),
                 client: turn.client.clone(),
+                delegate: turn.mcp.as_ref().map(|b| b.delegate().clone()),
             };
             let result = tools::execute(&call.name, &call.arguments, &ctx).await;
             let status = if result.ok {
@@ -2163,7 +2298,14 @@ async fn claude_turn(
     }
     if slot.is_none() {
         let resume = turn.data().claude_session.clone();
-        let args = claude_cli::args(&mode, &model, &effort, resume.as_deref());
+        let mcp_cfg = turn.mcp.as_ref().map(|b| b.claude_mcp_config(&turn.cwd));
+        let args = claude_cli::args_with_mcp(
+            &mode,
+            &model,
+            &effort,
+            resume.as_deref(),
+            mcp_cfg.as_deref(),
+        );
         let mut proc = CliProcess::spawn(&binary, &args, &turn.cwd).map_err(Some)?;
         proc.write_line(&claude_cli::initialize("levity-init"))
             .await
@@ -2451,6 +2593,11 @@ async fn codex_turn(
     let binary = turn.cli_binary("codex").map_err(Some)?;
     let files = TempImages::write(images).map_err(Some)?;
     let thread = turn.data().codex_thread.clone();
+    let mcp_headers = turn
+        .mcp
+        .as_ref()
+        .map(|b| b.codex_mcp_headers(&turn.cwd))
+        .unwrap_or_default();
     let args = codex_cli::args(&codex_cli::ExecOptions {
         thread: thread.as_deref(),
         sandbox: if config.sandbox.trim().is_empty() {
@@ -2462,6 +2609,8 @@ async fn codex_turn(
         model: &config.model,
         effort: &config.effort,
         images: &files.1,
+        mcp_url: turn.mcp.as_ref().map(|b| b.url()),
+        mcp_headers: &mcp_headers,
     });
     let mut proc = CliProcess::spawn(&binary, &args, &turn.cwd).map_err(Some)?;
     if let Some(mut stdin) = proc.stdin.take() {
@@ -2950,6 +3099,7 @@ pub(crate) mod tests {
                 ChatEvent::TurnEnd { .. } => "turn_end",
                 ChatEvent::SubagentText { .. } => "subagent_text",
                 ChatEvent::Status { .. } => "status",
+                ChatEvent::UsageLimit { .. } => "usage_limit",
             })
             .collect();
         assert_eq!(
@@ -3390,6 +3540,7 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
                 ChatEvent::TurnEnd { .. } => "turn_end",
                 ChatEvent::SubagentText { .. } => "subagent_text",
                 ChatEvent::Status { .. } => "status",
+                ChatEvent::UsageLimit { .. } => "usage_limit",
             })
             .collect()
     }
@@ -3786,7 +3937,7 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
         let models = manager.cli_models("claude", false).await.unwrap();
         assert_eq!(
             models.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(),
-            ["Default (recommended)", "Haiku 4.5"]
+            ["Default (claude-opus-5-5)", "Haiku 4.5"]
         );
         assert_eq!(models[0].value, "");
         assert_eq!(models[0].efforts, ["low", "high"]);

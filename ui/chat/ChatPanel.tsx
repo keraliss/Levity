@@ -18,6 +18,7 @@ import {
   Paperclip,
   Pencil,
   Square,
+  Star,
   TerminalSquare,
   TriangleAlert,
   X,
@@ -34,6 +35,7 @@ import {
   chatStop,
   chatUpdate,
   cliModels,
+  cliUsage,
   localModels,
   modelsList,
   normalizeConfig,
@@ -43,6 +45,7 @@ import {
   useRuntime,
   settingsGet,
   SETTINGS_SAVED,
+  type AgentUsage,
   type Approval,
   type ChatAgent,
   type ChatConfig,
@@ -69,7 +72,12 @@ import {
   type ToolItem,
   type UiItem,
 } from "./Message";
-import { ComposerMenu, ContextMeter, type MenuItem } from "./ComposerMenu";
+import {
+  ComposerMenu,
+  ContextMeter,
+  UsageMeter,
+  type MenuItem,
+} from "./ComposerMenu";
 import { imageFiles, toAttachment } from "./images";
 import "./chat.css";
 
@@ -85,6 +93,54 @@ export const agentNames: Record<ChatAgent, string> = {
   codex: "Codex",
   agy: "Antigravity",
 };
+
+const AGENT_MENTIONS: {
+  handle: string;
+  agent: ChatAgent;
+  label: string;
+  detail: string;
+}[] = [
+  {
+    handle: "antigravity",
+    agent: "agy",
+    label: "@antigravity",
+    detail: "Route prompt to Antigravity",
+  },
+  {
+    handle: "claude",
+    agent: "claude",
+    label: "@claude",
+    detail: "Route prompt to Claude Code",
+  },
+  {
+    handle: "codex",
+    agent: "codex",
+    label: "@codex",
+    detail: "Route prompt to Codex",
+  },
+  {
+    handle: "local",
+    agent: "local",
+    label: "@local",
+    detail: "Route prompt to Local agent",
+  },
+];
+
+function parseAgentRoute(
+  text: string,
+  current: ChatAgent,
+): { target: ChatAgent; prompt: string } | null {
+  const m = /^@(claude|antigravity|agy|codex|local)\s+([\s\S]+)$/i.exec(
+    text.trim(),
+  );
+  if (!m) return null;
+  const raw = m[1].toLowerCase();
+  const target: ChatAgent =
+    raw === "antigravity" || raw === "agy" ? "agy" : (raw as ChatAgent);
+  const prompt = m[2].trim();
+  if (!prompt || target === current) return null;
+  return { target, prompt };
+}
 
 function formatStats(stats: {
   prompt?: number;
@@ -490,7 +546,11 @@ const commandsFor: Record<ChatAgent, Command[]> = {
 const writeTools =
   /^(edit|write|multiedit|edit_file|write_file|file_change|write_to_file|replace_file_content|multi_replace_file_content)$/i;
 /** Workspace-relative paths this transcript wrote to successfully. */
-export function touchedFiles(items: UiItem[], root?: string) {
+export function touchedFiles(
+  items: UiItem[],
+  root?: string,
+  writes?: Record<string, string[]>,
+) {
   const out = new Set<string>();
   for (const item of items) {
     if (item.type !== "tool" || item.status !== "ok") continue;
@@ -502,6 +562,20 @@ export function touchedFiles(items: UiItem[], root?: string) {
     if (root && path.startsWith(root + "/")) path = path.slice(root.length + 1);
     path = path.replace(/^\.\//, "");
     out.add(path);
+    const replacement =
+      a.new_string ??
+      a.newString ??
+      a.new_text ??
+      a.ReplacementContent ??
+      a.content;
+    if (
+      writes &&
+      typeof replacement === "string" &&
+      replacement.trim() &&
+      replacement.length <= 100000
+    ) {
+      (writes[path] ??= []).push(replacement.replace(/\r\n/g, "\n"));
+    }
   }
   return [...out].sort();
 }
@@ -583,6 +657,8 @@ export function ChatPanel({
   tabTitle,
   onConversation,
   onTouched,
+  onWrites,
+  onHandoff,
 }: {
   /** Shown in desktop notifications. */
   tabTitle?: string;
@@ -590,6 +666,13 @@ export function ChatPanel({
   onConversation?: (id: string | null) => void;
   /** Files this chat has written to, relative to the folder. */
   onTouched?: (paths: string[]) => void;
+  onWrites?: (writes: Record<string, string[]>) => void;
+  /** Forward a response or routed prompt to another agent tab in this project. */
+  onHandoff?: (
+    target: ChatAgent,
+    prompt: string,
+    mode: "insert" | "send",
+  ) => void;
   agent?: ChatAgent;
   visible: boolean;
   folder: Folder | null;
@@ -655,9 +738,30 @@ export function ChatPanel({
   const [status, setStatus] = useState("");
   const [cliList, setCliList] = useState<CliModel[] | null>(null);
   const [cliLoading, setCliLoading] = useState(false);
+  const [usage, setUsage] = useState<AgentUsage | null>(null);
+  const [usageLoading, setUsageLoading] = useState(false);
   // The agent of a resumed conversation wins over the tab's.
   const kind: ChatAgent = config?.agent ?? agent;
   const isLocal = kind === "local";
+  const kindRef = useRef<ChatAgent>(kind);
+  kindRef.current = kind;
+
+  const loadUsage = useCallback((target: ChatAgent, refresh = false) => {
+    if (target === "local") return;
+    setUsageLoading(true);
+    void cliUsage({ agent: target, refresh })
+      .then((u) => setUsage(u))
+      .catch(() => {})
+      .finally(() => setUsageLoading(false));
+  }, []);
+
+  useEffect(() => {
+    if (kind === "local") {
+      setUsage(null);
+      return;
+    }
+    loadUsage(kind, false);
+  }, [kind, loadUsage]);
 
   const notice = useCallback(
     (level: "info" | "error", text: string) =>
@@ -690,7 +794,12 @@ export function ChatPanel({
             }
           : {
               provider: agent,
-              model: "",
+              model:
+                agent === "claude"
+                  ? (s.claudeDefaultModel ?? "")
+                  : agent === "codex"
+                    ? (s.codexDefaultModel ?? "")
+                    : (s.agyDefaultModel ?? ""),
               tools: true,
               approval: s.approval,
               agent,
@@ -746,6 +855,10 @@ export function ChatPanel({
         setStatus(event.text);
         return;
       }
+      if (event.type === "usage_limit") {
+        setUsage(event.usage);
+        return;
+      }
       if (
         event.type === "delta" ||
         event.type === "thinking" ||
@@ -777,6 +890,9 @@ export function ChatPanel({
             tokens: event.contextTokens,
             limit: event.contextLimit,
           });
+        if (kindRef.current === "codex" || kindRef.current === "agy") {
+          loadUsage(kindRef.current, true);
+        }
         if (away()) {
           const text = answer.current.replace(/\s+/g, " ").trim();
           void notify(
@@ -920,11 +1036,30 @@ export function ChatPanel({
       const next = { ...(await settingsGet()), ...change };
       await settingsSet(next);
       setSettings(next);
+      window.dispatchEvent(new Event(SETTINGS_SAVED));
       return next;
     } catch (e) {
       notice("error", String(e instanceof Error ? e.message : e));
       return null;
     }
+  };
+
+  const savedCliDefault =
+    kind === "claude"
+      ? (settings?.claudeDefaultModel ?? "")
+      : kind === "codex"
+        ? (settings?.codexDefaultModel ?? "")
+        : kind === "agy"
+          ? (settings?.agyDefaultModel ?? "")
+          : "";
+
+  const setAsDefaultCliModel = async (modelValue: string) => {
+    if (kind === "claude")
+      await saveSettings({ claudeDefaultModel: modelValue });
+    else if (kind === "codex")
+      await saveSettings({ codexDefaultModel: modelValue });
+    else if (kind === "agy")
+      await saveSettings({ agyDefaultModel: modelValue });
   };
 
   const pickModel = async (target: Provider, model: string) => {
@@ -1139,9 +1274,11 @@ export function ChatPanel({
     }
   };
 
-  // @-file and /command autocomplete.
+  // @-file, @-agent (at start of composer) and /command autocomplete.
   const token = menuClosed ? null : activeToken(input, caret);
   const mentionOpen = token?.kind === "mention" && Boolean(folder);
+  const agentMentionOpen =
+    token?.kind === "mention" && token.start === 0 && Boolean(onHandoff);
   useEffect(() => {
     if (!mentionOpen || !folder) return;
     let alive = true;
@@ -1158,21 +1295,43 @@ export function ChatPanel({
     !token
       ? null
       : token.kind === "mention"
-        ? mentionOpen
-          ? {
-              title: "Files",
-              empty: files ? "No matching files" : "Loading files…",
-              items: fuzzyFilter(files ?? [], token.query, (f) => f.path).map(
-                (f) => ({
-                  key: f.path,
-                  label: f.name,
-                  detail: f.path.includes("/")
-                    ? f.path.slice(0, f.path.lastIndexOf("/"))
-                    : undefined,
-                  icon: <FileIcon size={13} />,
-                }),
-              ),
-            }
+        ? mentionOpen || agentMentionOpen
+          ? (() => {
+              const q = token.query.toLowerCase();
+              const agentItems: MenuItem[] = agentMentionOpen
+                ? AGENT_MENTIONS.filter(
+                    (a) =>
+                      a.agent !== kind &&
+                      (a.handle.startsWith(q) ||
+                        (a.agent === "agy" && "agy".startsWith(q))),
+                  ).map((a) => ({
+                    key: a.handle,
+                    label: a.label,
+                    detail: a.detail,
+                    icon: <span className={`agent-dot ${a.agent}`} />,
+                  }))
+                : [];
+              const fileItems: MenuItem[] = mentionOpen
+                ? fuzzyFilter(files ?? [], token.query, (f) => f.path).map(
+                    (f) => ({
+                      key: f.path,
+                      label: f.name,
+                      detail: f.path.includes("/")
+                        ? f.path.slice(0, f.path.lastIndexOf("/"))
+                        : undefined,
+                      icon: <FileIcon size={13} />,
+                    }),
+                  )
+                : [];
+              const combined = [...agentItems, ...fileItems];
+              if (!mentionOpen && combined.length === 0) return null;
+              return {
+                title:
+                  agentItems.length && !fileItems.length ? "Agents" : "Files",
+                empty: files ? "No matching files" : "Loading files…",
+                items: combined,
+              };
+            })()
           : null
         : (() => {
             const items = commands
@@ -1195,8 +1354,10 @@ export function ChatPanel({
     setInput(next);
     setCaret(at);
     requestAnimationFrame(() => {
-      composer.current?.focus();
-      composer.current?.setSelectionRange(at, at);
+      // A fast typist may have already continued past the completed token.
+      if (composer.current?.value !== next) return;
+      composer.current.focus();
+      composer.current.setSelectionRange(at, at);
     });
   };
   const pick = (item: MenuItem, complete = false) => {
@@ -1230,11 +1391,19 @@ export function ChatPanel({
       updateConfig({ think: !config.think });
   };
 
-  /** Composer submit: send, queue while working, or resend an edit. */
+  /** Composer submit: route `@agent <prompt>`, send, queue while working, or resend an edit. */
   const submit = (now = false) => {
     if (!canSend) return;
     const text = input;
     const attached = images;
+    if (editing === null && attached.length === 0 && onHandoff) {
+      const routed = parseAgentRoute(text, kind);
+      if (routed) {
+        setInput("");
+        onHandoff(routed.target, routed.prompt, "send");
+        return;
+      }
+    }
     setInput("");
     setImages([]);
     if (editing !== null && !busy) {
@@ -1252,12 +1421,38 @@ export function ChatPanel({
   };
 
   // Files this chat wrote to, for the Changes panel.
-  const touched = touchedFiles(model.items, folder?.path).join("\n");
+  const writes: Record<string, string[]> = Object.create(null);
+  const touched = touchedFiles(model.items, folder?.path, writes).join("\n");
+  const signature = JSON.stringify(writes);
+  useEffect(() => {
+    onWrites?.(writes);
+  }, [signature]);
   const onTouchedRef = useRef(onTouched);
   onTouchedRef.current = onTouched;
   useEffect(() => {
     onTouchedRef.current?.(touched ? touched.split("\n") : []);
   }, [touched]);
+
+  const handleMessageHandoff = useCallback(
+    (target: ChatAgent, text: string) => {
+      if (!onHandoff) return;
+      const sourceLabel = agentNames[kind];
+      const filesList = touched ? touched.split("\n") : [];
+      const filesNote = filesList.length
+        ? `\n\nFiles touched by ${sourceLabel}:\n${filesList
+            .map((p) => `- \`${p}\``)
+            .join("\n")}`
+        : "";
+      const body =
+        text.length > 16000 ? `${text.slice(0, 16000)}\n…[truncated]` : text;
+      onHandoff(
+        target,
+        `Handoff from ${sourceLabel}:${filesNote}\n\n${body}\n\n`,
+        "insert",
+      );
+    },
+    [kind, onHandoff, touched],
+  );
 
   // Auto-grow composer.
   useEffect(() => {
@@ -1459,10 +1654,12 @@ export function ChatPanel({
           key={key}
           item={item}
           root={folder?.path}
+          currentAgent={kind}
           onApprove={approve}
           onImage={setLightbox}
           onEdit={canRewind && i === lastUser ? startEdit : undefined}
           onRetry={canRewind && i === lastAssistant ? retry : undefined}
+          onHandoff={onHandoff ? handleMessageHandoff : undefined}
           progress={inWork && item.type === "assistant" && toolFollows}
         />
       );
@@ -1826,7 +2023,9 @@ export function ChatPanel({
                     title={
                       kind === "claude"
                         ? "Claude model (switches right away, even mid-turn)"
-                        : "Codex model (applies to the next turn)"
+                        : kind === "agy"
+                          ? "Antigravity model (applies to the next turn)"
+                          : "Codex model (applies to the next turn)"
                     }
                     value={config.model}
                     options={[
@@ -1857,6 +2056,30 @@ export function ChatPanel({
                       });
                     }}
                   />
+                  <button
+                    type="button"
+                    className={`default-star ${config.model === savedCliDefault ? "is-default" : ""}`}
+                    aria-label={
+                      config.model === savedCliDefault
+                        ? `Default model for ${agentNames[kind]}`
+                        : `Set as default model for ${agentNames[kind]}`
+                    }
+                    title={
+                      config.model === savedCliDefault
+                        ? `Current default for new ${agentNames[kind]} tabs`
+                        : `Set "${selectedCli?.label ?? (config.model || "CLI default")}" as default for new ${agentNames[kind]} tabs (otherwise one-off for this tab)`
+                    }
+                    onClick={() => void setAsDefaultCliModel(config.model)}
+                  >
+                    <Star
+                      size={12}
+                      fill={
+                        config.model === savedCliDefault
+                          ? "currentColor"
+                          : "none"
+                      }
+                    />
+                  </button>
                   {efforts.length > 0 && (
                     <ChipSelect
                       label="Effort"
@@ -1966,6 +2189,14 @@ export function ChatPanel({
             </>
           )}
           <span className="composer-spacer" />
+          {!isLocal && (
+            <UsageMeter
+              agentName={agentNames[kind]}
+              usage={usage}
+              loading={usageLoading}
+              onRefresh={() => loadUsage(kind, true)}
+            />
+          )}
           {context?.limit ? (
             <ContextMeter
               tokens={context.tokens}
