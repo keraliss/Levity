@@ -3,6 +3,7 @@
 
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 
@@ -13,6 +14,7 @@ const MAX_ENTRIES: usize = 1000;
 pub struct ToolContext {
     pub cwd: PathBuf,
     pub client: reqwest::Client,
+    pub delegate: Option<Arc<dyn crate::mcp::AgentDelegate>>,
 }
 
 pub struct ToolOutput {
@@ -40,6 +42,11 @@ pub fn is_write(name: &str) -> bool {
     matches!(name, "write_file" | "edit_file" | "bash")
 }
 
+/// Checks whether a tool call can mutate state (including `ask_agent` with `allow_edits: true`).
+pub fn is_write_call(name: &str, args: &Value) -> bool {
+    is_write(name) || (name == "ask_agent" && bool_arg(args, "allow_edits"))
+}
+
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "function",
@@ -52,7 +59,11 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
 }
 
 pub fn specs() -> Vec<Value> {
-    vec![
+    specs_with_bridge(false)
+}
+
+pub fn specs_with_bridge(include_agent_bridge: bool) -> Vec<Value> {
+    let mut list = vec![
         tool(
             "read_file",
             "Read a text file. Returns numbered lines (`line<TAB>text`). Reads the first 2000 lines by default; use offset/limit to page through long files. Always read a file before editing it.",
@@ -126,7 +137,27 @@ pub fn specs() -> Vec<Value> {
             }),
             &["url"],
         ),
-    ]
+    ];
+    if include_agent_bridge {
+        list.push(tool(
+            "list_agents",
+            "List other coding agents available in Levity (claude, agy/Antigravity, codex, local) and whether each is installed.",
+            json!({}),
+            &[],
+        ));
+        list.push(tool(
+            "ask_agent",
+            "Delegate a question, code review, research task, or edit to another coding agent (claude, agy/Antigravity, or codex). Runs in read-only plan mode by default unless allow_edits is true.",
+            json!({
+                "agent": {"type": "string", "enum": ["claude", "agy", "antigravity", "codex"], "description": "Target agent to invoke"},
+                "prompt": {"type": "string", "description": "Clear, self-contained task or question for the target agent"},
+                "allow_edits": {"type": "boolean", "description": "Allow target agent to edit files or run commands (default false: read-only plan mode)"},
+                "timeout_seconds": {"type": "integer", "description": "Max seconds to wait (default 180, range 15-600)"}
+            }),
+            &["agent", "prompt"],
+        ));
+    }
+    list
 }
 
 /// Keep the head and tail of long output.
@@ -222,6 +253,12 @@ pub fn summary(name: &str, args: &Value, cwd: &Path) -> String {
             first_line(str_arg(args, "command").unwrap_or(""), 80)
         ),
         "fetch_url" => format!("Fetch {}", str_arg(args, "url").unwrap_or("")),
+        "list_agents" => "List agents".to_owned(),
+        "ask_agent" => format!(
+            "Ask {}: {}",
+            str_arg(args, "agent").unwrap_or("agent"),
+            first_line(str_arg(args, "prompt").unwrap_or(""), 60)
+        ),
         other => other.to_owned(),
     }
 }
@@ -242,8 +279,10 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutput 
         "grep" => grep(args, ctx).await,
         "bash" => bash(args, ctx).await,
         "fetch_url" => fetch_url(args, ctx).await,
+        "list_agents" => list_agents_tool(ctx).map(ToolOutput::ok),
+        "ask_agent" => ask_agent_tool(args, ctx).await.map(ToolOutput::ok),
         other => Err(format!(
-            "Unknown tool `{other}`. Available tools: read_file, write_file, edit_file, list_dir, glob, grep, bash, fetch_url"
+            "Unknown tool `{other}`. Available tools: read_file, write_file, edit_file, list_dir, glob, grep, bash, fetch_url, list_agents, ask_agent"
         )),
     };
     match result {
@@ -864,6 +903,34 @@ async fn fetch_url(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, String
     }
 }
 
+fn list_agents_tool(ctx: &ToolContext) -> Result<String, String> {
+    let Some(delegate) = &ctx.delegate else {
+        return Err("Agent bridge is not initialized".into());
+    };
+    serde_json::to_string_pretty(&delegate.list_agents()).map_err(|e| e.to_string())
+}
+
+async fn ask_agent_tool(args: &Value, ctx: &ToolContext) -> Result<String, String> {
+    let Some(delegate) = &ctx.delegate else {
+        return Err("Agent bridge is not initialized".into());
+    };
+    let target = required(args, "agent")?.to_owned();
+    let prompt = required(args, "prompt")?.to_owned();
+    let allow_edits = bool_arg(args, "allow_edits");
+    let timeout_secs = int_arg(args, "timeout_seconds").unwrap_or(180).clamp(15, 600);
+    delegate
+        .ask_agent(crate::mcp::DelegateRequest {
+            target,
+            prompt,
+            cwd: ctx.cwd.clone(),
+            allow_edits,
+            timeout: Duration::from_secs(timeout_secs),
+            caller: Some("local".into()),
+            depth: 0,
+        })
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,6 +939,7 @@ mod tests {
         ToolContext {
             cwd: dir.to_owned(),
             client: reqwest::Client::new(),
+            delegate: None,
         }
     }
 
@@ -1069,5 +1137,57 @@ mod tests {
         drain_reader(stuck, deadline).await;
         // Once aborted, the task drops `_guard`, closing `rx`.
         assert!(rx.await.is_err(), "stuck reader task was not aborted");
+    }
+
+    #[tokio::test]
+    async fn local_agent_bridge_tools_respect_write_gate_and_delegate() {
+        assert_eq!(specs().len(), 8);
+        assert_eq!(specs_with_bridge(true).len(), 10);
+        assert!(!is_write_call("ask_agent", &json!({"agent": "claude", "prompt": "hi"})));
+        assert!(!is_write_call(
+            "ask_agent",
+            &json!({"agent": "claude", "prompt": "hi", "allow_edits": false})
+        ));
+        assert!(is_write_call(
+            "ask_agent",
+            &json!({"agent": "claude", "prompt": "hi", "allow_edits": true})
+        ));
+
+        struct MockDelegate;
+        impl crate::mcp::AgentDelegate for MockDelegate {
+            fn list_agents(&self) -> Vec<crate::mcp::AgentAvailability> {
+                vec![crate::mcp::AgentAvailability {
+                    id: "claude".into(),
+                    name: "Claude Code".into(),
+                    available: true,
+                    detail: "/bin/claude".into(),
+                }]
+            }
+            fn ask_agent(&self, req: crate::mcp::DelegateRequest) -> crate::mcp::DelegateFuture {
+                Box::pin(async move {
+                    Ok(format!(
+                        "from {}: {} (edits={})",
+                        req.target, req.prompt, req.allow_edits
+                    ))
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let c = ToolContext {
+            cwd: dir.path().to_owned(),
+            client: reqwest::Client::new(),
+            delegate: Some(Arc::new(MockDelegate)),
+        };
+        let list = execute("list_agents", &json!({}), &c).await;
+        assert!(list.ok && list.output.contains("Claude Code"), "{}", list.output);
+        let reply = execute(
+            "ask_agent",
+            &json!({"agent": "claude", "prompt": "check diff"}),
+            &c,
+        )
+        .await;
+        assert!(reply.ok);
+        assert_eq!(reply.output, "from claude: check diff (edits=false)");
     }
 }

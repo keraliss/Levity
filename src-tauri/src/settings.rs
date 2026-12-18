@@ -68,12 +68,18 @@ pub struct Settings {
     pub context_length: u32,
     pub system_prompt: String,
     pub claude_permission_mode: String,
+    /// Default model for new Claude Code tabs; `""` = the CLI's default.
+    pub claude_default_model: String,
     pub codex_approval: String,
     pub codex_sandbox: String,
+    /// Default model for new Codex tabs; `""` = the CLI's default.
+    pub codex_default_model: String,
     /// `""` = auto-discover `agy`.
     pub agy_path: String,
     /// Pass `--dangerously-skip-permissions` to `agy -p` so tools can run headlessly.
     pub agy_auto_approve: bool,
+    /// Default model for new Antigravity tabs; `""` = the CLI's default.
+    pub agy_default_model: String,
     /// Folders searched recursively for GGUF files (`~` allowed).
     pub model_dirs: Vec<String>,
     /// `""` = auto-discover `llama-server`.
@@ -146,10 +152,13 @@ impl Default for Settings {
             context_length: 32768,
             system_prompt: String::new(),
             claude_permission_mode: "auto".into(),
+            claude_default_model: String::new(),
             codex_approval: "never".into(),
             codex_sandbox: "workspace-write".into(),
+            codex_default_model: String::new(),
             agy_path: String::new(),
             agy_auto_approve: true,
+            agy_default_model: String::new(),
             model_dirs: [
                 "~/models",
                 "~/.cache/huggingface/hub",

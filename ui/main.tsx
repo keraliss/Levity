@@ -12,8 +12,9 @@ import {
   Circle,
   ChevronUp,
   Code2,
-  File,
   Files,
+  Maximize2,
+  Minimize2,
   Folder as FolderIcon,
   FolderOpen,
   GitBranch,
@@ -29,6 +30,7 @@ import {
   PanelRightClose,
   Plus,
   RefreshCw,
+  Search,
   Settings2,
   Sparkles,
   TerminalSquare,
@@ -68,9 +70,11 @@ import {
   type RecentFolder,
 } from "./chatApi";
 import { DiffView } from "./DiffView";
-import { CodeEditor } from "./CodeEditor";
+import type { Location as DefinitionLocation } from "./definitions";
+import { FileIcon } from "./EditorNavigation";
+import { CodeEditor, type EditorMemory } from "./CodeEditor";
 import { CommandPalette, type PaletteAction } from "./CommandPalette";
-import { SearchModal } from "./SearchModal";
+import { SearchPanel } from "./SearchPanel";
 import { folderFiles, invalidateFiles } from "./files";
 import { sha256Hex } from "./sha256";
 import { THEMES, applyTheme, loadTheme, type ThemeId } from "./themes";
@@ -119,7 +123,7 @@ type Viewer = {
   staged?: boolean;
   fileDiff?: FileDiff;
   error?: string;
-  jumpTo?: { line: number; seq: number };
+  jumpTo?: { line: number; column?: number; matchLength?: number; seq: number };
 };
 const viewerKey = (
   projectPath: string | undefined,
@@ -263,7 +267,7 @@ function FileTree({
               {entry.directory ? (
                 <FolderIcon size={14} className="folder-icon" />
               ) : (
-                <File size={14} />
+                <FileIcon path={entry.path} />
               )}
               <span>{entry.name}</span>
               {!entry.directory &&
@@ -390,7 +394,14 @@ function App() {
   useEffect(() => {
     applyTheme(theme);
   }, [theme]);
-  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchFocus, setSearchFocus] = useState(0);
+  const searchingFiles = !!folder && searchFocus !== 0;
+  useEffect(() => {
+    setSearchFocus(0);
+    setSearchQuery("");
+  }, [folder?.path]);
+  const searchShortcut = isMac ? "⌘ ⇧ F" : "Ctrl Shift F";
   const [activityOpen, setActivityOpen] = useState(false);
   const [amendByProject, setAmendByProject] = useState<Record<string, boolean>>(
     {},
@@ -446,6 +457,10 @@ function App() {
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [viewers, setViewers] = useState<Viewer[]>([]);
+  const historyByProject = useRef(new Map<string, DefinitionLocation[]>());
+  const editorMemory = useRef(new Map<string, EditorMemory>());
+  const [focusMode, setFocusMode] = useState(false);
+  const tabStrip = useRef<HTMLDivElement>(null);
   const [activeView, setActiveView] = useState<string | null>(null);
   const projectTabs = tabs.filter(
     (t) => !t.projectPath || t.projectPath === folder?.path,
@@ -454,6 +469,18 @@ function App() {
     (v) => !v.projectPath || v.projectPath === folder?.path,
   );
   const viewer = projectViewers.find((item) => item.key === activeView) ?? null;
+  useEffect(() => {
+    tabStrip.current
+      ?.querySelector(".selected")
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [
+    activeView,
+    active,
+    folder?.path,
+    projectViewers.length,
+    projectTabs.length,
+    focusMode,
+  ]);
   const setViewer = (value: Viewer | null) => {
     if (!value) {
       setActiveView(null);
@@ -477,6 +504,7 @@ function App() {
       });
       return;
     }
+    editorMemory.current.delete(key);
     setViewers((items) => items.filter((item) => item.key !== key));
     if (activeView === key) setActiveView(null);
   };
@@ -513,6 +541,9 @@ function App() {
   /** Monotonic generation for git_status + git_remote_info responses. */
   const gitStatusGen = useRef(0);
   /** Files each chat tab wrote to (workspace-relative). */
+  const [writes, setWrites] = useState<
+    Record<number, Record<string, string[]>>
+  >({});
   const [touched, setTouched] = useState<Record<number, string[]>>({});
   /** Projects whose saved workspace has been restored; saving waits per project. */
   const restoredProjects = useRef(new Set<string>());
@@ -563,7 +594,10 @@ function App() {
     [],
   );
   const flushWorkspaceState = useCallback(
-    (projectPath: string, sel?: { active: number; activeView: string | null }) => {
+    (
+      projectPath: string,
+      sel?: { active: number; activeView: string | null },
+    ) => {
       if (!desktop || !restoredProjects.current.has(projectPath)) return;
       const state = buildSavedWorkspace(projectPath, sel);
       void workspaceStateSet(projectPath, state).catch(() => {});
@@ -898,6 +932,8 @@ function App() {
         gitStatusGen.current++;
         setFolder(f);
         setProjects([f]);
+        historyByProject.current.clear();
+        editorMemory.current.clear();
         setViewers([]);
         setActiveView(null);
         setAmendByProject({});
@@ -912,6 +948,7 @@ function App() {
         setTabs([{ id: firstTab, kind: "Claude", projectPath: f.path }]);
         setSessionStates({});
         setChatStates({});
+        setWrites({});
         setTouched({});
         const firstTerm = nextTerminal.current++;
         setTerminals([firstTerm]);
@@ -1063,6 +1100,9 @@ function App() {
     );
     setProjects(remaining);
     setTabs((list) => list.filter((t) => t.projectPath !== path));
+    historyByProject.current.delete(path);
+    for (const v of viewers)
+      if (v.projectPath === path) editorMemory.current.delete(v.key);
     setViewers((list) => list.filter((v) => v.projectPath !== path));
     setAmendByProject((m) => {
       const next = { ...m };
@@ -1155,7 +1195,12 @@ function App() {
       if (views.length) {
         const target = views[saved!.activeViewer];
         const targetKey = target
-          ? viewerKey(f.path, target.path, Boolean(target.diff), Boolean(target.staged))
+          ? viewerKey(
+              f.path,
+              target.path,
+              Boolean(target.diff),
+              Boolean(target.staged),
+            )
           : null;
         if (folderRef.current?.path === f.path) {
           setActiveView(targetKey);
@@ -1197,6 +1242,11 @@ function App() {
     )
       return;
     setTabs((items) => items.filter((item) => item.id !== id));
+    setWrites((all) => {
+      const next = { ...all };
+      delete next[id];
+      return next;
+    });
     setTouched((all) => {
       const next = { ...all };
       delete next[id];
@@ -1237,9 +1287,19 @@ function App() {
       items.map((tab) => (tab.id === active ? { ...tab, started: true } : tab)),
     );
   };
+  const historyKey = viewer?.projectPath ?? folder?.path ?? "";
+  const definitionHistory = historyByProject.current.get(historyKey) ?? [];
+  const goToLocation = (target: DefinitionLocation) =>
+    void openFile(target.path, { ...target, projectPath: historyKey });
   const openFile = async (
     path: string,
-    opts?: { line?: number; projectPath?: string; forceReload?: boolean },
+    opts?: {
+      line?: number;
+      column?: number;
+      matchLength?: number;
+      projectPath?: string;
+      forceReload?: boolean;
+    },
   ) => {
     // Folders are expanded in the tree, never opened as files.
     if (!path || path.endsWith("/")) return;
@@ -1248,12 +1308,17 @@ function App() {
     const key = viewerKey(targetProject, path, false);
     const jump =
       opts?.line && opts.line > 0
-        ? { line: opts.line, seq: jumpSeq.current++ }
+        ? {
+            line: opts.line,
+            column: opts.column,
+            matchLength: opts.matchLength,
+            seq: jumpSeq.current++,
+          }
         : undefined;
 
     if (!opts?.forceReload) {
       const existing = viewersRef.current.find((v) => v.key === key);
-      if (existing?.dirty) {
+      if (existing?.dirty || (existing && jump && !existing.error)) {
         if (jump) {
           setViewers((items) =>
             items.map((item) =>
@@ -1497,7 +1562,8 @@ function App() {
   };
   /** Tabs that show the native chat UI. */
   const isChatTab = (t: Tab) =>
-    !t.terminal && (t.kind === "Local" || Boolean((t.projectPath || folder) && desktop));
+    !t.terminal &&
+    (t.kind === "Local" || Boolean((t.projectPath || folder) && desktop));
   /** Route text to the active (or newest) chat tab in the target project, or a specific agent kind. */
   const toChat = (
     text: string,
@@ -1507,7 +1573,8 @@ function App() {
   ) => {
     const targetProject = targetProjectPath ?? folderRef.current?.path;
     const scopedTabs = tabs.filter(
-      (t) => !targetProject || !t.projectPath || t.projectPath === targetProject,
+      (t) =>
+        !targetProject || !t.projectPath || t.projectPath === targetProject,
     );
     const target = preferredKind
       ? (scopedTabs.find(
@@ -1564,6 +1631,13 @@ function App() {
       title: conversation.title.slice(0, 24) || "Chat",
     });
   };
+  const openSearch = (initial?: string) => {
+    setFocusMode(false);
+    setQuick(false);
+    if (initial !== undefined) setSearchQuery(initial);
+    setLayout((l) => ({ ...l, files: true }));
+    setSearchFocus((n) => n + 1);
+  };
   const openQuick = async () => {
     setQuick(true);
     setQuery("");
@@ -1581,8 +1655,17 @@ function App() {
   };
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (hasModifier(e) && e.shiftKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        setFocusMode((v) => !v);
+        return;
+      }
       if (e.key === "Escape") {
-        if (e.defaultPrevented) return;
+        if (focusMode && !settings && !quick && !palette && !menu) {
+          setFocusMode(false);
+          return;
+        }
         const inEditor =
           e.target instanceof Element &&
           Boolean(e.target.closest(".cm-editor"));
@@ -1591,7 +1674,6 @@ function App() {
         setSettings(false);
         setHistory(false);
         setMenu(false);
-        setSearchOpen(false);
         setActivityOpen(false);
         if (!publishBusy) setPublishModal(false);
       }
@@ -1603,7 +1685,7 @@ function App() {
       }
       if (key === "f" && e.shiftKey) {
         e.preventDefault();
-        if (folder) setSearchOpen(true);
+        if (folder) openSearch();
         return;
       }
       if (key === "a" && e.shiftKey) {
@@ -1656,7 +1738,19 @@ function App() {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [tabs, active, folder, activeView, viewers, publishBusy]);
+  }, [
+    tabs,
+    active,
+    folder,
+    activeView,
+    viewers,
+    publishBusy,
+    focusMode,
+    settings,
+    quick,
+    palette,
+    menu,
+  ]);
   const drag = (
     e: React.PointerEvent,
     which: "leftWidth" | "rightWidth" | "terminalHeight",
@@ -1715,14 +1809,37 @@ function App() {
   const filesPanel = (
     <section className="panel files-panel">
       <div className="panel-heading">
-        <span>FILES</span>
-        <div>
+        <div role="tablist" aria-label="Project explorer">
           <button
-            title="Refresh files"
-            onClick={() => setRefresh((v) => v + 1)}
+            role="tab"
+            aria-label="Files"
+            aria-selected={!searchingFiles}
+            onClick={() => setSearchFocus(0)}
           >
-            <RefreshCw size={13} />
+            FILES
           </button>
+          {folder && (
+            <button
+              role="tab"
+              aria-label="Search"
+              aria-selected={searchingFiles}
+              title={`Search in files (${searchShortcut})`}
+              onClick={() => openSearch()}
+            >
+              <Search size={12} />
+              SEARCH
+            </button>
+          )}
+        </div>
+        <div>
+          {!searchingFiles && (
+            <button
+              title="Refresh files"
+              onClick={() => setRefresh((v) => v + 1)}
+            >
+              <RefreshCw size={13} />
+            </button>
+          )}
           <button
             title="Hide Files"
             onClick={() => setLayout((l) => ({ ...l, files: false }))}
@@ -1731,39 +1848,56 @@ function App() {
           </button>
         </div>
       </div>
-      {folder ? (
-        <>
-          <div className="folder-label">
-            <ChevronDown size={13} />
-            <FolderOpen size={14} />
-            {folder.name}
-            <span className="muted">/</span>
-          </div>
-          <div className="tree">
-            <FileTree
-              key={folder.path}
-              projectPath={folder.path}
-              refresh={refresh}
-              fsChange={fsChange}
-              touchedBy={touchedBy}
-              onOpen={openFile}
-              onMention={(path) => toChat(`@${path}`, "insert")}
-              onError={report}
-            />
-          </div>
-          <button className="quick-open" onClick={() => void openQuick()}>
-            <Files size={13} /> Quick open <kbd>⌘ P</kbd>
-          </button>
-        </>
-      ) : (
-        <div className="panel-empty">
-          <FolderOpen size={24} />
-          <p>Your project lives here.</p>
-          <button className="secondary" onClick={() => void openFolder()}>
-            Open a folder
-          </button>
-        </div>
+      {folder && (
+        <SearchPanel
+          key={folder.path}
+          query={searchQuery}
+          setQuery={setSearchQuery}
+          focus={searchFocus}
+          projectPath={folder.path}
+          onClose={() => setSearchFocus(0)}
+          onOpenFile={(p, line, proj, column, matchLength) =>
+            void openFile(p, { line, column, matchLength, projectPath: proj })
+          }
+          onAskAi={(prompt, proj) => toChat(prompt, "insert", undefined, proj)}
+        />
       )}
+      <div className="file-browser" hidden={searchingFiles}>
+        {" "}
+        {folder ? (
+          <>
+            <div className="folder-label">
+              <ChevronDown size={13} />
+              <FolderOpen size={14} />
+              {folder.name}
+              <span className="muted">/</span>
+            </div>
+            <div className="tree">
+              <FileTree
+                key={folder.path}
+                projectPath={folder.path}
+                refresh={refresh}
+                fsChange={fsChange}
+                touchedBy={touchedBy}
+                onOpen={openFile}
+                onMention={(path) => toChat(`@${path}`, "insert")}
+                onError={report}
+              />
+            </div>
+            <button className="quick-open" onClick={() => void openQuick()}>
+              <Files size={13} /> Quick open <kbd>⌘ P</kbd>
+            </button>
+          </>
+        ) : (
+          <div className="panel-empty">
+            <FolderOpen size={24} />
+            <p>Your project lives here.</p>
+            <button className="secondary" onClick={() => void openFolder()}>
+              Open a folder
+            </button>
+          </div>
+        )}
+      </div>
     </section>
   );
   const openBranchMenu = async () => {
@@ -1837,7 +1971,7 @@ function App() {
     items.map((c) => (
       <div className="change-row" key={c.path}>
         <button onClick={() => void openDiff(c.path, isStaged)}>
-          <File size={13} />
+          <FileIcon path={c.path} size={13} />
           <span title={c.path}>{c.path}</span>
           {(() => {
             const agents = touchedBy(c.path);
@@ -2263,7 +2397,9 @@ function App() {
   );
   const sidebar = (side: "left" | "right") => {
     const panels = [
-      layout.files && layout.fileSide === side ? filesPanel : null,
+      layout.files && (searchingFiles ? "left" : layout.fileSide) === side
+        ? filesPanel
+        : null,
       layout.changes && layout.changeSide === side ? changesPanel : null,
     ].filter(Boolean);
     return panels.length ? (
@@ -2292,7 +2428,7 @@ function App() {
   const rail = (side: "left" | "right") => {
     const hidden = [
       !layout.files &&
-        layout.fileSide === side && {
+        (searchingFiles ? "left" : layout.fileSide) === side && {
           key: "files" as const,
           label: "Files",
           icon: <Files size={14} />,
@@ -2552,6 +2688,13 @@ function App() {
           <span className="local-dot" />
           Local workspace
           <button
+            title="Focus mode (⌘⇧M)"
+            aria-pressed={focusMode}
+            onClick={() => setFocusMode((v) => !v)}
+          >
+            {focusMode ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+          </button>
+          <button
             title="Layout settings"
             onClick={() => setSettings((s) => !s)}
           >
@@ -2559,11 +2702,11 @@ function App() {
           </button>
         </div>
       </header>
-      <div className="workspace">
+      <div className={focusMode ? "workspace focus-mode" : "workspace"}>
         {rail("left")}
         {sidebar("left")}
         <main className="center">
-          <div className="agent-tabs">
+          <div className="agent-tabs" ref={tabStrip}>
             {projectTabs.map((tab) => (
               <div
                 className={`agent-tab ${active === tab.id && !viewer ? "selected" : ""}`}
@@ -2608,7 +2751,11 @@ function App() {
                   title={item.path}
                   onClick={() => setActiveView(item.key)}
                 >
-                  {item.diff ? <GitBranch size={12} /> : <File size={12} />}
+                  {item.diff ? (
+                    <GitBranch size={12} />
+                  ) : (
+                    <FileIcon path={item.path} size={12} />
+                  )}
                   <span>
                     {item.path.split("/").pop()}
                     {item.diff ? " · diff" : ""}
@@ -2759,12 +2906,18 @@ function App() {
                         ),
                       )
                     }
+                    onWrites={(data) =>
+                      setWrites((prev) => ({ ...prev, [tab.id]: data }))
+                    }
                     onTouched={(paths) =>
                       setTouched((all) =>
                         (all[tab.id] ?? []).join("\n") === paths.join("\n")
                           ? all
                           : { ...all, [tab.id]: paths },
                       )
+                    }
+                    onHandoff={(target, prompt, mode) =>
+                      toChat(prompt, mode, kindOf(target), tabFolder?.path)
                     }
                     onOpenTerminal={
                       tab.kind === "Local"
@@ -2865,6 +3018,51 @@ function App() {
               <CodeEditor
                 key={viewer.key}
                 path={viewer.path}
+                projectPath={viewer.projectPath}
+                memory={editorMemory.current}
+                memoryKey={viewer.key}
+                navigation={{
+                  drafts: () =>
+                    new Map(
+                      projectViewers
+                        .filter((v) => !v.diff && !v.error && v.dirty)
+                        .map((v) => [v.path, v.draft ?? v.text]),
+                    ),
+                  jump: (origin, target) => {
+                    if (
+                      origin.path !== target.path ||
+                      origin.line !== target.line ||
+                      origin.column !== target.column
+                    ) {
+                      historyByProject.current.set(historyKey, [
+                        ...definitionHistory.slice(-99),
+                        origin,
+                      ]);
+                    }
+                    goToLocation(target);
+                  },
+                  back: definitionHistory.length
+                    ? () => {
+                        const prev = definitionHistory.at(-1)!;
+                        historyByProject.current.set(
+                          historyKey,
+                          definitionHistory.slice(0, -1),
+                        );
+                        goToLocation(prev);
+                      }
+                    : undefined,
+                }}
+                gitVersion={refresh}
+                newFile={changes.some(
+                  (c) => c.path === viewer.path && (c.x === "?" || c.x === "A"),
+                )}
+                agents={touchedBy(viewer.path).map(tabLabel)}
+                snippets={touchedBy(viewer.path).flatMap(
+                  (t) => writes[t.id]?.[viewer.path] ?? [],
+                )}
+                onOpen={(path) =>
+                  void openFile(path, { projectPath: viewer.projectPath })
+                }
                 text={viewer.draft ?? viewer.text}
                 error={viewer.error}
                 dirty={Boolean(viewer.dirty)}
@@ -3320,16 +3518,6 @@ function App() {
         </div>
       </footer>
       {dialog}
-      {searchOpen && folder && (
-        <SearchModal
-          projectPath={folder.path}
-          onClose={() => setSearchOpen(false)}
-          onOpenFile={(p, line, proj) =>
-            void openFile(p, { line, projectPath: proj })
-          }
-          onAskAi={(prompt, proj) => toChat(prompt, "insert", undefined, proj)}
-        />
-      )}
       {activityOpen && (
         <div className="modal-backdrop" onClick={() => setActivityOpen(false)}>
           <section
@@ -3534,9 +3722,9 @@ function App() {
                 id: "search-files",
                 category: "Editor",
                 label: "Search in files…",
-                shortcut: "⌘ ⇧ F",
+                shortcut: searchShortcut,
                 run: () => {
-                  if (folder) setSearchOpen(true);
+                  if (folder) openSearch();
                 },
               },
               {
@@ -4088,6 +4276,9 @@ function App() {
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
+            <button onClick={() => openSearch(query)}>
+              <Search size={14} /> Search in files <kbd>{searchShortcut}</kbd>
+            </button>
             <div>
               {allFiles
                 .filter((f) =>
@@ -4096,7 +4287,7 @@ function App() {
                 .slice(0, 80)
                 .map((f) => (
                   <button key={f.path} onClick={() => void openFile(f.path)}>
-                    <File size={14} />
+                    <FileIcon path={f.path} />
                     {f.path}
                   </button>
                 ))}

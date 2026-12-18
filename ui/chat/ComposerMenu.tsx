@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Gauge, RefreshCw } from "lucide-react";
+import type { AgentUsage, QuotaWindow } from "../chatApi";
 
 export type MenuItem = {
   key: string;
@@ -135,6 +137,155 @@ export function ContextMeter({
               Compact conversation
             </button>
           )}
+        </div>
+      )}
+    </span>
+  );
+}
+
+/** Formats an `epoch:<secs>` or ISO-8601 reset timestamp into a short local label. */
+export function formatResetTime(raw?: string): string {
+  if (!raw) return "";
+  let date: Date | null = null;
+  if (raw.startsWith("epoch:")) {
+    const secs = Number(raw.slice(6));
+    if (Number.isFinite(secs) && secs > 0) date = new Date(secs * 1000);
+  } else {
+    const parsed = Date.parse(raw);
+    if (!Number.isNaN(parsed)) date = new Date(parsed);
+  }
+  if (!date) return raw;
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  const time = date.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  if (sameDay) return time;
+  const day = date.toLocaleDateString([], { weekday: "short" });
+  return `${day} ${time}`;
+}
+
+function windowLevel(w: QuotaWindow): "" | "amber" | "full" {
+  if (w.status === "rejected" || w.usedPercent >= 90) return "full";
+  if (w.status === "allowed_warning" || w.usedPercent >= 75) return "amber";
+  return "";
+}
+
+/** Subscription / account quota meter with expandable breakdown popover. */
+export function UsageMeter({
+  agentName,
+  usage,
+  loading,
+  onRefresh,
+}: {
+  agentName: string;
+  usage: AgentUsage | null;
+  loading: boolean;
+  onRefresh: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const root = useRef<HTMLSpanElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const away = (e: MouseEvent) => {
+      if (!root.current?.contains(e.target as Node)) setOpen(false);
+    };
+    document.addEventListener("mousedown", away);
+    return () => document.removeEventListener("mousedown", away);
+  }, [open]);
+
+  const windows = usage?.windows ?? [];
+  const primary = windows.reduce<QuotaWindow | null>(
+    (best, w) => (!best || w.usedPercent > best.usedPercent ? w : best),
+    null,
+  );
+  const level = primary ? windowLevel(primary) : "";
+  const shortLabel = primary
+    ? primary.label.length > 10
+      ? `${Math.round(primary.usedPercent)}%`
+      : `${primary.label} ${Math.round(primary.usedPercent)}%`
+    : "Limits";
+  const tooltip = primary
+    ? `${agentName} usage: ${windows
+        .map((w) => {
+          const reset = formatResetTime(w.resetsAt);
+          return `${w.label} ${Math.round(w.usedPercent)}%${reset ? ` (resets ${reset})` : ""}`;
+        })
+        .join(" · ")}`
+    : usage?.note || `${agentName} usage limits`;
+
+  return (
+    <span className="context-meter-wrap" ref={root}>
+      <button
+        type="button"
+        className={`usage-meter ${level}`}
+        title={tooltip}
+        aria-label={`${agentName} usage limits${primary ? `: ${shortLabel}` : ""}`}
+        aria-expanded={open}
+        onClick={() => setOpen(!open)}
+      >
+        <Gauge size={12} />
+        <span className="usage-percent">{shortLabel}</span>
+      </button>
+      {open && (
+        <div
+          className="context-pop usage-pop"
+          role="dialog"
+          aria-label={`${agentName} usage limits`}
+        >
+          <div className="usage-pop-head">
+            <b>{agentName} usage</b>
+            {usage?.plan && <span className="usage-plan">{usage.plan}</span>}
+          </div>
+          {windows.length > 0 ? (
+            <div className="usage-list">
+              {windows.map((w) => {
+                const pct = Math.max(0, Math.min(100, Math.round(w.usedPercent)));
+                const reset = formatResetTime(w.resetsAt);
+                const wLevel = windowLevel(w);
+                return (
+                  <div className="usage-row" key={w.label}>
+                    <div className="usage-row-top">
+                      <span className="usage-row-label" title={w.label}>
+                        {w.label}
+                      </span>
+                      <span className={`usage-row-pct ${wLevel}`}>
+                        {pct}% used
+                      </span>
+                    </div>
+                    <div className="usage-bar">
+                      <div
+                        className={`usage-bar-fill ${wLevel}`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
+                    {reset && (
+                      <div className="usage-row-reset">Resets {reset}</div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="context-pop-sub">
+              {loading
+                ? "Checking usage limits…"
+                : usage?.note || "No usage limit data available yet."}
+            </div>
+          )}
+          <button
+            type="button"
+            className="context-compact usage-refresh"
+            disabled={loading}
+            onClick={onRefresh}
+          >
+            <RefreshCw size={11} className={loading ? "spin" : ""} />
+            {loading ? "Refreshing…" : "Refresh usage"}
+          </button>
         </div>
       )}
     </span>

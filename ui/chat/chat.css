@@ -265,7 +265,8 @@
 .msg-assistant:hover .msg-actions {
   opacity: 1;
 }
-.copy-button {
+.copy-button,
+.handoff-button {
   font-size: 10.5px;
   color: #888888;
   padding: 3px 6px;
@@ -1486,6 +1487,81 @@ button.link {
   display: flex;
   gap: 2px;
 }
+.msg-actions.menu-open {
+  opacity: 1;
+  z-index: 20;
+}
+.handoff-wrap {
+  position: relative;
+  display: inline-flex;
+}
+.handoff-menu {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 4px);
+  min-width: 148px;
+  padding: 4px;
+  background: var(--island-bg-strong, #1c1c1c);
+  border: 1px solid var(--island-border-strong, #333333);
+  border-radius: 8px;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  z-index: 30;
+}
+.handoff-menu button {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 8px;
+  font-size: 12px;
+  color: var(--c-text, #e0e0e0);
+  border-radius: 5px;
+  text-align: left;
+  white-space: nowrap;
+}
+.handoff-menu button:hover {
+  background: var(--bg-hover, rgba(255, 255, 255, 0.08));
+}
+.mcp-bridge-card {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--island-border, #2a2a2a);
+  background: var(--island-surface, rgba(255, 255, 255, 0.02));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.mcp-bridge-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+}
+.mcp-bridge-url {
+  margin-left: auto;
+  font-size: 11px;
+  opacity: 0.72;
+}
+.mcp-agent-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.mcp-agent-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  border: 1px solid var(--island-border, #2e2e2e);
+}
+.mcp-agent-pill.off {
+  opacity: 0.45;
+}
 
 /* @ and / autocomplete */
 .composer {
@@ -1674,4 +1750,126 @@ button.link {
 }
 .context-compact:hover {
   background: #3b3b3b;
+}
+
+/* subscription / quota usage meter */
+.usage-meter {
+  display: inline-flex;
+  align-items: center;
+  padding: 4px 6px;
+  gap: 4px;
+  border-radius: 6px;
+  color: var(--c-faint);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.usage-meter:hover {
+  background: #ffffff09;
+  color: var(--c-text);
+}
+.usage-meter.amber {
+  color: var(--c-amber);
+}
+.usage-meter.full {
+  color: var(--c-red);
+}
+.usage-pop {
+  width: 248px;
+}
+.usage-pop-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+.usage-pop-head b {
+  color: var(--c-text);
+}
+.usage-plan {
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: #ffffff12;
+  color: var(--c-muted);
+  text-transform: capitalize;
+}
+.usage-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.usage-row-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  margin-bottom: 3px;
+}
+.usage-row-label {
+  color: var(--c-text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.usage-row-pct {
+  color: var(--c-muted);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+.usage-row-pct.amber {
+  color: var(--c-amber);
+}
+.usage-row-pct.full {
+  color: var(--c-red);
+}
+.usage-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: #ffffff14;
+  overflow: hidden;
+}
+.usage-bar-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #959595;
+  transition: width 0.2s ease;
+}
+.usage-bar-fill.amber {
+  background: var(--c-amber);
+}
+.usage-bar-fill.full {
+  background: var(--c-red);
+}
+.usage-row-reset {
+  font-size: 10px;
+  color: var(--c-faint);
+  margin-top: 2px;
+}
+.usage-refresh {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+
+/* set-as-default star button next to CLI model chip */
+.default-star {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px;
+  border-radius: 6px;
+  color: var(--c-faint);
+  flex-shrink: 0;
+}
+.default-star:hover {
+  background: #ffffff09;
+  color: var(--c-text);
+}
+.default-star.is-default {
+  color: var(--c-amber);
 }

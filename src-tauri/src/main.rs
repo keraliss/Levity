@@ -5,6 +5,7 @@ mod cli;
 mod codex_cli;
 mod fs_safe;
 mod git_diff;
+mod mcp;
 mod providers;
 mod runtime;
 mod settings;
@@ -49,7 +50,7 @@ struct Workspace {
     /// Watches each window's root; replaced on folder switch, dropped on window close.
     watchers: Mutex<HashMap<String, workspace::FolderWatcher>>,
     /// Active search cancellation token per window, replaced when a newer search starts.
-    searches: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    searches: Mutex<HashMap<(String, bool), Arc<AtomicBool>>>,
 }
 impl Workspace {
     fn root_of(&self, label: &str) -> Option<PathBuf> {
@@ -578,6 +579,63 @@ async fn list_files(
     Ok(entries)
 }
 #[tauri::command]
+async fn editor_head(
+    window: tauri::WebviewWindow,
+    state: State<'_, Workspace>,
+    path: String,
+    project_path: Option<String>,
+) -> Reply<String> {
+    let base = state.resolve_root(window.label(), project_path.as_deref())?;
+    safe_in(&base, &path)?;
+    if Path::new(&path)
+        .components()
+        .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err("Invalid project path".into());
+    }
+    let object = format!("HEAD:./{path}");
+    let size = git_in(&base, &["cat-file", "-s", &object])?;
+    if size.trim().parse::<usize>().unwrap_or(usize::MAX) > 2_000_000 {
+        return Err("Git base exceeds the editor limit".into());
+    }
+    git_in(&base, &["cat-file", "blob", &object])
+}
+
+#[tauri::command]
+async fn preview_image(
+    window: tauri::WebviewWindow,
+    state: State<'_, Workspace>,
+    path: String,
+    project_path: Option<String>,
+) -> Reply<String> {
+    use base64::Engine;
+    let base = state.resolve_root(window.label(), project_path.as_deref())?;
+    let path = safe_in(&base, &path)?;
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "jpg" | "jpeg" => "jpeg",
+        "png" => "png",
+        "gif" => "gif",
+        "webp" => "webp",
+        "svg" => "svg+xml",
+        "avif" => "avif",
+        _ => return Err("Unsupported image".into()),
+    };
+    let meta = path.metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > 8_000_000 {
+        return Err("Preview requires an image under 8 MB".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Ok(format!("data:image/{mime};base64,{data}"))
+}
+
+#[tauri::command]
 async fn read_file(
     window: tauri::WebviewWindow,
     state: State<'_, Workspace>,
@@ -622,14 +680,76 @@ struct SearchMatch {
     path: String,
     line: u32,
     text: String,
+    // UTF-16 offsets for JavaScript strings and CodeMirror.
+    highlights: Vec<(usize, usize)>,
+    column: usize,
 }
 
-const SEARCH_MAX_PER_FILE: usize = 20;
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+struct SearchResults {
+    matches: Vec<SearchMatch>,
+    truncated: bool,
+}
+
+fn search_pattern(query: &str, exact: bool) -> Reply<regex::Regex> {
+    let literal = regex::escape(query);
+    let pattern = if exact {
+        format!(r"\b{{start-half}}{literal}\b{{end-half}}")
+    } else if query.chars().any(char::is_uppercase) {
+        literal
+    } else {
+        format!("(?i){literal}")
+    };
+    regex::Regex::new(&pattern).map_err(|e| e.to_string())
+}
+
+fn matching_line(
+    path: &str,
+    line: u32,
+    source: &str,
+    pattern: &regex::Regex,
+) -> Option<SearchMatch> {
+    let mut hits = pattern.find_iter(source);
+    let first = hits.next()?;
+    let prefix = &source[..first.start()];
+    let start = prefix
+        .char_indices()
+        .rev()
+        .nth(35)
+        .map_or(0, |(i, _)| i)
+        .max(prefix.len() - prefix.trim_start().len());
+    let end = source[start..]
+        .char_indices()
+        .nth(240)
+        .map_or(source.len(), |(i, _)| start + i);
+    let text = source[start..end].trim_end().to_owned();
+    let mut highlights = Vec::new();
+    for hit in std::iter::once(first)
+        .chain(hits)
+        .take_while(|m| m.start() < end)
+    {
+        let from = source[start..hit.start()].encode_utf16().count();
+        highlights.push((
+            from,
+            from + source[hit.start()..hit.end().min(end)]
+                .encode_utf16()
+                .count(),
+        ));
+    }
+    Some(SearchMatch {
+        path: path.to_owned(),
+        line,
+        text,
+        highlights,
+        column: prefix.encode_utf16().count(),
+    })
+}
+
 const SEARCH_MAX_FILE_BYTES: u64 = 1_000_000;
 const SEARCH_RG_STDOUT_BUDGET: usize = 4 * 1024 * 1024;
 const SEARCH_WALK_BYTES_BUDGET: usize = 32 * 1024 * 1024;
 
-fn parse_rg_json_match(raw_line: &str) -> Option<SearchMatch> {
+fn parse_rg_json_match(raw_line: &str, pattern: &regex::Regex) -> Option<SearchMatch> {
     let v: serde_json::Value = serde_json::from_str(raw_line).ok()?;
     if v.get("type")?.as_str()? != "match" {
         return None;
@@ -638,33 +758,26 @@ fn parse_rg_json_match(raw_line: &str) -> Option<SearchMatch> {
     let path = data.get("path")?.get("text")?.as_str()?;
     let line = data.get("line_number")?.as_u64()? as u32;
     let text = data.get("lines")?.get("text")?.as_str()?;
-    Some(SearchMatch {
-        path: path.trim_start_matches("./").to_owned(),
-        line,
-        text: text.trim().chars().take(240).collect(),
-    })
+    matching_line(path.trim_start_matches("./"), line, text, pattern)
 }
 
 fn search_with_rg(
     rg: &Path,
     base: &Path,
-    query: &str,
+    pattern: &regex::Regex,
     limit: usize,
     cancel: &AtomicBool,
-) -> Option<Vec<SearchMatch>> {
+) -> Option<SearchResults> {
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
 
     let mut child = Command::new(rg)
         .args([
             "--json",
-            "--smart-case",
-            "--fixed-strings",
+            "--no-config",
             "--no-require-git",
-            "--max-count",
-            "20",
             "--max-filesize",
-            "1M",
+            &SEARCH_MAX_FILE_BYTES.to_string(),
             "--max-columns",
             "1000",
             "--max-columns-preview",
@@ -677,7 +790,8 @@ fn search_with_rg(
             "--glob",
             "!.venv*",
             "--",
-            query,
+            pattern.as_str(),
+            ".",
         ])
         .current_dir(base)
         .stdin(Stdio::null())
@@ -694,10 +808,7 @@ fn search_with_rg(
     let mut stopped_early = false;
 
     loop {
-        if cancel.load(Ordering::Relaxed)
-            || matches.len() >= limit
-            || bytes_read >= SEARCH_RG_STDOUT_BUDGET
-        {
+        if cancel.load(Ordering::Relaxed) || bytes_read >= SEARCH_RG_STDOUT_BUDGET {
             stopped_early = true;
             break;
         }
@@ -707,8 +818,12 @@ fn search_with_rg(
             Ok(n) => {
                 bytes_read = bytes_read.saturating_add(n);
                 if let Ok(line) = std::str::from_utf8(&buf)
-                    && let Some(m) = parse_rg_json_match(line)
+                    && let Some(m) = parse_rg_json_match(line, pattern)
                 {
+                    if matches.len() == limit {
+                        stopped_early = true;
+                        break;
+                    }
                     matches.push(m);
                 }
             }
@@ -723,14 +838,20 @@ fn search_with_rg(
         let _ = child.kill();
         let _ = child.wait();
         if cancel.load(Ordering::Relaxed) {
-            return Some(Vec::new());
+            return Some(SearchResults::default());
         }
-        return Some(matches);
+        return Some(SearchResults {
+            matches,
+            truncated: true,
+        });
     }
 
     let status = child.wait().ok()?;
     if status.success() || status.code() == Some(1) {
-        Some(matches)
+        Some(SearchResults {
+            matches,
+            truncated: false,
+        })
     } else {
         None
     }
@@ -738,20 +859,15 @@ fn search_with_rg(
 
 fn search_with_walk(
     base: &Path,
-    query: &str,
+    pattern: &regex::Regex,
     limit: usize,
     cancel: &AtomicBool,
-) -> Vec<SearchMatch> {
-    let case_sensitive = query.chars().any(|c| c.is_uppercase());
-    let needle_lower = if case_sensitive {
-        String::new()
-    } else {
-        query.to_lowercase()
-    };
+) -> SearchResults {
+    let mut truncated = false;
     let mut matches = Vec::new();
     let mut scanned_bytes = 0usize;
 
-    for entry in ignore::WalkBuilder::new(base)
+    'files: for entry in ignore::WalkBuilder::new(base)
         .hidden(true)
         .git_ignore(true)
         .ignore(true)
@@ -763,10 +879,8 @@ fn search_with_walk(
         .build()
         .flatten()
     {
-        if cancel.load(Ordering::Relaxed)
-            || matches.len() >= limit
-            || scanned_bytes >= SEARCH_WALK_BYTES_BUDGET
-        {
+        if cancel.load(Ordering::Relaxed) || scanned_bytes >= SEARCH_WALK_BYTES_BUDGET {
+            truncated = true;
             break;
         }
         if !entry.file_type().is_some_and(|f| f.is_file()) {
@@ -787,33 +901,20 @@ fn search_with_walk(
             continue;
         };
         let rel_str = rel.to_string_lossy().into_owned();
-        let mut per_file = 0usize;
         for (idx, line) in String::from_utf8_lossy(&bytes).lines().enumerate() {
             if cancel.load(Ordering::Relaxed) {
-                return Vec::new();
+                return SearchResults::default();
             }
-            let hit = if case_sensitive {
-                line.contains(query)
-            } else {
-                line.to_lowercase().contains(&needle_lower)
-            };
-            if hit {
-                matches.push(SearchMatch {
-                    path: rel_str.clone(),
-                    line: (idx + 1) as u32,
-                    text: line.trim().chars().take(240).collect(),
-                });
-                per_file += 1;
-                if matches.len() >= limit || per_file >= SEARCH_MAX_PER_FILE {
-                    break;
+            if let Some(hit) = matching_line(&rel_str, (idx + 1) as u32, line, pattern) {
+                if matches.len() == limit {
+                    truncated = true;
+                    break 'files;
                 }
+                matches.push(hit);
             }
         }
     }
-    if cancel.load(Ordering::Relaxed) {
-        return Vec::new();
-    }
-    matches
+    SearchResults { matches, truncated }
 }
 
 #[tauri::command]
@@ -822,7 +923,7 @@ fn cancel_search(window: tauri::WebviewWindow, state: State<'_, Workspace>) {
         .searches
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .remove(window.label())
+        .remove(&(window.label().to_owned(), false))
     {
         prev.store(true, Ordering::Relaxed);
     }
@@ -833,12 +934,14 @@ async fn search_files(
     window: tauri::WebviewWindow,
     state: State<'_, Workspace>,
     query: String,
+    exact: Option<bool>,
     max_results: Option<usize>,
+    definition_lookup: Option<bool>,
     project_path: Option<String>,
-) -> Reply<Vec<SearchMatch>> {
+) -> Reply<SearchResults> {
     let query = query.trim().to_owned();
-    let label = window.label().to_owned();
-    // Cancel any previous in-flight search for this window.
+    // Definition lookups and the Search panel cancel only their own prior request.
+    let label = (window.label().to_owned(), definition_lookup.unwrap_or(false));
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut guard = state.searches.lock().unwrap_or_else(|e| e.into_inner());
@@ -847,17 +950,18 @@ async fn search_files(
         }
     }
     if query.is_empty() {
-        return Ok(Vec::new());
+        return Ok(SearchResults::default());
     }
     let base = state.resolve_root(window.label(), project_path.as_deref())?;
-    let limit = max_results.unwrap_or(150).clamp(1, 500);
+    let limit = max_results.unwrap_or(150).clamp(1, 5000);
     tauri::async_runtime::spawn_blocking(move || {
+        let pattern = search_pattern(&query, exact.unwrap_or(false))?;
         if let Some(rg) = tools::find_rg()
-            && let Some(matches) = search_with_rg(&rg, &base, &query, limit, &cancel)
+            && let Some(matches) = search_with_rg(&rg, &base, &pattern, limit, &cancel)
         {
             return Ok(matches);
         }
-        Ok(search_with_walk(&base, &query, limit, &cancel))
+        Ok(search_with_walk(&base, &pattern, limit, &cancel))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1501,6 +1605,10 @@ fn terminal_open(
     };
     cmd.cwd(dir);
     cmd.env("TERM", "xterm-256color");
+    if let Some(bridge) = app.try_state::<Arc<mcp::McpBridge>>() {
+        cmd.env("LEVITY_MCP_URL", bridge.url());
+        cmd.env("LEVITY_MCP_TOKEN", bridge.token());
+    }
     let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
     drop(pair.slave);
     let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
@@ -1623,6 +1731,15 @@ async fn cli_models(
 ) -> Reply<Vec<cli::CliModel>> {
     chat.cli_models(&agent, refresh.unwrap_or(false)).await
 }
+/// Subscription / account quota usage for `claude` / `codex` / `agy`.
+#[tauri::command]
+async fn cli_usage(
+    chat: State<'_, ChatManager>,
+    agent: String,
+    refresh: Option<bool>,
+) -> Reply<cli::AgentUsage> {
+    chat.cli_usage(&agent, refresh.unwrap_or(false)).await
+}
 #[tauri::command]
 fn local_models(chat: State<'_, ChatManager>) -> Vec<runtime::LocalModel> {
     chat.local_models()
@@ -1649,7 +1766,22 @@ async fn runtime_stop(chat: State<'_, ChatManager>) -> Reply<()> {
     chat.runtime().stop().await;
     Ok(())
 }
+#[tauri::command]
+fn mcp_bridge_info(app: tauri::AppHandle) -> mcp::McpBridgeInfo {
+    match app.try_state::<Arc<mcp::McpBridge>>() {
+        Some(bridge) => bridge.info(),
+        None => mcp::McpBridgeInfo {
+            running: false,
+            url: String::new(),
+            agy_synced: false,
+            agents: Vec::new(),
+        },
+    }
+}
 fn shutdown(app: &tauri::AppHandle) {
+    if let Some(bridge) = app.try_state::<Arc<mcp::McpBridge>>() {
+        bridge.shutdown();
+    }
     if let Some(chat) = app.try_state::<ChatManager>() {
         chat.close_all();
         chat.runtime().shutdown_now();
@@ -1789,6 +1921,26 @@ fn main() {
                 .set_sink(Arc::new(move |status: &runtime::RuntimeStatus| {
                     let _ = handle.emit("runtime-status", status);
                 }));
+            let app_for_settings = app.handle().clone();
+            let delegate: Arc<dyn mcp::AgentDelegate> = Arc::new(mcp::CliAgentDelegate::new(
+                Arc::new(move || {
+                    app_for_settings
+                        .try_state::<ChatManager>()
+                        .map(|c| c.settings())
+                        .unwrap_or_default()
+                }),
+                None,
+            ));
+            match tauri::async_runtime::block_on(mcp::McpBridge::start(delegate)) {
+                Ok(bridge) => {
+                    if let Err(e) = bridge.sync_agy_config() {
+                        eprintln!("levity: could not sync Antigravity MCP config: {e}");
+                    }
+                    chat.set_mcp_bridge(bridge.clone());
+                    app.manage(bridge);
+                }
+                Err(e) => eprintln!("levity: {e}"),
+            }
             app.manage(chat);
             Ok(())
         })
@@ -1797,10 +1949,12 @@ fn main() {
             settings_set,
             models_list,
             cli_models,
+            cli_usage,
             local_models,
             runtime_status,
             runtime_load,
             runtime_stop,
+            mcp_bridge_info,
             chat_start,
             chat_send,
             chat_stop,
@@ -1823,6 +1977,8 @@ fn main() {
             pick_folder,
             list_files,
             read_file,
+            editor_head,
+            preview_image,
             write_file,
             search_files,
             cancel_search,
@@ -1871,14 +2027,13 @@ fn main() {
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
                     .remove(label);
-                if let Some(cancel) = state
-                    .searches
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(label)
-                {
-                    cancel.store(true, Ordering::Relaxed);
+                let mut searches = state.searches.lock().unwrap_or_else(|e| e.into_inner());
+                for lookup in [true, false] {
+                    if let Some(cancel) = searches.remove(&(label.to_owned(), lookup)) {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
                 }
+                drop(searches);
                 kill_terminals(&state, label);
                 // Chat sessions are app-wide; the UI closes its own on window close.
                 if !app.webview_windows().keys().any(|l| l != label) {
@@ -2087,6 +2242,35 @@ mod tests {
     }
 
     #[test]
+    fn exact_search_matches_whole_literals_and_keeps_repeated_hits() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let pattern = search_pattern("id", true).unwrap();
+        let source = format!(
+            "ID grid id2 id_name _id প্রid\n{}😀id + id\n{}",
+            " ".repeat(350),
+            "id\n".repeat(25)
+        );
+        std::fs::write(dir.path().join("vars.ts"), source).unwrap();
+        let rows = search_with_walk(dir.path(), &pattern, 50, &cancel);
+        assert_eq!(rows.matches.len(), 26);
+        assert!(!search_with_walk(dir.path(), &pattern, 26, &cancel).truncated);
+        assert_eq!(rows.matches[0].line, 2);
+        assert_eq!(rows.matches[0].column, 352);
+        assert_eq!(rows.matches[0].highlights, [(2, 4), (7, 9)]);
+        assert!(search_with_walk(dir.path(), &pattern, 5, &cancel).truncated);
+        if let Some(rg) = tools::find_rg() {
+            assert_eq!(
+                search_with_rg(&rg, dir.path(), &pattern, 50, &cancel).unwrap(),
+                rows
+            );
+        }
+        let literal = search_pattern("a.b", true).unwrap();
+        assert!(literal.is_match("(a.b)"));
+        assert!(!literal.is_match("aXb"));
+    }
+
+    #[test]
     fn search_handles_colons_smart_case_hidden_files_and_cancellation() {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
@@ -2095,37 +2279,44 @@ mod tests {
         std::fs::write(d.join(".gitignore"), "ignored.txt\n").unwrap();
         std::fs::write(d.join("ignored.txt"), "Needle\n").unwrap();
 
+        let lower = search_pattern("needle", false).unwrap();
+        let upper = search_pattern("Needle", false).unwrap();
         let cancel = AtomicBool::new(false);
 
         // Structured rg JSON parser preserves colon-containing filenames.
         let parsed = parse_rg_json_match(
             r#"{"type":"match","data":{"path":{"text":"dir/foo:bar:baz.rs"},"lines":{"text":"let x = 1;\n"},"line_number":42}}"#,
+            &search_pattern("let", false).unwrap(),
         )
         .unwrap();
         assert_eq!(parsed.path, "dir/foo:bar:baz.rs");
         assert_eq!(parsed.line, 42);
 
         // Fallback walk: lowercase is case-insensitive, skips hidden .env & .gitignore, handles colons.
-        let walk_lower = search_with_walk(d, "needle", 50, &cancel);
-        assert_eq!(walk_lower.len(), 2, "{walk_lower:?}");
-        assert!(walk_lower.iter().all(|m| m.path == "a:b:c.txt"));
+        let walk_lower = search_with_walk(d, &lower, 50, &cancel);
+        assert_eq!(walk_lower.matches.len(), 2, "{walk_lower:?}");
+        assert!(walk_lower.matches.iter().all(|m| m.path == "a:b:c.txt"));
 
         // Fallback walk: uppercase triggers case-sensitive smart-case.
-        let walk_upper = search_with_walk(d, "Needle", 50, &cancel);
-        assert_eq!(walk_upper.len(), 1, "{walk_upper:?}");
-        assert_eq!(walk_upper[0].line, 1);
+        let walk_upper = search_with_walk(d, &upper, 50, &cancel);
+        assert_eq!(walk_upper.matches.len(), 1, "{walk_upper:?}");
+        assert_eq!(walk_upper.matches[0].line, 1);
 
         // If ripgrep is available, both backends agree identically.
         if let Some(rg) = tools::find_rg() {
-            let rg_lower = search_with_rg(&rg, d, "needle", 50, &cancel).unwrap();
-            let rg_upper = search_with_rg(&rg, d, "Needle", 50, &cancel).unwrap();
+            let rg_lower = search_with_rg(&rg, d, &lower, 50, &cancel).unwrap();
+            let rg_upper = search_with_rg(&rg, d, &upper, 50, &cancel).unwrap();
             assert_eq!(rg_lower, walk_lower);
             assert_eq!(rg_upper, walk_upper);
         }
 
         // Cancelled token returns empty immediately.
         let cancelled = AtomicBool::new(true);
-        assert!(search_with_walk(d, "needle", 50, &cancelled).is_empty());
+        assert!(
+            search_with_walk(d, &lower, 50, &cancelled)
+                .matches
+                .is_empty()
+        );
     }
 
     #[test]

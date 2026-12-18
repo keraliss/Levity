@@ -23,10 +23,13 @@ export type Settings = {
   kvCacheType: string;
   systemPrompt: string;
   claudePermissionMode: string;
+  claudeDefaultModel?: string;
   codexApproval: string;
   codexSandbox: string;
+  codexDefaultModel?: string;
   agyPath?: string;
   agyAutoApprove?: boolean;
+  agyDefaultModel?: string;
 };
 export type LocalModel = {
   path: string;
@@ -61,7 +64,7 @@ export type ChatConfig = {
   /** Codex sandbox for this tab; "" = the global setting. */
   sandbox?: string;
 };
-/** A model the claude/codex CLI offers (`cli_models`). */
+/** A model the claude/codex/agy CLI offers (`cli_models`). */
 export type CliModel = {
   /** Passed as ChatConfig.model; "" = the CLI default. */
   value: string;
@@ -70,6 +73,23 @@ export type CliModel = {
   /** Supported reasoning efforts; empty = no effort control. */
   efforts: string[];
   defaultEffort?: string;
+  /** Context window in tokens, when known. */
+  contextWindow?: number;
+  /** Resolved model id when `value` is `""` (CLI default), if known. */
+  resolvedModel?: string;
+};
+export type QuotaWindow = {
+  label: string;
+  usedPercent: number;
+  status?: string;
+  resetsAt?: string;
+};
+export type AgentUsage = {
+  agent: string;
+  windows: QuotaWindow[];
+  plan?: string;
+  note?: string;
+  updatedAt: number;
 };
 /** Fill in fields older saved conversations may lack. */
 export const normalizeConfig = (
@@ -156,6 +176,8 @@ export type ChatEvent =
   | { type: "notice"; level: "info" | "error"; text: string }
   /** Transient progress line for the running turn (not stored). */
   | { type: "status"; text: string }
+  /** Subscription / account quota update (not stored). */
+  | { type: "usage_limit"; usage: AgentUsage }
   | {
       type: "turn_end";
       promptTokens?: number;
@@ -180,11 +202,32 @@ export const cliModels = (args: {
     agent: args.agent,
     refresh: Boolean(args.refresh),
   });
+export const cliUsage = (args: {
+  agent: "claude" | "codex" | "agy";
+  refresh?: boolean;
+}) =>
+  call<AgentUsage>("cli_usage", {
+    agent: args.agent,
+    refresh: Boolean(args.refresh),
+  });
 export const localModels = () => call<LocalModel[]>("local_models");
 export const runtimeStatus = () => call<RuntimeStatus>("runtime_status");
 export const runtimeLoad = (model: string) =>
   call<null>("runtime_load", { model });
 export const runtimeStop = () => call<null>("runtime_stop");
+export type AgentAvailability = {
+  id: string;
+  name: string;
+  available: boolean;
+  detail: string;
+};
+export type McpBridgeInfo = {
+  running: boolean;
+  url: string;
+  agySynced: boolean;
+  agents: AgentAvailability[];
+};
+export const mcpBridgeInfo = () => call<McpBridgeInfo>("mcp_bridge_info");
 export const chatStart = (config: ChatConfig, resume?: string) =>
   call<string>("chat_start", { config, resume });
 export const chatSend = (

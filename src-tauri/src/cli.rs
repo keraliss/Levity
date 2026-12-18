@@ -147,11 +147,46 @@ pub enum CliOut {
         context: Option<u64>,
         context_limit: Option<u64>,
     },
+    /// Subscription / account quota window emitted mid-stream (e.g. Claude `rate_limit_event`).
+    RateLimit(QuotaWindow),
     Notice(Level, String),
     /// Transient one-line progress (e.g. an API retry); shown, never stored.
     Status(String),
     /// The turn ended; `Some` carries an error message.
     TurnDone(Option<String>),
+}
+
+/// One subscription/quota rate-limit window (e.g. "5h", "7d", or a per-model quota bucket).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaWindow {
+    /// Human-readable bucket label, e.g. "5h", "7d", or model name.
+    pub label: String,
+    /// Percentage used (0.0..=100.0).
+    pub used_percent: f64,
+    /// Optional status string (e.g. "allowed", "allowed_warning", "rejected").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Optional reset timestamp (ISO-8601 or human-readable).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resets_at: Option<String>,
+}
+
+/// Account/model quota snapshot for an agent CLI.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentUsage {
+    pub agent: String,
+    /// Quota windows (5h, 7d, per-model buckets, etc.).
+    pub windows: Vec<QuotaWindow>,
+    /// Optional plan / tier label (e.g. "Pro", "Max", "Plus").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    /// Note explaining why quota isn't available yet or how it was obtained.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Unix epoch milliseconds when this snapshot was collected.
+    pub updated_at: u64,
 }
 
 /// One model choice of an official CLI (`cli_models`).
@@ -167,6 +202,37 @@ pub struct CliModel {
     pub efforts: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
+    /// Context window in tokens, when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    /// Resolved model id when `value` is `""` (CLI default), if known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_model: Option<String>,
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Formats a reset timestamp (epoch seconds, epoch milliseconds, or ISO-8601 string).
+pub fn format_reset_value(v: &Value) -> Option<String> {
+    if let Some(text) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(text.to_owned());
+    }
+    let raw = v.as_i64().or_else(|| v.as_f64().map(|f| f as i64))?;
+    if raw <= 0 {
+        return None;
+    }
+    // Distinguish seconds vs milliseconds.
+    let secs = if raw > 10_000_000_000 {
+        raw / 1000
+    } else {
+        raw
+    };
+    Some(format!("epoch:{secs}"))
 }
 
 /// A CLI child in its own process group, stdout delivered line by line.
