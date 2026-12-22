@@ -40,16 +40,28 @@ pub const INTERRUPTED: &str = "[Request interrupted by user]";
 
 /// Arguments for a long-lived `claude -p` stream-json session.
 pub fn args(permission_mode: &str, model: &str, effort: &str, resume: Option<&str>) -> Vec<String> {
-    args_with_mcp(permission_mode, model, effort, resume, None)
+    args_with_mcp(permission_mode, model, effort, resume, None, None)
 }
 
-/// Arguments for a long-lived `claude -p` stream-json session, optionally attaching an MCP config.
+/// Levity's guidelines as `claude` options.
+pub fn guideline_args(text: &str) -> [String; 4] {
+    [
+        "--allowedTools".into(),
+        format!("mcp__levity__{}", crate::pull_request::OPEN_PR),
+        "--append-system-prompt".into(),
+        text.to_owned(),
+    ]
+}
+
+/// Arguments for a long-lived `claude -p` stream-json session, optionally attaching an MCP config
+/// and Levity's guidelines. With those, `open_pr` runs without asking: the setting is the consent.
 pub fn args_with_mcp(
     permission_mode: &str,
     model: &str,
     effort: &str,
     resume: Option<&str>,
     mcp_config: Option<&str>,
+    guidelines: Option<&str>,
 ) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
@@ -81,6 +93,9 @@ pub fn args_with_mcp(
     }
     if let Some(cfg) = mcp_config.filter(|s| !s.trim().is_empty()) {
         args.extend(["--mcp-config".into(), cfg.to_owned()]);
+    }
+    if let Some(text) = guidelines {
+        args.extend(guideline_args(text));
     }
     args
 }
@@ -1326,6 +1341,11 @@ mod tests {
         assert!(plain.ends_with("--permission-mode auto"));
         let e = args("plan", "opus", " high ", Some("s")).join(" ");
         assert!(e.ends_with("--permission-mode plan --model opus --effort high --resume s"));
+        let g = args_with_mcp("auto", "", "", None, None, Some("RULES")).join(" ");
+        assert!(
+            g.ends_with("--allowedTools mcp__levity__open_pr --append-system-prompt RULES"),
+            "{g}"
+        );
         assert_eq!(
             set_permission_mode("r1", "plan"),
             json!({"type":"control_request","request_id":"r1","request":{"subtype":"set_permission_mode","mode":"plan"}})

@@ -7,6 +7,7 @@ mod fs_safe;
 mod git_diff;
 mod mcp;
 mod providers;
+mod pull_request;
 mod runtime;
 mod settings;
 mod tools;
@@ -338,9 +339,14 @@ fn augmented_path() -> std::ffi::OsString {
 /// without a terminal (so nothing can block on a hidden prompt), passphrases via a native
 /// dialog, and with a timeout.
 async fn git_slow_in(dir: PathBuf, args: &[&str]) -> Reply<String> {
-    let mut command = tokio::process::Command::new("git");
+    let mut all = vec!["--literal-pathspecs"];
+    all.extend(args);
+    slow_in(Path::new("git"), dir, &all).await
+}
+/// The same for any program that works with git (`gh`).
+async fn slow_in(program: &Path, dir: PathBuf, args: &[&str]) -> Reply<String> {
+    let mut command = tokio::process::Command::new(program);
     command
-        .arg("--literal-pathspecs")
         .current_dir(dir)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -362,7 +368,13 @@ async fn git_slow_in(dir: PathBuf, args: &[&str]) -> Reply<String> {
     }
     let out = tokio::time::timeout(Duration::from_secs(300), command.output())
         .await
-        .map_err(|_| format!("git {} timed out after 5 minutes", args[0]))?
+        .map_err(|_| {
+            format!(
+                "{} {} timed out after 5 minutes",
+                program.display(),
+                args.join(" ")
+            )
+        })?
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
         return Err(git_error(&out));
@@ -1731,6 +1743,31 @@ fn scrub_agent_environment(command: &mut CommandBuilder) {
     }
 }
 
+/// Connects an agent CLI in a terminal to the bridge, with the same guidelines as in a chat.
+/// Antigravity reads the bridge and its instructions from its own MCP config.
+fn terminal_agent_args(
+    name: &str,
+    bridge: &mcp::McpBridge,
+    settings: &Settings,
+    dir: &Path,
+) -> Vec<String> {
+    let rules = pull_request::guidelines(settings, dir);
+    match name {
+        "claude" => {
+            let mut args = vec!["--mcp-config".into(), bridge.claude_mcp_config(dir)];
+            args.extend(rules.into_iter().flat_map(claude_cli::guideline_args));
+            args
+        }
+        "codex" => {
+            let headers = bridge.codex_mcp_headers(dir);
+            let mut args = codex_cli::bridge_args(bridge.url(), &headers, &settings.codex_sandbox);
+            args.extend(rules.into_iter().flat_map(codex_cli::guideline_args));
+            args
+        }
+        _ => Vec::new(),
+    }
+}
+
 fn session_command(kind: Option<&str>, settings: &Settings) -> Reply<CommandBuilder> {
     match kind {
         None | Some("shell") => {
@@ -1883,14 +1920,21 @@ fn open_terminal(
             pixel_height: 0,
         })
         .map_err(|e| e.to_string())?;
-    let mut cmd = session_command(kind, &app.state::<ChatManager>().settings())?;
+    let settings = app.state::<ChatManager>().settings();
+    let mut cmd = session_command(kind, &settings)?;
     let dir = match cwd.filter(|c| !c.trim().is_empty()) {
         Some(path) => canonical_dir(path)?,
         None => folder.clone().ok_or("Open a folder first")?,
     };
-    cmd.cwd(dir);
+    cmd.cwd(&dir);
     cmd.env("TERM", "xterm-256color");
     if let Some(bridge) = app.try_state::<Arc<mcp::McpBridge>>() {
+        cmd.args(terminal_agent_args(
+            kind.unwrap_or("shell"),
+            &bridge,
+            &settings,
+            &dir,
+        ));
         cmd.env("LEVITY_MCP_URL", bridge.url());
         cmd.env("LEVITY_MCP_TOKEN", bridge.token());
     }
@@ -2465,6 +2509,32 @@ mod tests {
         }
         assert!(command.get_env("CLAUDECODE").is_none());
         assert!(session_command(Some("unknown"), &Settings::default()).is_err());
+    }
+
+    #[tokio::test]
+    async fn terminal_agents_get_the_bridge_and_guidelines() {
+        let delegate = mcp::CliAgentDelegate::new(Arc::new(Settings::default), None);
+        let bridge = mcp::McpBridge::start(Arc::new(delegate)).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = Settings::default();
+        let args = |name: &str, settings: &Settings| {
+            terminal_agent_args(name, &bridge, settings, dir.path()).join(" ")
+        };
+        // Not a repository: the tools, but no rules.
+        assert!(args("claude", &settings).contains("--mcp-config"));
+        assert!(!args("claude", &settings).contains("Levity guidelines"));
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        for name in ["claude", "codex"] {
+            assert!(
+                args(name, &settings).contains("Levity guidelines"),
+                "{name}"
+            );
+        }
+        assert_eq!(args("shell", &settings), "");
+        settings.auto_pr = false;
+        assert!(!args("codex", &settings).contains("Levity guidelines"));
+        assert!(args("codex", &settings).contains("mcp_servers.levity.url"));
+        bridge.shutdown();
     }
 
     #[test]

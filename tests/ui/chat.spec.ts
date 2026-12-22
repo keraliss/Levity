@@ -136,6 +136,8 @@ test("provider settings load and save through IPC", async ({ page }) => {
   await page.getByLabel("Model folder 1", { exact: true }).fill("~/weights");
   await page.getByLabel("Codex sandbox").selectOption("read-only");
   await page.getByLabel("Claude permission mode").selectOption("plan");
+  await expect(page.getByLabel("Finished work")).toHaveValue("pr");
+  await page.getByLabel("Finished work").selectOption("manual");
   await page.getByRole("button", { name: "Save settings" }).click();
   await expect(page.getByText("Saved", { exact: true })).toBeVisible();
   const saved = (await calls(page, "settings_set"))[0].args.settings;
@@ -146,6 +148,7 @@ test("provider settings load and save through IPC", async ({ page }) => {
   });
   expect(saved).toMatchObject({
     contextLength: 16384,
+    autoPr: false,
     kvCacheType: "q4_0",
     idleMinutes: 0,
     llamaServerPath: "/opt/llama-server",

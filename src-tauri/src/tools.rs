@@ -1,6 +1,7 @@
 //! Tools the local agent can call. Paths are relative to the working directory; absolute and
 //! `~` paths are accepted too (security is intentionally relaxed for this personal tool).
 
+use crate::pull_request;
 use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -45,7 +46,9 @@ pub fn is_write(name: &str) -> bool {
 
 /// Checks whether a tool call can mutate state (including `ask_agent` with `allow_edits: true`).
 pub fn is_write_call(name: &str, args: &Value) -> bool {
-    is_write(name) || (name == "ask_agent" && bool_arg(args, "allow_edits"))
+    is_write(name)
+        || matches!(name, pull_request::OPEN_PR | pull_request::MERGE_PR)
+        || (name == "ask_agent" && bool_arg(args, "allow_edits"))
 }
 
 fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
@@ -153,6 +156,18 @@ pub fn specs_with_bridge(include_agent_bridge: bool) -> Vec<Value> {
             }),
             &["agent", "prompt"],
         ));
+        list.push(tool(
+            pull_request::OPEN_PR,
+            pull_request::open_pr_description(),
+            pull_request::open_pr_properties(),
+            &["title", "body", "files"],
+        ));
+        list.push(tool(
+            pull_request::MERGE_PR,
+            pull_request::merge_pr_description(),
+            pull_request::merge_pr_properties(),
+            &[],
+        ));
     }
     list
 }
@@ -256,6 +271,14 @@ pub fn summary(name: &str, args: &Value, cwd: &Path) -> String {
             str_arg(args, "agent").unwrap_or("agent"),
             first_line(str_arg(args, "prompt").unwrap_or(""), 60)
         ),
+        pull_request::OPEN_PR => format!(
+            "Open pull request: {}",
+            first_line(str_arg(args, "title").unwrap_or(""), 60)
+        ),
+        pull_request::MERGE_PR => match int_arg(args, "number") {
+            Some(n) => format!("Merge pull request #{n}"),
+            None => "Merge pull request".to_owned(),
+        },
         other => other.to_owned(),
     }
 }
@@ -278,8 +301,11 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutput 
         "fetch_url" => fetch_url(args, ctx).await,
         "list_agents" => list_agents_tool(ctx).map(ToolOutput::ok),
         "ask_agent" => ask_agent_tool(args, ctx).await.map(ToolOutput::ok),
+        pull_request::OPEN_PR | pull_request::MERGE_PR => pull_request::call(name, args, &ctx.cwd)
+            .await
+            .map(ToolOutput::ok),
         other => Err(format!(
-            "Unknown tool `{other}`. Available tools: read_file, write_file, edit_file, list_dir, glob, grep, bash, fetch_url, list_agents, ask_agent"
+            "Unknown tool `{other}`. Available tools: read_file, write_file, edit_file, list_dir, glob, grep, bash, fetch_url, list_agents, ask_agent, open_pr, merge_pr"
         )),
     };
     match result {
@@ -1360,7 +1386,9 @@ mod tests {
     #[tokio::test]
     async fn local_agent_bridge_tools_respect_write_gate_and_delegate() {
         assert_eq!(specs_with_bridge(false).len(), 8);
-        assert_eq!(specs_with_bridge(true).len(), 10);
+        assert_eq!(specs_with_bridge(true).len(), 12);
+        // With "ask before writes", publishing asks too.
+        assert!(is_write_call("open_pr", &json!({})) && is_write_call("merge_pr", &json!({})));
         assert!(!is_write_call(
             "ask_agent",
             &json!({"agent": "claude", "prompt": "hi"})

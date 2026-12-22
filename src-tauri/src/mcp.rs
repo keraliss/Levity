@@ -3,12 +3,14 @@
 //! Exposes `list_agents` and `ask_agent` so any agent managed by Levity
 //! (Antigravity, Claude Code, Codex, or Local) can delegate questions, code reviews,
 //! or edits to another agent with depth limits, bearer-token authentication, and
-//! read-only defaults (`allow_edits: false`).
+//! read-only defaults (`allow_edits: false`). `open_pr` and `merge_pr` ship finished work
+//! (see pull_request.rs).
 
 use crate::{
     agy_cli::{self, AgyMapper},
     cli::{self, CliOut, CliProcess},
     codex_cli::{self, CodexMapper},
+    pull_request,
     settings::Settings,
 };
 use serde::Serialize;
@@ -75,6 +77,10 @@ pub trait AgentDelegate: Send + Sync + 'static {
     /// so its calls cannot carry a per-process depth.
     fn delegated_agy_running(&self) -> bool {
         false
+    }
+    /// Whether agents should open pull requests by themselves.
+    fn auto_pr(&self) -> bool {
+        true
     }
 }
 
@@ -192,6 +198,10 @@ impl AgentDelegate for CliAgentDelegate {
             });
         }
         agents
+    }
+
+    fn auto_pr(&self) -> bool {
+        (self.settings_fn)().auto_pr
     }
 
     fn delegated_agy_running(&self) -> bool {
@@ -397,6 +407,7 @@ async fn run_codex_once(bin: &Path, req: &DelegateRequest) -> Result<String, Str
         images: &[],
         mcp_url: None,
         mcp_headers: &[],
+        guidelines: None,
     });
     let proc = CliProcess::spawn(bin, &args, &req.cwd)?;
     let mut mapper = CodexMapper::new(&req.cwd, "mcp");
@@ -619,6 +630,15 @@ pub fn unregister_agy_mcp_at(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Adds the `cwd` argument that Antigravity must send (its config is shared by all folders).
+fn with_cwd(mut properties: Value) -> Value {
+    properties["cwd"] = json!({
+        "type": "string",
+        "description": "Absolute path of the project folder. Defaults to the caller's workspace; Antigravity must send it."
+    });
+    properties
+}
+
 fn tool_definitions(local: bool) -> Value {
     let (names, local_name, local_help) = if local {
         (
@@ -672,6 +692,25 @@ fn tool_definitions(local: bool) -> Value {
                     }
                 },
                 "required": ["agent", "prompt"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": pull_request::OPEN_PR,
+            "description": pull_request::open_pr_description(),
+            "inputSchema": {
+                "type": "object",
+                "properties": with_cwd(pull_request::open_pr_properties()),
+                "required": ["title", "body", "files"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": pull_request::MERGE_PR,
+            "description": pull_request::merge_pr_description(),
+            "inputSchema": {
+                "type": "object",
+                "properties": with_cwd(pull_request::merge_pr_properties()),
                 "additionalProperties": false
             }
         }
@@ -817,21 +856,22 @@ async fn handle_connection(stream: TcpStream, bridge: Arc<McpBridge>) -> Result<
     let (response, session_id) = match rpc_method {
         "initialize" => {
             let sid = uuid::Uuid::new_v4().simple().to_string();
-            (
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "result": {
-                        "protocolVersion": "2025-03-26",
-                        "capabilities": { "tools": {} },
-                        "serverInfo": {
-                            "name": "levity",
-                            "version": env!("CARGO_PKG_VERSION")
-                        }
+            let mut reply = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "levity",
+                        "version": env!("CARGO_PKG_VERSION")
                     }
-                }),
-                Some(sid),
-            )
+                }
+            });
+            if bridge.delegate.auto_pr() {
+                reply["result"]["instructions"] = pull_request::MCP_INSTRUCTIONS.into();
+            }
+            (reply, Some(sid))
         }
         "ping" => (json!({ "jsonrpc": "2.0", "id": id, "result": {} }), None),
         "tools/list" => (
@@ -993,6 +1033,28 @@ async fn dispatch_tool(
                 Err(err) => tool_error(err),
             }
         }
+        pull_request::OPEN_PR | pull_request::MERGE_PR => {
+            // The agent that delegated the work ships it.
+            let nested = headers.get("x-levity-depth").is_some_and(|d| d != "0")
+                || (headers.get("x-levity-caller").map(String::as_str) == Some("agy")
+                    && bridge.delegate.delegated_agy_running());
+            if nested {
+                return tool_error(format!(
+                    "A delegated agent cannot use {name}. Report your changes; the agent that asked you will ship them."
+                ));
+            }
+            let result = match requested_cwd(args, headers) {
+                Ok(cwd) => pull_request::call(name, args, &cwd).await,
+                Err(message) => Err(message),
+            };
+            match result {
+                Ok(text) => json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "isError": false
+                }),
+                Err(err) => tool_error(err),
+            }
+        }
         other => tool_error(format!("Unknown tool: {other}")),
     }
 }
@@ -1018,7 +1080,7 @@ fn requested_cwd(args: &Value, headers: &HashMap<String, String>) -> Result<Path
         (Some(arg), None) if arg.is_absolute() => arg,
         (None, Some(header)) => header,
         _ => {
-            return Err("No working directory: your client did not send one. Call ask_agent again with the `cwd` argument set to the absolute path of the project directory.".into());
+            return Err("No working directory: your client did not send one. Call the tool again with the `cwd` argument set to the absolute path of the project directory.".into());
         }
     };
     if !cwd.is_dir() {
@@ -1146,7 +1208,14 @@ mod tests {
         let init_json: Value = init.json().await.unwrap();
         assert_eq!(init_json["result"]["serverInfo"]["name"], "levity");
 
-        // tools/list advertises list_agents and ask_agent.
+        assert!(
+            init_json["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("open_pr")
+        );
+
+        // tools/list advertises the agent bridge and the pull request tools.
         let list: Value = client
             .post(bridge.url())
             .header("Authorization", format!("Bearer {}", bridge.token()))
@@ -1163,7 +1232,10 @@ mod tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(names, vec!["list_agents", "ask_agent"]);
+        assert_eq!(
+            names,
+            vec!["list_agents", "ask_agent", "open_pr", "merge_pr"]
+        );
 
         // tools/call ask_agent defaults to allow_edits=false and passes caller headers.
         let call: Value = client
@@ -1234,6 +1306,27 @@ mod tests {
                 .unwrap()
                 .contains("depth")
         );
+
+        // A delegated agent leaves shipping to its caller.
+        let nested: Value = client
+            .post(bridge.url())
+            .header("Authorization", format!("Bearer {}", bridge.token()))
+            .header("X-Levity-Cwd", dir.path().to_string_lossy().as_ref())
+            .header("X-Levity-Depth", "1")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "open_pr", "arguments": { "title": "x", "body": "", "files": [] } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(nested["result"]["isError"], true);
+        assert!(nested.to_string().contains("delegated agent"));
 
         bridge.shutdown();
     }

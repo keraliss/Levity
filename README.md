@@ -27,6 +27,10 @@ Agents that Claude starts are listed above the message box with their current ac
 
 The app starts on the welcome screen with your recent projects; opening one restores its tabs and conversations. File changes are picked up by a watcher, with a slow poll as a fallback while the window is visible.
 
+### Finished work becomes a pull request
+
+In a Git project, every agent (Claude, Codex, Antigravity/Gemini and Local) opens a pull request when it finishes substantial work: Levity makes the branch, commits only the files of that work, pushes, and gives you the link. Merge it on GitHub, or tell the agent to merge it. Work is never pushed to a repository you cannot write to. Needs the GitHub CLI (`gh auth login`). Turn it off under the gear → **Models & agents** → **Finished work**.
+
 ### Go to Definition
 
 In a source file, hold ⌘ or Ctrl and click a symbol, or put the cursor on it and press F12 (Fn+F12 on some Mac keyboards). The toolbar also has a **Go to definition** button. When several declarations match, choose one by file and line. Use the back arrow or Ctrl+Minus on macOS to return to the reference. On other platforms use Alt+Left.

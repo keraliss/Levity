@@ -38,6 +38,7 @@ type Settings = {
   claudePermissionMode: string; // passed to `claude --permission-mode`; default "auto"
   codexApproval: string;     // passed to `codex --ask-for-approval`; default "never"
   codexSandbox: string;      // passed to `codex --sandbox`; default "workspace-write"
+  autoPr: boolean;           // agents open a pull request for finished work; default true (see v9)
 };
 ```
 
@@ -389,3 +390,39 @@ from background agents between turns. `chat_approve` takes:
 ### Stopping
 `chat_stop` interrupts the turn and every background agent; `chat_stop_task` stops one. Closing a
 chat or quitting ends the CLI process group, so no agent is left running.
+
+## v9: finished work becomes a pull request
+
+With `Settings.autoPr` on, every agent in a git project gets the guidelines in
+`src-tauri/src/pull_request.rs`: when it finishes substantial work it calls `open_pr`, unasked. Small
+edits, questions and unfinished work are left alone.
+
+| Agent | How it gets the guidelines |
+|---|---|
+| Claude | `--append-system-prompt` |
+| Codex | `-c developer_instructions=…` |
+| Antigravity | in front of the first message of a conversation |
+| Local | system prompt |
+
+The MCP bridge also sends a short version as server `instructions`, for conversations that were
+started earlier. **Open in terminal** passes the same options to Claude and Codex.
+
+### Tools
+Levity runs git and `gh` itself, because agents may not be able to: the Codex sandbox blocks writes
+to `.git`. The tools are on the MCP bridge and in the Local agent.
+
+- `open_pr { title, body, files, branch?, new_branch?, cwd? }` commits exactly `files`. The commit message is the title; the body goes into the pull request. On the
+  default branch, or when the pull request of the current branch is merged or closed, it starts a new
+  branch. Otherwise it adds to the open pull request. It pushes to `origin` and opens the pull request
+  there; for a fork that is the fork, never its parent.
+- `merge_pr { number?, ignore_checks?, cwd? }` merges when the user asks. It refuses drafts, conflicts
+  and failing or running checks, then brings the folder back to the main branch if it is clean.
+
+### Limits
+- Without push access, without `origin`, or offline, the work is committed on a local branch and the
+  agent says so.
+- In a repository the user does not administer, the pull request is a draft.
+- Files that hold secrets by name (`.env`, private keys, macaroons) and added lines that look like a
+  token or private key are refused.
+- Delegated agents (`ask_agent`) cannot use these tools; the agent that asked them ships the work.
+- If a turn still leaves 3 or more changed files uncommitted, the chat shows a reminder.

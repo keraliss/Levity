@@ -48,6 +48,7 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
         agyPath: "",
         agyAutoApprove: true,
         agyDefaultModel: "",
+        autoPr: true,
       };
       const GB = 1024 ** 3;
       const localModels = [

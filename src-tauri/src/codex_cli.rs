@@ -33,6 +33,42 @@ pub struct ExecOptions<'a> {
     pub mcp_url: Option<&'a str>,
     /// Optional HTTP headers for the Levity MCP bridge.
     pub mcp_headers: &'a [(String, String)],
+    /// Levity's guidelines for the agent.
+    pub guidelines: Option<&'a str>,
+}
+
+/// Levity's guidelines as `codex` options.
+pub fn guideline_args(text: &str) -> [String; 2] {
+    [
+        "-c".into(),
+        format!("developer_instructions={}", toml_string(text)),
+    ]
+}
+
+/// Options that connect `codex` to the Levity MCP bridge.
+pub fn bridge_args(url: &str, headers: &[(String, String)], sandbox: &str) -> Vec<String> {
+    let mut options = vec![
+        format!("url={}", toml_string(url.trim())),
+        // Codex must not give up before the bridge's own longest delegate timeout does.
+        format!("tool_timeout_sec={}", crate::mcp::MAX_TIMEOUT_SECS + 60),
+    ];
+    // `codex exec` cannot ask, so it refuses every tool that is not approved up front.
+    if sandbox != "read-only" {
+        for tool in [crate::pull_request::OPEN_PR, crate::pull_request::MERGE_PR] {
+            options.push(format!("tools.{tool}.approval_mode=\"approve\""));
+        }
+    }
+    if !headers.is_empty() {
+        let pairs: Vec<String> = headers
+            .iter()
+            .map(|(k, v)| format!("{}={}", toml_string(k), toml_string(v)))
+            .collect();
+        options.push(format!("http_headers={{{}}}", pairs.join(",")));
+    }
+    options
+        .into_iter()
+        .flat_map(|o| ["-c".into(), format!("mcp_servers.levity.{o}")])
+        .collect()
 }
 
 /// Arguments for one `codex exec` turn; the prompt is written to stdin.
@@ -71,29 +107,10 @@ pub fn args(o: &ExecOptions) -> Vec<String> {
         ]);
     }
     if let Some(url) = o.mcp_url.filter(|u| !u.trim().is_empty()) {
-        args.extend([
-            "-c".into(),
-            format!("mcp_servers.levity.url={}", toml_string(url.trim())),
-        ]);
-        // Codex must not give up before the bridge's own longest delegate timeout does.
-        args.extend([
-            "-c".into(),
-            format!(
-                "mcp_servers.levity.tool_timeout_sec={}",
-                crate::mcp::MAX_TIMEOUT_SECS + 60
-            ),
-        ]);
-        if !o.mcp_headers.is_empty() {
-            let pairs: Vec<String> = o
-                .mcp_headers
-                .iter()
-                .map(|(k, v)| format!("{}={}", toml_string(k), toml_string(v)))
-                .collect();
-            args.extend([
-                "-c".into(),
-                format!("mcp_servers.levity.http_headers={{{}}}", pairs.join(",")),
-            ]);
-        }
+        args.extend(bridge_args(url, o.mcp_headers, sandbox));
+    }
+    if let Some(text) = o.guidelines {
+        args.extend(guideline_args(text));
     }
     for image in o.images {
         args.extend(["-i".into(), image.to_string_lossy().into_owned()]);
@@ -792,6 +809,7 @@ mod tests {
             images: &images,
             mcp_url: None,
             mcp_headers: &[],
+            guidelines: None,
         })
         .join(" ");
         assert_eq!(
@@ -807,6 +825,7 @@ mod tests {
             images: &[],
             mcp_url: None,
             mcp_headers: &[],
+            guidelines: None,
         })
         .join(" ");
         assert_eq!(
@@ -826,6 +845,7 @@ mod tests {
             images: &[],
             mcp_url: Some("http://127.0.0.1:4567/mcp"),
             mcp_headers: &headers,
+            guidelines: None,
         })
         .join(" ");
         assert!(
@@ -842,6 +862,27 @@ mod tests {
             ),
             "{with_mcp}"
         );
+        // A read-only tab may not publish anything.
+        assert!(!with_mcp.contains("approval_mode"), "{with_mcp}");
+        let writes = args(&ExecOptions {
+            thread: None,
+            sandbox: "",
+            approval: "never",
+            model: "",
+            effort: "",
+            images: &[],
+            mcp_url: Some("http://127.0.0.1:4567/mcp"),
+            mcp_headers: &[],
+            guidelines: Some("Line \"one\"\ntwo"),
+        })
+        .join(" ");
+        for part in [
+            "-c mcp_servers.levity.tools.open_pr.approval_mode=\"approve\"",
+            "-c mcp_servers.levity.tools.merge_pr.approval_mode=\"approve\"",
+            r#"-c developer_instructions="Line \"one\"\ntwo""#,
+        ] {
+            assert!(writes.contains(part), "{writes}");
+        }
     }
 
     #[test]
@@ -906,10 +947,7 @@ mod tests {
     #[test]
     fn parses_codex_config_default_and_rate_limits() {
         let toml = "# comment\nmodel = \"gpt-5.4\" # inline\n[profiles.fast]\nmodel = \"other\"\n";
-        assert_eq!(
-            parse_config_default_model(toml).as_deref(),
-            Some("gpt-5.4")
-        );
+        assert_eq!(parse_config_default_model(toml).as_deref(), Some("gpt-5.4"));
         let (windows, plan) = parse_rate_limits(&json!({
             "rateLimits": {
                 "planType": "plus",

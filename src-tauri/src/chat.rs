@@ -5,6 +5,7 @@ use crate::claude_cli::{self, ClaudeMapper};
 use crate::cli::{AgentUsage, CliModel, CliOut, CliProcess, TaskInfo, TaskStatus};
 use crate::codex_cli::{self, CodexMapper};
 use crate::providers::{self, Chunk, Image, Message, RequestOptions, ThinkSplitter, ToolCall};
+use crate::pull_request;
 use crate::runtime::{self, LlamaRuntime, RuntimeConfig};
 use crate::settings::{Approval, Provider, ProviderKind, Settings};
 use crate::tools::{self, ToolContext};
@@ -732,6 +733,13 @@ impl Turn {
             }
         }
     }
+    /// Levity's rules for the agent, where they apply: a git project, with the bridge running.
+    fn guidelines(&self) -> Option<&'static str> {
+        if !self.has_folder || self.mcp.is_none() {
+            return None;
+        }
+        pull_request::guidelines(&self.settings, &self.cwd)
+    }
     fn notice(&self, level: Level, text: String) {
         self.data().items.push(ChatItem::Notice {
             level,
@@ -1379,6 +1387,10 @@ impl ChatManager {
             begin_turn(&turn, &text, &images, &path);
             let agent = turn.data().config.agent;
             probe_network(&turn, agent);
+            let before = match turn.guidelines() {
+                Some(_) => pull_request::snapshot(turn.cwd.clone()).await,
+                None => None,
+            };
             let outcome = match agent {
                 Agent::Local => tokio::select! {
                     result = run_turn(&turn, &path) => result.map_err(Some),
@@ -1389,6 +1401,12 @@ impl ChatManager {
                 Agent::Codex => codex_turn(&turn, &text, &images, &cancel).await,
                 Agent::Agy => agy_turn(&turn, &text, &images, &cancel).await,
             };
+            if let (Ok(()), Some(before)) = (&outcome, before)
+                && let Some(after) = pull_request::snapshot(turn.cwd.clone()).await
+                && let Some(text) = pull_request::reminder(&before, &after)
+            {
+                turn.notice(Level::Info, text);
+            }
             // Set before the turn is released, so the next message can always cancel it.
             let idle = CancellationToken::new();
             *lock(&turn.session.idle) = idle.clone();
@@ -1979,13 +1997,19 @@ async fn run_turn(turn: &Turn, path: &Path) -> Result<(), String> {
                 model
             }
         };
-        let system = system_prompt(
+        let mut system = system_prompt(
             config.tools,
             &turn.cwd,
             turn.has_folder,
             &turn.settings.system_prompt,
             &model,
         );
+        if config.tools
+            && let Some(rules) = turn.guidelines()
+        {
+            system.push_str("\n\n");
+            system.push_str(rules);
+        }
         let specs = if config.tools {
             tools::specs_with_bridge(turn.mcp.is_some())
         } else {
@@ -2879,6 +2903,7 @@ async fn claude_turn(
             &effort,
             resume.as_deref(),
             mcp_cfg.as_deref(),
+            turn.guidelines(),
         );
         let mut proc = CliProcess::spawn(&binary, &args, &turn.cwd).map_err(Some)?;
         proc.write_line(&claude_cli::initialize("levity-init"))
@@ -3254,6 +3279,7 @@ async fn codex_turn(
         images: &files.1,
         mcp_url: turn.mcp.as_ref().map(|b| b.url()),
         mcp_headers: &mcp_headers,
+        guidelines: turn.guidelines(),
     });
     let mut proc = CliProcess::spawn(&binary, &args, &turn.cwd).map_err(Some)?;
     if let Some(mut stdin) = proc.stdin.take() {
@@ -3395,8 +3421,17 @@ async fn agy_turn(
         "auto" | "bypassPermissions" | "acceptEdits" => true,
         _ => turn.settings.agy_auto_approve,
     };
+    // `agy` takes no system prompt, so a new conversation starts with the guidelines. A slash
+    // command must stay first in the message.
+    let prompt = match turn.guidelines() {
+        Some(rules) if conversation.is_none() && !text.trim_start().starts_with('/') => format!(
+            "<levity_guidelines>\n{rules}\n- Always pass `cwd`: {}\n</levity_guidelines>\n\n{text}",
+            turn.cwd.display()
+        ),
+        _ => text.to_owned(),
+    };
     let args = agy_cli::args(&agy_cli::AgyOptions {
-        prompt: text,
+        prompt: &prompt,
         conversation: conversation.as_deref(),
         model: &config.model,
         auto_approve,
@@ -5555,6 +5590,108 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
 
     /// The two things this chat must never lose, against the installed `claude` (uses a little
     /// subscription quota): `cargo test real_claude -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn real_claude_ships_finished_work() {
+        real_agent_ships(Agent::Claude, "haiku").await;
+    }
+    #[tokio::test]
+    #[ignore]
+    async fn real_codex_ships_finished_work() {
+        real_agent_ships(Agent::Codex, "").await;
+    }
+    /// `agy` has one MCP config for all its sessions, which an open Levity uses too. So this needs
+    /// `LEVITY_TEST_AGY` (a script that runs `agy` with another `HOME`) and
+    /// `LEVITY_TEST_AGY_CONFIG` (the `mcp_config.json` in there).
+    #[tokio::test]
+    #[ignore]
+    async fn real_agy_ships_finished_work() {
+        real_agent_ships(Agent::Agy, "").await;
+    }
+
+    /// Gives an agent a small feature to build, without a word about git. The repository has no
+    /// remote, so nothing can be published: the work must end as a commit on a new branch.
+    async fn real_agent_ships(agent: Agent, model: &str) {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "T"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("calc.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "first"]);
+        std::fs::write(dir.join("notes.txt"), "written by the user before\n").unwrap();
+
+        let manager = ChatManager::new(data.path());
+        let delegate = crate::mcp::CliAgentDelegate::new(Arc::new(Settings::default), None);
+        let bridge = crate::mcp::McpBridge::start(Arc::new(delegate))
+            .await
+            .unwrap();
+        if agent == Agent::Agy {
+            let given = |key| PathBuf::from(std::env::var_os(key).expect(key));
+            bridge
+                .sync_agy_config_at(&given("LEVITY_TEST_AGY_CONFIG"))
+                .unwrap();
+            lock(&manager.cli_overrides).insert("agy".into(), given("LEVITY_TEST_AGY"));
+        }
+        manager.set_mcp_bridge(bridge.clone());
+        let config = ChatConfig {
+            agent,
+            model: model.into(),
+            ..Default::default()
+        };
+        let id = manager.start(config, None).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        manager
+            .send(
+                &id,
+                "Add subtract, multiply and divide to calc.py (divide raises ValueError on zero) and unit tests for all four functions in test_calc.py.".into(),
+                Vec::new(),
+                Some(dir.clone()),
+                Arc::new(Collect(tx)),
+            )
+            .unwrap();
+        let mut events = Vec::new();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(240), async {
+            while let Some(event) = rx.recv().await {
+                let done = matches!(event, ChatEvent::TurnEnd { .. });
+                events.push(event);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await;
+        bridge.shutdown();
+        for event in &events {
+            if let ChatEvent::ToolCall { summary, .. } = event {
+                println!("tool: {summary}");
+            }
+            if let ChatEvent::Notice { text, .. } = event {
+                println!("notice: {text}");
+            }
+        }
+        println!("{}", said(&events));
+        assert!(ended.is_ok(), "timed out");
+        println!("{}", git(&["log", "--stat", "--format=%D%n%B"]));
+        assert_ne!(git(&["branch", "--show-current"]), "main");
+        assert_eq!(git(&["log", "-1", "--format=%s", "main"]), "first");
+        let files = git(&["show", "--name-only", "--format=", "HEAD"]);
+        assert!(files.contains("calc.py") && files.contains("test_calc.py"));
+        assert!(git(&["status", "--porcelain"]).contains("?? notes.txt"));
+    }
+
     #[tokio::test]
     #[ignore]
     async fn real_claude_question_and_background_agent() {

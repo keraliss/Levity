@@ -80,6 +80,8 @@ pub struct Settings {
     pub agy_auto_approve: bool,
     /// Default model for new Antigravity tabs; `""` = the CLI's default.
     pub agy_default_model: String,
+    /// Tell agents to open a pull request when they finish substantial work.
+    pub auto_pr: bool,
     /// Folders searched recursively for GGUF files (`~` allowed).
     pub model_dirs: Vec<String>,
     /// `""` = auto-discover `llama-server`.
@@ -159,6 +161,7 @@ impl Default for Settings {
             agy_path: String::new(),
             agy_auto_approve: true,
             agy_default_model: String::new(),
+            auto_pr: true,
             model_dirs: [
                 "~/models",
                 "~/.cache/huggingface/hub",
