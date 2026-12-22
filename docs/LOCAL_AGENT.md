@@ -38,7 +38,6 @@ type Settings = {
   claudePermissionMode: string; // passed to `claude --permission-mode`; default "auto"
   codexApproval: string;     // passed to `codex --ask-for-approval`; default "never"
   codexSandbox: string;      // passed to `codex --sandbox`; default "workspace-write"
-  autoPr: boolean;           // agents open a pull request for finished work; default true (see v9)
 };
 ```
 
@@ -393,9 +392,15 @@ chat or quitting ends the CLI process group, so no agent is left running.
 
 ## v9: finished work becomes a pull request
 
-With `Settings.autoPr` on, every agent in a git project gets the guidelines in
-`src-tauri/src/pull_request.rs`: when it finishes substantial work it calls `open_pr`, unasked. Small
-edits, questions and unfinished work are left alone.
+Off by default. The user switches it on per project with **Open PRs automatically** below the commit
+box (`auto_pr_get { projectPath? }` → `boolean`, `auto_pr_set { projectPath?, on }` → `boolean`). The
+switch is `levity.autoPr` in the repository's own git config: it stays on this machine and is never
+committed. While it is off, `open_pr` and `merge_pr` refuse to do anything, and agents are told to
+leave their work uncommitted.
+
+Where it is on, every agent gets the guidelines in `src-tauri/src/pull_request.rs`: when a whole piece
+of work is done it calls `open_pr`, unasked, with a title and description in the given form. If the
+switch changes during a conversation, the next message tells the agent.
 
 | Agent | How it gets the guidelines |
 |---|---|
@@ -404,8 +409,7 @@ edits, questions and unfinished work are left alone.
 | Antigravity | in front of the first message of a conversation |
 | Local | system prompt |
 
-The MCP bridge also sends a short version as server `instructions`, for conversations that were
-started earlier. **Open in terminal** passes the same options to Claude and Codex.
+Conversations that started before this get them in front of the next message. **Open in terminal** passes the same options to Claude and Codex.
 
 ### Tools
 Levity runs git and `gh` itself, because agents may not be able to: the Codex sandbox blocks writes
@@ -422,6 +426,9 @@ to `.git`. The tools are on the MCP bridge and in the Local agent.
 - Without push access, without `origin`, or offline, the work is committed on a local branch and the
   agent says so.
 - In a repository the user does not administer, the pull request is a draft.
+- With 5 open pull requests of the user in the repository, new work is only committed locally.
+- Titles over 72 characters, empty or very long descriptions, and lines or commits that credit an AI
+  tool are refused or removed.
 - Files that hold secrets by name (`.env`, private keys, macaroons) and added lines that look like a
   token or private key are refused.
 - Delegated agents (`ask_agent`) cannot use these tools; the agent that asked them ships the work.

@@ -48,7 +48,6 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
         agyPath: "",
         agyAutoApprove: true,
         agyDefaultModel: "",
-        autoPr: true,
       };
       const GB = 1024 ** 3;
       const localModels = [
@@ -611,6 +610,10 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
             }${w.__test.untracked ? "?? new.ts\0" : ""}`;
           }
           if (command === "git_remote_info") return w.__test.remoteInfo;
+          if (command === "auto_pr_get")
+            return (w.__test.autoPr ??= {})[args.projectPath] ?? false;
+          if (command === "auto_pr_set")
+            return ((w.__test.autoPr ??= {})[args.projectPath] = args.on);
           if (command === "gh_status") return w.__test.ghStatus;
           if (command === "git_publish_github") {
             const url = `https://github.com/${w.__test.ghStatus?.user ?? "user"}/${args.name}`;

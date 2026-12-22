@@ -140,3 +140,25 @@ test("links an existing remote URL from the publish modal", async ({ page }) => 
     page.getByRole("button", { name: "Push", exact: true }),
   ).toBeVisible();
 });
+
+test("automatic pull requests are off until switched on per project", async ({
+  page,
+}) => {
+  await mockDesktop(page);
+  await page.goto("/");
+  const toggle = page.getByRole("switch", { name: /Open PRs automatically/ });
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
+  await expect(toggle).toContainText("Off");
+  expect(await calls(page, "auto_pr_set")).toHaveLength(0);
+
+  await toggle.click();
+  await expect(toggle).toHaveAttribute("aria-checked", "true");
+  expect(await calls(page, "auto_pr_set")).toEqual([
+    {
+      command: "auto_pr_set",
+      args: { projectPath: "/tmp/sample", on: true },
+    },
+  ]);
+  await toggle.click();
+  await expect(toggle).toContainText("Off");
+});

@@ -78,10 +78,6 @@ pub trait AgentDelegate: Send + Sync + 'static {
     fn delegated_agy_running(&self) -> bool {
         false
     }
-    /// Whether agents should open pull requests by themselves.
-    fn auto_pr(&self) -> bool {
-        true
-    }
 }
 
 /// Counts one unit of running work until dropped (also when a future is cancelled).
@@ -198,10 +194,6 @@ impl AgentDelegate for CliAgentDelegate {
             });
         }
         agents
-    }
-
-    fn auto_pr(&self) -> bool {
-        (self.settings_fn)().auto_pr
     }
 
     fn delegated_agy_running(&self) -> bool {
@@ -856,21 +848,19 @@ async fn handle_connection(stream: TcpStream, bridge: Arc<McpBridge>) -> Result<
     let (response, session_id) = match rpc_method {
         "initialize" => {
             let sid = uuid::Uuid::new_v4().simple().to_string();
-            let mut reply = json!({
+            let reply = json!({
                 "jsonrpc": "2.0",
                 "id": id,
                 "result": {
                     "protocolVersion": "2025-03-26",
                     "capabilities": { "tools": {} },
+                    "instructions": pull_request::MCP_INSTRUCTIONS,
                     "serverInfo": {
                         "name": "levity",
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 }
             });
-            if bridge.delegate.auto_pr() {
-                reply["result"]["instructions"] = pull_request::MCP_INSTRUCTIONS.into();
-            }
             (reply, Some(sid))
         }
         "ping" => (json!({ "jsonrpc": "2.0", "id": id, "result": {} }), None),

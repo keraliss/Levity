@@ -29,7 +29,7 @@ The app starts on the welcome screen with your recent projects; opening one rest
 
 ### Finished work becomes a pull request
 
-In a Git project, every agent (Claude, Codex, Antigravity/Gemini and Local) opens a pull request when it finishes substantial work: Levity makes the branch, commits only the files of that work, pushes, and gives you the link. Merge it on GitHub, or tell the agent to merge it. Work is never pushed to a repository you cannot write to. Needs the GitHub CLI (`gh auth login`). Turn it off under the gear → **Models & agents** → **Finished work**.
+Switch on **Open PRs automatically** below the commit box and every agent in that project (Claude, Codex, Antigravity/Gemini and Local) opens a pull request when it finishes a whole piece of work: Levity makes the branch, commits only the files of that work, pushes, and gives you the link. Merge it on GitHub, or tell the agent to merge it. It is off by default and set per project; while it is off, these tools refuse to commit, push or merge anything. Needs the GitHub CLI (`gh auth login`).
 
 ### Go to Definition
 

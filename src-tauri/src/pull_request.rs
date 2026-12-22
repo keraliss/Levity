@@ -4,7 +4,6 @@
 //! leaving it to each agent. That way it works the same for every agent, including Codex, whose
 //! sandbox allows neither writes to `.git` nor network access.
 
-use crate::settings::Settings;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -16,33 +15,55 @@ use std::{
 pub const OPEN_PR: &str = "open_pr";
 pub const MERGE_PR: &str = "merge_pr";
 
-/// The workflow every agent in Levity follows (system prompt, or prompt prefix for `agy`).
+/// The workflow of every agent in a project where the user switched on automatic pull requests.
 pub const GUIDELINES: &str = "# Levity guidelines: finished work becomes a pull request
 
-The user often forgets to commit, so shipping finished work is your job. This applies in every git repository, without being asked:
-- When you finish a substantial change (a feature, a fix, a refactor, or small edits from this conversation that add up to one), check that it works, then call the `open_pr` tool of the `levity` MCP server. Levity creates the branch, commits, pushes and opens the pull request. Do not run git commit, git push or gh for this yourself.
-- Do not open one for questions, plans, reviews, experiments, tiny edits, or work that is unfinished or failing.
-- `files` must list exactly the files that belong to this work. If other uncommitted changes were there before you started, leave them out and tell the user about them.
-- Follow-up work on the same topic: call `open_pr` again; it adds a commit to the open pull request. Unrelated work: pass `new_branch: true`.
-- Write a specific title, and a body that says what changed, why, and how you checked it. Use plain text in the title, without quotes or backticks, and add no co-author or generated-by lines.
-- End your reply with the pull request link. Call `merge_pr` only when the user explicitly asks you to merge.
-- If the user or the project's own instructions say otherwise, follow those.";
+Automatic pull requests are ON for this project. The user often forgets to commit, so shipping finished work is your job, without being asked.
 
-/// The same in brief, for MCP clients that read server instructions.
-pub const MCP_INSTRUCTIONS: &str = "When you finish a substantial change in a git repository, call `open_pr` without being asked: Levity branches, commits, pushes and opens the pull request, so do not use git or gh for that. List only the files that belong to the work, and give the user the link. Skip it for questions, plans, tiny edits and unfinished work. Call `merge_pr` only when the user explicitly asks to merge.";
+When:
+- Open one when a whole piece of work is done: a feature, a fix or a refactor that you have run or tested. One pull request per topic, not one per message or per file.
+- Not for questions, plans, reviews, experiments, tiny edits, or work that is unfinished or failing. If you are unsure whether it is done, do not open one; ask.
+- Follow-up work on the same topic goes into the open pull request: call `open_pr` again. Unrelated work: pass `new_branch: true`.
+- Keep it small enough to review: aim below 200 changed lines, and above 400 split it or say in the description why not. Keep refactoring apart from behavior changes.
+
+How:
+- Call the `open_pr` tool of the `levity` MCP server. Levity creates the branch, commits, pushes and opens the pull request; do not run git commit, git push or gh for this.
+- `files` lists exactly the files of this work. Leave out changes that were there before you started, and tell the user about them.
+- End your reply with the link. Call `merge_pr` only when the user explicitly asks you to merge.
+
+Title (also the commit message):
+- Follow the style of the recent subjects in `git log` (`fix: …`, `wallet: …` or plain). Imperative, at most 72 characters, no period at the end, no quotes, backticks, $ or !.
+- Name the behavior that changes: `Reject duplicate proofs before a swap`, never `Update code` or `Fix bug`.
+
+Description:
+- If the repository has a pull request template, fill it in. Otherwise, in this order: the problem and why it matters (1-3 sentences); what behaves differently now; risks or where to look first, if any; `Verified:` with the commands you really ran and their results, and what you did not test.
+- At most about 200 words, in plain language. No list of files, no retelling of the diff, no story of how you worked, no filler such as comprehensive or robust, no empty headings.
+- Claim only what the change or a command you ran shows.
+
+Never credit or mention an AI tool in a title, description, commit or branch name: no Co-Authored-By, Signed-off-by or Generated with lines. If the project's contribution rules restrict AI-written changes or require disclosing them, do not open a pull request; tell the user what the rules say.
+
+If the user or the project's own instructions say otherwise, follow those.";
+
+/// The rules for a project where automatic pull requests are off, which is the default.
+pub const OFF_GUIDELINES: &str = "# Levity guidelines: automatic pull requests are OFF for this project
+
+The user decides when anything leaves this machine. Leave finished work uncommitted in the working tree. Do not commit, push, open or merge a pull request, with any tool or command, unless the user explicitly asks for it in this conversation. The `open_pr` and `merge_pr` tools refuse to work here; do not work around that.";
+
+/// For MCP clients that read server instructions. It cannot know the project, so it says both.
+pub const MCP_INSTRUCTIONS: &str = "`open_pr` ships finished work, but only in projects where the user switched on Open PRs automatically in Levity. Where it is off (the default) it refuses: then leave the work uncommitted, and do not commit, push or open a pull request with git or gh unless the user explicitly asks. Call `merge_pr` only when the user explicitly asks to merge.";
 
 pub fn open_pr_description() -> &'static str {
-    "Ship finished work: creates a branch when needed, commits the listed files, pushes, and opens a pull request (or adds to the open one of the current branch). Call it without being asked whenever you finish a substantial change; not for questions, plans, tiny edits or unfinished work."
+    "Ship finished work, in projects where the user switched on automatic pull requests (it refuses elsewhere): creates a branch when needed, commits the listed files, pushes, and opens a pull request or adds to the open one of the current branch. Not for questions, plans, tiny edits or unfinished work."
 }
 
 pub fn merge_pr_description() -> &'static str {
-    "Merge a pull request on GitHub. Only when the user explicitly asked to merge."
+    "Merge a pull request on GitHub, in projects where the user switched on automatic pull requests. Only when the user explicitly asked to merge."
 }
 
 pub fn open_pr_properties() -> Value {
     json!({
-        "title": {"type": "string", "description": "Specific one-line summary; also the commit subject."},
-        "body": {"type": "string", "description": "What changed, why, and how it was checked (Markdown)."},
+        "title": {"type": "string", "description": "Imperative summary in the style of the recent git log, at most 72 characters, plain text; also the commit message."},
+        "body": {"type": "string", "description": "Why the change is needed, what behaves differently, and Verified: what you ran. At most about 200 words. No file list, no AI credits."},
         "files": {
             "type": "array",
             "items": {"type": "string"},
@@ -79,6 +100,12 @@ pub struct MergeRequest {
 
 /// Runs `open_pr` or `merge_pr` in `dir` with the arguments of a tool call.
 pub async fn call(name: &str, args: &Value, dir: &Path) -> Result<String, String> {
+    // The one gate for every agent. It looks at the folder the call is about, so an agent cannot
+    // reach into another project either.
+    let project = dir.to_owned();
+    if !crate::blocking(move || Ok(enabled(&project))).await? {
+        return Err("Refused: automatic pull requests are off for this project, so nothing was committed, pushed or merged. Leave the work uncommitted and do not use git or gh instead. The user can switch on Open PRs automatically below the commit box in Levity.".into());
+    }
     let gh = crate::cli::discover("gh").ok();
     let bad = |e: serde_json::Error| format!("Invalid arguments for {name}: {e}");
     match name {
@@ -180,6 +207,17 @@ impl<'a> GitHub<'a> {
         let mut all = vec!["pr", args[0], "--repo", &self.repo.name_with_owner];
         all.extend(&args[1..]);
         crate::slow_in(self.gh, self.dir.to_owned(), &all).await
+    }
+
+    async fn my_open_prs(&self) -> Result<usize, String> {
+        let out = self
+            .pr(&[
+                "list", "--author", "@me", "--state", "open", "--json", "number",
+            ])
+            .await?;
+        let prs: Vec<Value> =
+            serde_json::from_str(&out).map_err(|e| format!("Unexpected reply from gh: {e}"))?;
+        Ok(prs.len())
     }
 
     /// Pull requests from `branch`, newest first, without those of forks that share its name.
@@ -295,6 +333,51 @@ fn find_secret(diff: &str) -> Option<&'static str> {
         })
 }
 
+/// Whether a line only credits an AI tool, like `Co-Authored-By: Claude <…>`. Credits for people
+/// and ordinary sentences about these tools stay.
+fn is_ai_credit(line: &str) -> bool {
+    const CREDITS: [&str; 10] = [
+        "co-authored-by",
+        "co-developed-by",
+        "signed-off-by",
+        "assisted-by",
+        "generated-by",
+        "generated with",
+        "generated by",
+        "created with",
+        "created by",
+        "written by",
+    ];
+    const TOOLS: [&str; 13] = [
+        "claude",
+        "anthropic",
+        "codex",
+        "openai",
+        "chatgpt",
+        "gemini",
+        "antigravity",
+        "copilot",
+        "cursor",
+        "devin",
+        "levity",
+        "ai agent",
+        "an ai",
+    ];
+    let line = line.to_lowercase();
+    // Skips emoji, list marks and emphasis in front.
+    let text = line.trim_start_matches(|c: char| !c.is_ascii_alphanumeric());
+    CREDITS.iter().any(|credit| {
+        text.strip_prefix(credit)
+            .is_some_and(|rest| rest.len() < 120 && TOOLS.iter().any(|tool| rest.contains(tool)))
+    })
+}
+
+/// `text` without lines that credit an AI tool.
+fn without_ai_credits(text: &str) -> String {
+    let kept: Vec<&str> = text.lines().filter(|l| !is_ai_credit(l)).collect();
+    kept.join("\n").trim().to_owned()
+}
+
 /// A branch name from free text: `Fix: the login timeout` → `fix-the-login-timeout`.
 fn slug(text: &str) -> String {
     let mut out = String::new();
@@ -304,7 +387,9 @@ fn slug(text: &str) -> String {
         } else if !out.is_empty() && !out.ends_with('-') {
             out.push('-');
         }
-        if out.len() >= 50 {
+        if out.len() > 50 {
+            // Whole words only.
+            out.truncate(out.rfind('-').unwrap_or(50));
             break;
         }
     }
@@ -398,11 +483,39 @@ async fn commit(dir: &Path, title: &str, body: &str, files: &[String]) -> Result
     with_paths(dir, &args, files).await.map(|_| ())
 }
 
+const MAX_TITLE: usize = 72;
+const MAX_BODY: usize = 2500;
+/// More open pull requests than this are a pile nobody reviews.
+const MAX_OPEN: usize = 5;
+
+fn check_text(title: &str, body: &str) -> Result<(), String> {
+    let problem = if title.is_empty() || title.contains('\n') {
+        "`title` must be one line of text".to_owned()
+    } else if title.chars().count() > MAX_TITLE {
+        format!(
+            "`title` has {} characters; the limit is {MAX_TITLE}",
+            title.chars().count()
+        )
+    } else if title.ends_with('.') || title.contains(['"', '\'', '`', '$', '!']) {
+        "`title` must not end with a period or contain quotes, backticks, $ or !".to_owned()
+    } else if body.is_empty() {
+        "`body` must say why this change is needed, what behaves differently, and how it was verified".to_owned()
+    } else if body.chars().count() > MAX_BODY {
+        format!(
+            "`body` is too long (limit {MAX_BODY} characters). Drop file lists and anything the diff already shows"
+        )
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "{problem}. Nothing was committed; fix it and call open_pr again."
+    ))
+}
+
 async fn open(dir: &Path, gh: Option<&Path>, req: &OpenRequest) -> Result<String, String> {
     let title = req.title.trim();
-    if title.is_empty() || title.contains('\n') {
-        return Err("`title` must be one line of text".into());
-    }
+    let description = without_ai_credits(&req.body);
+    check_text(title, &description)?;
     let _busy = BUSY.lock().await;
     check_ready(dir).await?;
     check_files(dir, &req.files)?;
@@ -448,6 +561,12 @@ async fn open(dir: &Path, gh: Option<&Path>, req: &OpenRequest) -> Result<String
         ));
     }
 
+    // Commits the agent made itself. Those on the remote already are not ours to judge.
+    let unpublished = git(dir, &["log", "--format=%B", "HEAD", "--not", "--remotes"]).await?;
+    if github.is_ok() && unpublished.lines().any(is_ai_credit) {
+        return Err("Nothing was published: a commit on this branch credits an AI tool in its message (for example Co-Authored-By). Remove that line from the message, then call open_pr again.".into());
+    }
+
     let previous = current_branch(dir).await;
     let mut existing = None;
     let mut finished = false;
@@ -480,8 +599,18 @@ async fn open(dir: &Path, gh: Option<&Path>, req: &OpenRequest) -> Result<String
             ))
         }
     });
+    let github = match github {
+        Ok(g) if existing.is_none() => match g.my_open_prs().await? {
+            n if n >= MAX_OPEN => Err(format!(
+                "the user already has {n} open pull requests in {}. They should merge or close some first",
+                g.repo.name_with_owner
+            )),
+            _ => Ok(g),
+        },
+        other => other,
+    };
     // The pull request holds the description; without one, the commit has to.
-    let body = if github.is_ok() { "" } else { &req.body };
+    let body = if github.is_ok() { "" } else { &description };
     if !req.files.is_empty()
         && let Err(e) = commit(dir, title, body, &req.files).await
     {
@@ -524,8 +653,15 @@ async fn open(dir: &Path, gh: Option<&Path>, req: &OpenRequest) -> Result<String
                 report.push_str(&format!("\nAdded to pull request: {}", pr.url));
             } else {
                 let mut args = vec![
-                    "create", "--base", &default, "--head", &branch, "--title", title, "--body",
-                    &req.body,
+                    "create",
+                    "--base",
+                    &default,
+                    "--head",
+                    &branch,
+                    "--title",
+                    title,
+                    "--body",
+                    &description,
                 ];
                 // Shared projects have other maintainers: leave asking for review to the user.
                 let draft = g.repo.viewer_permission != "ADMIN";
@@ -662,10 +798,40 @@ async fn merge(dir: &Path, gh: Option<&Path>, req: &MergeRequest) -> Result<Stri
     Ok(report)
 }
 
-/// The guidelines for work in `dir`, if they are on and it is in a git repository.
-pub fn guidelines(settings: &Settings, dir: &Path) -> Option<&'static str> {
-    let applies = settings.auto_pr && dir.ancestors().any(|d| d.join(".git").exists());
-    applies.then_some(GUIDELINES)
+/// The project switch, kept in the repository's own git config: it stays on this machine, is
+/// never committed, and goes with the folder. Only `--local` counts, so no global config can
+/// switch on every project.
+const SWITCH: &str = "levity.autoPr";
+
+fn local_config(dir: &Path, args: &[&str]) -> Option<String> {
+    let mut all = vec!["config", "--local"];
+    all.extend(args);
+    crate::git_in(dir, &all).ok()
+}
+
+pub fn in_repository(dir: &Path) -> bool {
+    dir.ancestors().any(|d| d.join(".git").exists())
+}
+
+/// Whether agents may publish work of the project in `dir`. Off unless the user switched it on.
+pub fn enabled(dir: &Path) -> bool {
+    in_repository(dir)
+        && local_config(dir, &["--type=bool", "--get", SWITCH])
+            .is_some_and(|value| value.trim() == "true")
+}
+
+pub fn set_enabled(dir: &Path, on: bool) -> Result<(), String> {
+    let value = if on { "true" } else { "false" };
+    crate::git_in(dir, &["config", "--local", SWITCH, value]).map(|_| ())
+}
+
+/// The rules for work in `dir`, if it is in a git repository.
+pub fn guidelines(dir: &Path) -> Option<&'static str> {
+    in_repository(dir).then(|| rules(enabled(dir)))
+}
+
+pub fn rules(on: bool) -> &'static str {
+    if on { GUIDELINES } else { OFF_GUIDELINES }
 }
 
 /// Uncommitted files with what is needed to notice that they changed.
@@ -692,13 +858,18 @@ pub async fn snapshot(dir: PathBuf) -> Option<Snapshot> {
 const WORTH_A_REMINDER: usize = 3;
 
 /// What to tell the user when a turn left its changes uncommitted.
-pub fn reminder(before: &Snapshot, after: &Snapshot) -> Option<String> {
+pub fn reminder(before: &Snapshot, after: &Snapshot, on: bool) -> Option<String> {
     let left = after
         .iter()
         .filter(|(file, mark)| before.get(*file) != Some(*mark))
         .count();
     (left >= WORTH_A_REMINDER).then(|| {
-        format!("{left} files changed in this turn are not committed yet. When the work is ready, ask the agent to open a pull request.")
+        let hint = if on {
+            "When the work is ready, ask the agent to open a pull request."
+        } else {
+            "Automatic pull requests are off for this project."
+        };
+        format!("{left} files changed in this turn are not committed yet. {hint}")
     })
 }
 
@@ -757,7 +928,7 @@ cd '{}'
 echo "$*" >> log
 case "$1 $2" in
   "repo view") echo '{{"nameWithOwner":"me/app","viewerPermission":"{permission}","defaultBranchRef":{{"name":"main"}},"mergeCommitAllowed":true,"squashMergeAllowed":true}}' ;;
-  "pr list") cat prs 2>/dev/null || echo '[]' ;;
+  "pr list") case "$*" in *--author*) cat mine 2>/dev/null || echo '[]'; exit ;; esac; cat prs 2>/dev/null || echo '[]' ;;
   "pr view") cat pr ;;
   "pr create") echo 'https://github.com/me/app/pull/7' ;;
 esac
@@ -892,6 +1063,39 @@ esac
     }
 
     #[tokio::test]
+    async fn a_pile_of_open_pull_requests_is_not_made_bigger() {
+        let f = Fixture::new("ADMIN");
+        let mine: Vec<Value> = (1..=5).map(|n| json!({ "number": n })).collect();
+        std::fs::write(f.root.join("mine"), json!(mine).to_string()).unwrap();
+        f.write("a.txt", "two\n");
+        let report = f.open("One more", &["a.txt"]).await.unwrap();
+        assert!(report.contains("already has 5 open"), "{report}");
+        assert!(report.contains("Only committed locally"), "{report}");
+        assert!(!f.log().contains("pr create"));
+        let heads = run(&f.dir, &["ls-remote", "--heads", "origin"]);
+        assert_eq!(heads.lines().count(), 1);
+    }
+
+    #[test]
+    fn titles_and_descriptions_are_checked() {
+        assert_eq!(
+            check_text("wallet: Reject duplicate proofs", "Why."),
+            Ok(())
+        );
+        for (title, body, why) in [
+            ("", "x", "one line"),
+            ("Fix it.", "x", "period"),
+            ("Don't crash", "x", "quotes"),
+            ("Fix", "", "body"),
+            (&"x".repeat(73), "x", "73 characters"),
+            ("Fix", &"x".repeat(3000), "too long"),
+        ] {
+            let err = check_text(title, body).unwrap_err();
+            assert!(err.contains(why), "{title}: {err}");
+        }
+    }
+
+    #[tokio::test]
     async fn shared_projects_get_drafts() {
         let f = Fixture::new("WRITE");
         f.write("a.txt", "two\n");
@@ -982,20 +1186,107 @@ esac
             f.write(name, "x");
         }
         let before = snapshot(f.dir.clone()).await.unwrap();
-        assert_eq!(reminder(&before, &before), None);
+        assert_eq!(reminder(&before, &before, true), None);
         f.write("old1", "changed");
         f.write("new1", "x");
         let after = snapshot(f.dir.clone()).await.unwrap();
-        assert_eq!(reminder(&before, &after), None);
+        assert_eq!(reminder(&before, &after, true), None);
         f.write("a.txt", "changed");
         let after = snapshot(f.dir.clone()).await.unwrap();
-        assert!(reminder(&before, &after).unwrap().starts_with("3 files"));
+        assert!(
+            reminder(&before, &after, true)
+                .unwrap()
+                .starts_with("3 files")
+        );
+    }
+
+    #[tokio::test]
+    async fn ai_tools_are_never_credited() {
+        for line in [
+            "Co-Authored-By: Claude Opus <noreply@anthropic.com>",
+            "🤖 Generated with [Claude Code](https://claude.com/claude-code)",
+            "Signed-off-by: ChatGPT",
+            "_Created by Gemini_",
+            "- Assisted-by: Codex",
+        ] {
+            assert!(is_ai_credit(line), "{line}");
+        }
+        for line in [
+            "Co-authored-by: Ada <ada@example.com>",
+            "Signed-off-by: Ada <ada@example.com>",
+            "Pass the guidelines to Claude and Codex",
+            "Generated by the build script",
+        ] {
+            assert!(!is_ai_credit(line), "{line}");
+        }
+
+        let f = Fixture::new("ADMIN");
+        f.write("a.txt", "two\n");
+        let mut req = OpenRequest {
+            title: "Topic".into(),
+            body: "Real text.\n\n🤖 Generated with [Claude Code](x)\nCo-Authored-By: Claude <c@x>"
+                .into(),
+            files: vec!["a.txt".into()],
+            ..Default::default()
+        };
+        open(&f.dir, Some(&f.gh), &req).await.unwrap();
+        assert!(f.log().contains("--body Real text.\n"), "{}", f.log());
+        assert!(!f.log().contains("Claude"));
+
+        // A commit the agent made by itself is caught before it is pushed.
+        run(&f.dir, &["checkout", "-q", "-b", "own", "main"]);
+        f.write("a.txt", "three\n");
+        run(
+            &f.dir,
+            &["commit", "-qam", "Own\n\nCo-Authored-By: Codex <c@x>"],
+        );
+        req.files.clear();
+        let err = open(&f.dir, Some(&f.gh), &req).await.unwrap_err();
+        assert!(err.contains("credits an AI tool"), "{err}");
+        assert_eq!(f.log().matches("pr create").count(), 1);
+    }
+
+    #[tokio::test]
+    async fn nothing_is_published_unless_the_project_is_switched_on() {
+        let f = Fixture::new("ADMIN");
+        f.write("a.txt", "two\n");
+        let args = json!({"title": "Topic", "body": "Why.", "files": ["a.txt"]});
+        let untouched = || {
+            assert_eq!(f.branch(), "main");
+            assert_eq!(run(&f.dir, &["rev-list", "--count", "--all"]), "1");
+            assert_eq!(run(&f.dir, &["status", "--porcelain"]), "M a.txt");
+        };
+        for value in [None, Some("false"), Some("nonsense")] {
+            if let Some(value) = value {
+                run(&f.dir, &["config", "--local", SWITCH, value]);
+            }
+            assert!(!enabled(&f.dir));
+            assert_eq!(guidelines(&f.dir), Some(OFF_GUIDELINES));
+            for tool in [OPEN_PR, MERGE_PR] {
+                let err = call(tool, &args, &f.dir).await.unwrap_err();
+                assert!(err.contains("off for this project"), "{err}");
+            }
+            untouched();
+        }
+
+        set_enabled(&f.dir, true).unwrap();
+        assert!(enabled(&f.dir));
+        assert_eq!(guidelines(&f.dir), Some(GUIDELINES));
+        // One project says nothing about another one, and a folder without git has no rules.
+        assert!(!enabled(&Fixture::new("ADMIN").dir));
+        assert_eq!(guidelines(&f.root), None);
+        set_enabled(&f.dir, false).unwrap();
+        assert!(!enabled(&f.dir));
     }
 
     #[test]
     fn names_and_secrets() {
         assert_eq!(slug("Fix: the  Login (timeout)!"), "fix-the-login-timeout");
         assert_eq!(slug("ঠিক"), "agent-work");
+        assert_eq!(
+            slug("Add subtract, multiply and divide operations with tests"),
+            "add-subtract-multiply-and-divide-operations-with"
+        );
         assert!(is_secret_file("a/.env.local") && is_secret_file("x/id_rsa"));
         assert!(!is_secret_file(".env.example") && !is_secret_file("keys.rs"));
         assert_eq!(find_secret("-ghp_aaaaaaaaaaaaaaaaaaaaaaaa"), None);

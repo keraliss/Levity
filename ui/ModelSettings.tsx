@@ -355,23 +355,6 @@ export function ModelSettings({ onError }: { onError: (e: string) => void }) {
         />
       </div>
 
-      <div className="form-section">LEVITY GUIDELINES (ALL AGENTS)</div>
-      <div className="form-grid">
-        <label>Finished work</label>
-        <select
-          aria-label="Finished work"
-          value={(draft.autoPr ?? true) ? "pr" : "manual"}
-          onChange={(e) => set({ autoPr: e.target.value === "pr" })}
-        >
-          <option value="pr">Open a pull request automatically</option>
-          <option value="manual">Only when I ask</option>
-        </select>
-      </div>
-      <p className="form-hint">
-        Applies to every agent in every Git project: substantial work gets its
-        own branch, commit and pull request. Merging always waits for you.
-      </p>
-
       <div className="form-section">CLAUDE CODE, CODEX &amp; ANTIGRAVITY</div>
       <div className="form-grid">
         <ModelSelect

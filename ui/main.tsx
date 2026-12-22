@@ -25,6 +25,7 @@ import {
   Folder as FolderIcon,
   FolderOpen,
   GitBranch,
+  GitPullRequest,
   GitCommitHorizontal,
   GitPullRequestArrow,
   Globe,
@@ -869,6 +870,21 @@ function App() {
   useEffect(() => setPublishNotice(null), [folder]);
   // Every refresh (and folder change) reloads the status exactly once.
   useEffect(loadStatus, [loadStatus, refresh]);
+  /** Whether agents may open pull requests in the project at `path`. */
+  const [autoPr, setAutoPr] = useState<{ path: string; on: boolean } | null>(
+    null,
+  );
+  useEffect(() => {
+    const path = folder?.path;
+    if (!path || !desktop) return;
+    let current = true;
+    call<boolean>("auto_pr_get", { projectPath: path })
+      .then((on) => current && setAutoPr({ path, on }))
+      .catch(() => current && setAutoPr(null));
+    return () => {
+      current = false;
+    };
+  }, [folder?.path, refresh]);
   useEffect(() => {
     if (!folder) return;
     // The file watcher does the real work; this is a slow fallback.
@@ -1754,6 +1770,19 @@ function App() {
       setPublishError(String(e));
     } finally {
       setPublishBusy(false);
+    }
+  };
+  const toggleAutoPr = async () => {
+    const path = folderRef.current?.path;
+    if (!path || autoPr?.path !== path) return;
+    try {
+      const on = await call<boolean>("auto_pr_set", {
+        projectPath: path,
+        on: !autoPr.on,
+      });
+      setAutoPr({ path, on });
+    } catch (e) {
+      report(String(e));
     }
   };
   const action = async (act: string, path?: string): Promise<boolean> => {
@@ -2707,6 +2736,24 @@ function App() {
                 : `Push${aheadBehind.ahead > 0 ? ` ↑${aheadBehind.ahead}` : ""}`}
             </button>
           </div>
+        )}
+        {branch && autoPr?.path === folder?.path && (
+          <button
+            type="button"
+            role="switch"
+            className="auto-pr"
+            aria-checked={autoPr?.on ?? false}
+            title={
+              autoPr?.on
+                ? "Agents open a pull request when they finish substantial work in this project. Click to turn off."
+                : "Agents leave their work uncommitted in this project. Click to let them open pull requests."
+            }
+            onClick={() => void toggleAutoPr()}
+          >
+            <GitPullRequest size={13} />
+            Open PRs automatically
+            <span className="auto-pr-state">{autoPr?.on ? "On" : "Off"}</span>
+          </button>
         )}
       </div>
     </section>

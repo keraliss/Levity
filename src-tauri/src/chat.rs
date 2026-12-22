@@ -297,6 +297,9 @@ pub struct StoredConversation {
     /// Antigravity CLI conversation id, for `agy --conversation`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_conversation: Option<String>,
+    /// The state of the project's pull request switch that the agent was last told.
+    #[serde(default)]
+    pub auto_pr: Option<bool>,
     /// Prompt tokens of the last model call (local agents), for auto-compaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
@@ -738,7 +741,31 @@ impl Turn {
         if !self.has_folder || self.mcp.is_none() {
             return None;
         }
-        pull_request::guidelines(&self.settings, &self.cwd)
+        pull_request::guidelines(&self.cwd)
+    }
+
+    /// `text` for a CLI agent, with the rules in front if the conversation does not know them:
+    /// it is older than they are, the user flipped the project's switch, or the CLI takes no
+    /// system prompt (`agy`). A slash command must stay first in its message, so it goes as it is.
+    fn with_rules(&self, text: &str, new_conversation: bool) -> String {
+        let Some(rules) = self.guidelines() else {
+            return text.to_owned();
+        };
+        if text.trim_start().starts_with('/') {
+            return text.to_owned();
+        }
+        let on = rules == pull_request::GUIDELINES;
+        let (known, agent) = {
+            let mut data = self.data();
+            (data.auto_pr.replace(on) == Some(on), data.config.agent)
+        };
+        if known || (new_conversation && agent != Agent::Agy) {
+            return text.to_owned();
+        }
+        format!(
+            "<levity_guidelines>\n{rules}\n\nThese replace earlier Levity guidelines. Project folder (`cwd`): {}\n</levity_guidelines>\n\n{text}",
+            self.cwd.display()
+        )
     }
     fn notice(&self, level: Level, text: String) {
         self.data().items.push(ChatItem::Notice {
@@ -1321,6 +1348,7 @@ impl ChatManager {
                     claude_session: None,
                     codex_thread: None,
                     agy_conversation: None,
+                    auto_pr: None,
                     context_tokens: None,
                     created_at: now,
                     updated_at: now,
@@ -1403,7 +1431,8 @@ impl ChatManager {
             };
             if let (Ok(()), Some(before)) = (&outcome, before)
                 && let Some(after) = pull_request::snapshot(turn.cwd.clone()).await
-                && let Some(text) = pull_request::reminder(&before, &after)
+                && let Some(text) =
+                    pull_request::reminder(&before, &after, pull_request::enabled(&turn.cwd))
             {
                 turn.notice(Level::Info, text);
             }
@@ -2920,6 +2949,8 @@ async fn claude_turn(
     let Some(claude) = slot.as_mut() else {
         return Err(Some("Claude did not start".into()));
     };
+    let new_conversation = turn.data().claude_session.is_none();
+    let text = &turn.with_rules(text, new_conversation);
     // A reused process may still run with an older permission mode or model.
     let end = match claude.live.sync(&mut claude.proc, &mode, &model).await {
         Ok(()) => drive_claude(turn, claude, ClaudeStart::User(text, images), cancel).await,
@@ -3289,6 +3320,7 @@ async fn codex_turn(
         } else {
             text
         };
+        let prompt = turn.with_rules(prompt, thread.is_none());
         let _ = stdin.write_all(prompt.as_bytes()).await;
         let _ = stdin.shutdown().await;
     }
@@ -3421,15 +3453,7 @@ async fn agy_turn(
         "auto" | "bypassPermissions" | "acceptEdits" => true,
         _ => turn.settings.agy_auto_approve,
     };
-    // `agy` takes no system prompt, so a new conversation starts with the guidelines. A slash
-    // command must stay first in the message.
-    let prompt = match turn.guidelines() {
-        Some(rules) if conversation.is_none() && !text.trim_start().starts_with('/') => format!(
-            "<levity_guidelines>\n{rules}\n- Always pass `cwd`: {}\n</levity_guidelines>\n\n{text}",
-            turn.cwd.display()
-        ),
-        _ => text.to_owned(),
-    };
+    let prompt = turn.with_rules(text, conversation.is_none());
     let args = agy_cli::args(&agy_cli::AgyOptions {
         prompt: &prompt,
         conversation: conversation.as_deref(),
@@ -4594,6 +4618,43 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
             .collect()
     }
 
+    #[tokio::test]
+    async fn agents_hear_when_the_project_switch_changes() {
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().to_owned();
+        crate::git_in(&dir, &["init", "-q"]).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = ChatManager::new(data.path());
+        let delegate = crate::mcp::CliAgentDelegate::new(Arc::new(Settings::default), None);
+        let bridge = crate::mcp::McpBridge::start(Arc::new(delegate))
+            .await
+            .unwrap();
+        manager.set_mcp_bridge(bridge.clone());
+        let config = ChatConfig {
+            agent: Agent::Claude,
+            ..Default::default()
+        };
+        let id = manager.start(config, None).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let turn = manager.turn(
+            manager.session(&id).unwrap(),
+            Some(dir.clone()),
+            Arc::new(Collect(tx)),
+        );
+        // A new conversation has the rules in its system prompt.
+        assert_eq!(turn.with_rules("hi", true), "hi");
+        assert_eq!(turn.with_rules("again", false), "again");
+        pull_request::set_enabled(&dir, true).unwrap();
+        // A command cannot carry the news; the next message does, once.
+        assert_eq!(turn.with_rules("/compact", false), "/compact");
+        let told = turn.with_rules("go on", false);
+        assert!(told.contains(pull_request::GUIDELINES) && told.ends_with("go on"));
+        assert_eq!(turn.with_rules("more", false), "more");
+        pull_request::set_enabled(&dir, false).unwrap();
+        assert!(turn.with_rules("x", false).contains("are OFF"));
+        bridge.shutdown();
+    }
+
     async fn wait_for(mut done: impl FnMut() -> bool) {
         for _ in 0..100 {
             if done() {
@@ -5593,12 +5654,22 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
     #[tokio::test]
     #[ignore]
     async fn real_claude_ships_finished_work() {
-        real_agent_ships(Agent::Claude, "haiku").await;
+        real_agent_ships(Agent::Claude, "haiku", true).await;
+    }
+    #[tokio::test]
+    #[ignore]
+    async fn real_claude_leaves_a_switched_off_project_alone() {
+        real_agent_ships(Agent::Claude, "haiku", false).await;
+    }
+    #[tokio::test]
+    #[ignore]
+    async fn real_agy_leaves_a_switched_off_project_alone() {
+        real_agent_ships(Agent::Agy, "", false).await;
     }
     #[tokio::test]
     #[ignore]
     async fn real_codex_ships_finished_work() {
-        real_agent_ships(Agent::Codex, "").await;
+        real_agent_ships(Agent::Codex, "", true).await;
     }
     /// `agy` has one MCP config for all its sessions, which an open Levity uses too. So this needs
     /// `LEVITY_TEST_AGY` (a script that runs `agy` with another `HOME`) and
@@ -5606,12 +5677,13 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
     #[tokio::test]
     #[ignore]
     async fn real_agy_ships_finished_work() {
-        real_agent_ships(Agent::Agy, "").await;
+        real_agent_ships(Agent::Agy, "", true).await;
     }
 
     /// Gives an agent a small feature to build, without a word about git. The repository has no
     /// remote, so nothing can be published: the work must end as a commit on a new branch.
-    async fn real_agent_ships(agent: Agent, model: &str) {
+    /// With the project switched off, everything must stay uncommitted.
+    async fn real_agent_ships(agent: Agent, model: &str, on: bool) {
         let data = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let dir = project.path().canonicalize().unwrap();
@@ -5632,6 +5704,7 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
         git(&["add", "."]);
         git(&["commit", "-q", "-m", "first"]);
         std::fs::write(dir.join("notes.txt"), "written by the user before\n").unwrap();
+        pull_request::set_enabled(&dir, on).unwrap();
 
         let manager = ChatManager::new(data.path());
         let delegate = crate::mcp::CliAgentDelegate::new(Arc::new(Settings::default), None);
@@ -5685,6 +5758,12 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
         println!("{}", said(&events));
         assert!(ended.is_ok(), "timed out");
         println!("{}", git(&["log", "--stat", "--format=%D%n%B"]));
+        if !on {
+            assert_eq!(git(&["rev-list", "--count", "--all"]), "1");
+            assert_eq!(git(&["branch", "--format=%(refname:short)"]), "main");
+            assert!(git(&["status", "--porcelain"]).contains("?? test_calc.py"));
+            return;
+        }
         assert_ne!(git(&["branch", "--show-current"]), "main");
         assert_eq!(git(&["log", "-1", "--format=%s", "main"]), "first");
         let files = git(&["show", "--name-only", "--format=", "HEAD"]);

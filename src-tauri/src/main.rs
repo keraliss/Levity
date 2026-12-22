@@ -1539,6 +1539,29 @@ fn validate_remote_url(url: &str) -> Reply<String> {
     Ok(trimmed.to_owned())
 }
 #[tauri::command]
+async fn auto_pr_get(
+    window: tauri::WebviewWindow,
+    state: State<'_, Workspace>,
+    project_path: Option<String>,
+) -> Reply<bool> {
+    let dir = state.resolve_root(window.label(), project_path.as_deref())?;
+    blocking(move || Ok(pull_request::enabled(&dir))).await
+}
+#[tauri::command]
+async fn auto_pr_set(
+    window: tauri::WebviewWindow,
+    state: State<'_, Workspace>,
+    project_path: Option<String>,
+    on: bool,
+) -> Reply<bool> {
+    let dir = state.resolve_root(window.label(), project_path.as_deref())?;
+    blocking(move || {
+        pull_request::set_enabled(&dir, on)?;
+        Ok(pull_request::enabled(&dir))
+    })
+    .await
+}
+#[tauri::command]
 async fn git_remote_info(
     window: tauri::WebviewWindow,
     state: State<'_, Workspace>,
@@ -1751,7 +1774,7 @@ fn terminal_agent_args(
     settings: &Settings,
     dir: &Path,
 ) -> Vec<String> {
-    let rules = pull_request::guidelines(settings, dir);
+    let rules = pull_request::guidelines(dir);
     match name {
         "claude" => {
             let mut args = vec!["--mcp-config".into(), bridge.claude_mcp_config(dir)];
@@ -2377,6 +2400,8 @@ fn main() {
             git_checkout,
             git_action,
             git_remote_info,
+            auto_pr_get,
+            auto_pr_set,
             gh_status,
             git_publish_github,
             git_add_remote,
@@ -2516,24 +2541,20 @@ mod tests {
         let delegate = mcp::CliAgentDelegate::new(Arc::new(Settings::default), None);
         let bridge = mcp::McpBridge::start(Arc::new(delegate)).await.unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let mut settings = Settings::default();
-        let args = |name: &str, settings: &Settings| {
-            terminal_agent_args(name, &bridge, settings, dir.path()).join(" ")
-        };
+        let settings = Settings::default();
+        let args = |name: &str| terminal_agent_args(name, &bridge, &settings, dir.path()).join(" ");
         // Not a repository: the tools, but no rules.
-        assert!(args("claude", &settings).contains("--mcp-config"));
-        assert!(!args("claude", &settings).contains("Levity guidelines"));
-        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        assert!(args("claude").contains("--mcp-config"));
+        assert!(!args("claude").contains("Levity guidelines"));
+        git_in(dir.path(), &["init", "-q"]).unwrap();
         for name in ["claude", "codex"] {
-            assert!(
-                args(name, &settings).contains("Levity guidelines"),
-                "{name}"
-            );
+            assert!(args(name).contains("automatic pull requests are OFF"));
         }
-        assert_eq!(args("shell", &settings), "");
-        settings.auto_pr = false;
-        assert!(!args("codex", &settings).contains("Levity guidelines"));
-        assert!(args("codex", &settings).contains("mcp_servers.levity.url"));
+        pull_request::set_enabled(dir.path(), true).unwrap();
+        for name in ["claude", "codex"] {
+            assert!(args(name).contains("finished work becomes a pull request"));
+        }
+        assert_eq!(args("shell"), "");
         bridge.shutdown();
     }
 

@@ -30,8 +30,6 @@ export type Settings = {
   agyPath?: string;
   agyAutoApprove?: boolean;
   agyDefaultModel?: string;
-  /** Agents open a pull request when they finish substantial work. */
-  autoPr?: boolean;
 };
 export type LocalModel = {
   path: string;
