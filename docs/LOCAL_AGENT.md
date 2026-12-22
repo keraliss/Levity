@@ -264,7 +264,7 @@ switch; stop on window close.
 
 ### Small commands
 - `open_url { url }`: http/https/mailto only → `/usr/bin/open`.
-- `notify { title, body }`: macOS notification via `osascript -e 'display notification … with title …'`
+- `notify { title, body }`: system notification, via `osascript -e 'display notification … with title …'` on macOS and `notify-send` on Linux
   (escape quotes). Fire-and-forget.
 
 ## v5: exact models, effort, live mode switching, progress while working, network diagnosis

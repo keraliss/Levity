@@ -298,54 +298,7 @@ pub fn open_url(url: &str) -> Result<(), String> {
     if !url_allowed(url) {
         return Err("Only http, https and mailto links can be opened".into());
     }
-    let mut child = std::process::Command::new("/usr/bin/open")
-        .arg(url)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
-}
-
-/// An AppleScript string literal: backslashes and quotes escaped, line breaks flattened.
-pub fn applescript_string(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\r' | '\n' | '\t' => out.push(' '),
-            c if c.is_control() => {}
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-pub fn notification_script(title: &str, body: &str) -> String {
-    format!(
-        "display notification {} with title {}",
-        applescript_string(body),
-        applescript_string(title)
-    )
-}
-
-/// Fire-and-forget macOS notification.
-pub fn notify(title: &str, body: &str) -> Result<(), String> {
-    let mut child = std::process::Command::new("/usr/bin/osascript")
-        .arg("-e")
-        .arg(notification_script(title, body))
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    crate::platform::open_url(url)
 }
 
 #[cfg(test)]
@@ -517,37 +470,6 @@ mod tests {
             assert!(!url_allowed(bad), "{bad}");
         }
         assert!(open_url("file:///etc/passwd").is_err());
-    }
-
-    #[test]
-    fn notification_escaping() {
-        assert_eq!(applescript_string("plain"), "\"plain\"");
-        assert_eq!(
-            applescript_string(r#"say "hi" \ bye"#),
-            r#""say \"hi\" \\ bye""#
-        );
-        assert_eq!(applescript_string("a\nb\r\nc\u{7}"), "\"a b  c\"");
-        assert_eq!(
-            notification_script("Levity \"done\"", "It's 100% \\ ok"),
-            r#"display notification "It's 100% \\ ok" with title "Levity \"done\"""#
-        );
-        // osascript itself reads the literal back unchanged.
-        if Path::new("/usr/bin/osascript").exists() {
-            let tricky = r#"a "quoted" \ back\slash ' & (do shell script "x")"#;
-            let out = std::process::Command::new("/usr/bin/osascript")
-                .arg("-e")
-                .arg(format!("return {}", applescript_string(tricky)))
-                .output()
-                .unwrap();
-            assert!(out.status.success(), "{out:?}");
-            assert_eq!(String::from_utf8_lossy(&out.stdout).trim_end(), tricky);
-        }
-        // An attempt to break out of the string stays inside it.
-        let script = notification_script("t", "\" & (do shell script \"touch /tmp/x\") & \"");
-        assert_eq!(
-            script,
-            r#"display notification "\" & (do shell script \"touch /tmp/x\") & \"" with title "t""#
-        );
     }
 
     #[test]

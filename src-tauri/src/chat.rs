@@ -4,6 +4,7 @@ use crate::agy_cli::{self, AgyMapper};
 use crate::claude_cli::{self, ClaudeMapper};
 use crate::cli::{AgentUsage, CliModel, CliOut, CliProcess, TaskInfo, TaskStatus};
 use crate::codex_cli::{self, CodexMapper};
+use crate::platform::HostEnv;
 use crate::providers::{self, Chunk, Image, Message, RequestOptions, ThinkSplitter, ToolCall};
 use crate::pull_request;
 use crate::runtime::{self, LlamaRuntime, RuntimeConfig};
@@ -3550,24 +3551,9 @@ fn civil_date(ms: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-fn os_description() -> &'static str {
-    static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    OS.get_or_init(|| {
-        let version = std::process::Command::new("sw_vers")
-            .arg("-productVersion")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
-        match (std::env::consts::OS, version) {
-            ("macos", Some(v)) => format!("macOS {v} ({})", std::env::consts::ARCH),
-            (os, _) => format!("{os} ({})", std::env::consts::ARCH),
-        }
-    })
-}
-
 fn git_branch(cwd: &Path) -> Option<String> {
     let out = std::process::Command::new("git")
+        .host_env()
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(cwd)
         .output()
@@ -3625,7 +3611,7 @@ pub fn system_prompt(
 ) -> String {
     let mut out = String::from(if tools { AGENT_PROMPT } else { CHAT_PROMPT });
     out.push_str("\n\n# Environment\n");
-    out.push_str(&format!("- OS: {}\n", os_description()));
+    out.push_str(&format!("- OS: {}\n", crate::platform::os_description()));
     out.push_str(&format!("- Date: {}\n", civil_date(now_ms())));
     out.push_str(&format!("- Model: {model}\n"));
     if tools {

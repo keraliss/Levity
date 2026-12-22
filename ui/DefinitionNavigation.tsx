@@ -221,7 +221,7 @@ export function useDefinitions(
         </button>
       )}
       <button
-        title="Go to definition (F12, ⌘-click or Ctrl-click)"
+        title={`Go to definition (F12${isMac ? ", ⌘-click" : ""} or Ctrl-click)`}
         onClick={() => {
           const v = viewRef.current;
           if (v) void go(v, v.state.selection.main.head);

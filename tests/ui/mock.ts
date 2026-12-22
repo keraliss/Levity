@@ -1,7 +1,13 @@
 import type { Page } from "@playwright/test";
-export async function mockDesktop(page: Page, initiallyOpen = true) {
+/** Tests use the keys of a Mac on every system, unless they ask for another platform. */
+export async function mockDesktop(
+  page: Page,
+  initiallyOpen = true,
+  platform = "MacIntel",
+) {
   await page.addInitScript(
-    ({ initiallyOpen }) => {
+    ({ initiallyOpen, platform }) => {
+      Object.defineProperty(navigator, "platform", { get: () => platform });
       const w = window as any;
       const callbacks = new Map<number, (event: any) => void>();
       const listeners = new Map<number, { event: string; handler: number }>();
@@ -910,7 +916,7 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
         },
       };
     },
-    { initiallyOpen },
+    { initiallyOpen, platform },
   );
 }
 export async function calls(page: Page, command: string) {

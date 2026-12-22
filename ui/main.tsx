@@ -52,7 +52,7 @@ import { useConfirmation } from "./useConfirmation";
 import { ChatPanel, type ChatHandle } from "./chat/ChatPanel";
 import { HistoryModal } from "./chat/HistoryModal";
 import { ModelSettings } from "./ModelSettings";
-import { hasModifier, isMac } from "./keys";
+import { hasModifier, isMac, shortcut } from "./keys";
 import {
   formatGb,
   ghStatus,
@@ -526,7 +526,7 @@ function CommitForm({
             : staged || !changes
               ? "Commit changes"
               : "Commit all changes"}
-        <kbd>⌘ ↵</kbd>
+        <kbd>{shortcut("⌘ ↵")}</kbd>
       </button>
     </>
   );
@@ -577,7 +577,7 @@ function App() {
     setSearchFocus(0);
     setSearchQuery("");
   }, [folder?.path]);
-  const searchShortcut = isMac ? "⌘ ⇧ F" : "Ctrl Shift F";
+  const searchShortcut = shortcut("⌘ ⇧ F");
   const [activityOpen, setActivityOpen] = useState(false);
   const [amendByProject, setAmendByProject] = useState<Record<string, boolean>>(
     {},
@@ -2266,7 +2266,7 @@ function App() {
               />
             </div>
             <button className="quick-open" onClick={() => void openQuick()}>
-              <Files size={13} /> Quick open <kbd>⌘ P</kbd>
+              <Files size={13} /> Quick open <kbd>{shortcut("⌘ P")}</kbd>
             </button>
           </>
         ) : (
@@ -2899,9 +2899,7 @@ function App() {
                 <button role="menuitem" onClick={() => void newWindow()}>
                   <Plus size={13} />
                   New window
-                  <span className="recent-path">
-                    {isMac ? "⌘⇧N" : "Ctrl+Shift+N"}
-                  </span>
+                  <span className="recent-path">{shortcut("⌘⇧N")}</span>
                 </button>
                 <button
                   role="menuitem"
@@ -2918,7 +2916,7 @@ function App() {
                   <>
                     <div className="dropdown-sep" />
                     <div className="dropdown-label">
-                      RECENT · {isMac ? "⌘" : "Ctrl"}-click for a new window
+                      RECENT · {shortcut("⌘")}-click for a new window
                     </div>
                     {recents
                       .filter((r) => r.path !== folder?.path)
@@ -3045,15 +3043,15 @@ function App() {
           </div>
           <button
             className="palette-trigger"
-            title="Command palette (⌘K)"
+            title={`Command palette (${shortcut("⌘K")})`}
             onClick={() => setPalette(true)}
           >
-            Commands <kbd>⌘ K</kbd>
+            Commands <kbd>{shortcut("⌘ K")}</kbd>
           </button>
           <span className="local-dot" />
           Local workspace
           <button
-            title="Focus mode (⌘⇧M)"
+            title={`Focus mode (${shortcut("⌘⇧M")})`}
             aria-pressed={focusMode}
             onClick={() => setFocusMode((v) => !v)}
           >
@@ -3155,7 +3153,7 @@ function App() {
                   </button>
                   <button onClick={() => addTab("Local")}>
                     <span className="agent-dot local" />
-                    New Local<kbd>⌘ N</kbd>
+                    New Local<kbd>{shortcut("⌘ N")}</kbd>
                   </button>
                   <div className="dropdown-sep" />
                   <button onClick={() => addTab("Claude", { terminal: true })}>
@@ -3603,7 +3601,7 @@ function App() {
                       key={id}
                     >
                       <button onClick={() => setActiveTerminal(id)}>
-                        zsh {i + 1}
+                        {isMac ? "zsh" : "Shell"} {i + 1}
                       </button>
                       <button
                         title="Close terminal"
@@ -3683,7 +3681,7 @@ function App() {
               <TerminalSquare size={12} />
               TERMINAL
               <ChevronUp size={13} />
-              <span className="terminal-bar-hint">⌘ J</span>
+              <span className="terminal-bar-hint">{shortcut("⌘ J")}</span>
             </button>
           )}
         </main>
@@ -3732,7 +3730,7 @@ function App() {
               <button
                 type="button"
                 className="footer-agents"
-                title="View all active agents across projects (⌘⇧A)"
+                title={`View all active agents across projects (${shortcut("⌘⇧A")})`}
                 onClick={() => setActivityOpen((v) => !v)}
               >
                 <span
@@ -3952,7 +3950,7 @@ function App() {
                 id: "new-local",
                 category: "Agent",
                 label: "New Local agent tab",
-                shortcut: "⌘ N",
+                shortcut: shortcut("⌘ N"),
                 run: () => addTab("Local"),
               },
               {
@@ -3992,14 +3990,14 @@ function App() {
                 id: "agent-overview",
                 category: "Agent",
                 label: "Agent activity overview",
-                shortcut: "⌘ ⇧ A",
+                shortcut: shortcut("⌘ ⇧ A"),
                 run: () => setActivityOpen(true),
               },
               {
                 id: "quick-open",
                 category: "Editor",
                 label: "Quick open file…",
-                shortcut: "⌘ P",
+                shortcut: shortcut("⌘ P"),
                 run: () => void openQuick(),
               },
               {
@@ -4030,7 +4028,7 @@ function App() {
                 id: "new-window",
                 category: "Workspace",
                 label: "New window",
-                shortcut: "⌘ ⇧ N",
+                shortcut: shortcut("⌘ ⇧ N"),
                 run: () => void newWindow(),
               },
               {
@@ -4109,21 +4107,21 @@ function App() {
                 id: "toggle-files",
                 category: "View",
                 label: "Toggle Files panel",
-                shortcut: "⌘ B",
+                shortcut: shortcut("⌘ B"),
                 run: () => setLayout((l) => ({ ...l, files: !l.files })),
               },
               {
                 id: "toggle-changes",
                 category: "View",
                 label: "Toggle Changes panel",
-                shortcut: "⌘ ⇧ B",
+                shortcut: shortcut("⌘ ⇧ B"),
                 run: () => setLayout((l) => ({ ...l, changes: !l.changes })),
               },
               {
                 id: "toggle-terminal",
                 category: "View",
                 label: "Toggle Terminal panel",
-                shortcut: "⌘ J",
+                shortcut: shortcut("⌘ J"),
                 run: () => setLayout((l) => ({ ...l, terminal: !l.terminal })),
               },
               ...THEMES.map((t): PaletteAction => ({
@@ -4235,7 +4233,7 @@ function App() {
                     />
                     Terminal
                   </label>
-                  <kbd>⌘ J</kbd>
+                  <kbd>{shortcut("⌘ J")}</kbd>
                 </div>
                 <div className="theme-note">
                   Dark theme · System WebView · Rust core

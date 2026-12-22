@@ -2,6 +2,7 @@
 //! child processes in their own group, and the provider-neutral output of the protocol mappers.
 
 use crate::chat::{Level, ToolStatus};
+use crate::platform::HostEnv;
 use serde_json::Value;
 use std::{
     collections::VecDeque,
@@ -50,11 +51,11 @@ pub fn discover(name: &str) -> Result<PathBuf, String> {
             extensions.sort();
             extensions.reverse();
             for extension in extensions {
-                candidates.push(extension.join(if cfg!(target_arch = "aarch64") {
-                    "bin/macos-aarch64/codex"
-                } else {
-                    "bin/macos-x86_64/codex"
-                }));
+                candidates.push(extension.join(format!(
+                    "bin/{}-{}/codex",
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                )));
             }
         }
     }
@@ -304,6 +305,7 @@ impl CliProcess {
     pub fn spawn(binary: &Path, args: &[String], cwd: &Path) -> Result<Self, String> {
         let mut command = Command::new(binary);
         command
+            .host_env()
             .args(args)
             .current_dir(cwd)
             .stdin(Stdio::piped())

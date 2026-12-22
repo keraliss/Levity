@@ -1,5 +1,6 @@
 //! Per-file git diff for the changes view: runs `git diff` and parses it into hunks.
 
+use crate::platform::HostEnv;
 use std::ffi::OsStr;
 use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
@@ -202,6 +203,7 @@ fn parse_unified(raw: &[u8]) -> Parsed {
 fn command(root: &Path) -> Command {
     let mut command = Command::new("git");
     command
+        .host_env()
         .args(["--literal-pathspecs", "-c", "diff.relative=false"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")

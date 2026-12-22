@@ -10,6 +10,7 @@
 //! - `agy models` lists available `<slug>  <Display Name>` pairs on the user's account.
 
 use crate::chat::{Level, ToolStatus};
+use crate::platform::HostEnv;
 use crate::cli::{
     AgentUsage, CliModel, CliOut, QuotaWindow, format_reset_value, now_ms, one_line, rel,
 };
@@ -386,7 +387,8 @@ pub async fn cli_usage(binary: Option<PathBuf>) -> AgentUsage {
         };
     };
     let mut cmd = Command::new(&binary);
-    cmd.args(["usage", "--json"])
+    cmd.host_env()
+        .args(["usage", "--json"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -434,7 +436,8 @@ pub async fn cli_models(binary: Option<PathBuf>) -> Vec<CliModel> {
         return fallback_models();
     };
     let mut cmd = Command::new(&binary);
-    cmd.arg("models")
+    cmd.host_env()
+        .arg("models")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

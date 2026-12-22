@@ -65,7 +65,7 @@ test("Markdown preview renders the draft and preserves undo", async ({
   await page.getByRole("button", { name: "Code", exact: true }).click();
   await expect(editor).toContainText("# Draft");
   await editor.focus();
-  await page.keyboard.press("ControlOrMeta+z");
+  await page.keyboard.press("Meta+z");
   await expect(editor).not.toContainText("Draft");
   await expect(editor).toContainText("# Overview");
 });

@@ -1,6 +1,7 @@
 //! Tools the local agent can call. Paths are relative to the working directory; absolute and
 //! `~` paths are accepted too (security is intentionally relaxed for this personal tool).
 
+use crate::platform::HostEnv;
 use crate::pull_request;
 use serde_json::{Value, json};
 use std::io::Read;
@@ -724,7 +725,7 @@ async fn grep(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
     let filter = str_arg(args, "glob").filter(|g| !g.trim().is_empty());
     let mut command = if let Some(rg) = find_rg() {
         let mut c = tokio::process::Command::new(rg);
-        c.args([
+        c.host_env().args([
             "-n",
             "--no-heading",
             "--color=never",
@@ -738,7 +739,7 @@ async fn grep(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
         c
     } else {
         let mut c = tokio::process::Command::new("grep");
-        c.args(["-rnEI", "--exclude-dir=.git", "--exclude-dir=node_modules"]);
+        c.host_env().args(["-rnEI", "--exclude-dir=.git", "--exclude-dir=node_modules"]);
         if let Some(g) = filter {
             c.arg(format!("--include={g}"));
         }
@@ -951,9 +952,10 @@ async fn bash(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
     let shell = std::env::var("SHELL")
         .ok()
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/bin/zsh".into());
+        .unwrap_or_else(|| crate::platform::DEFAULT_SHELL.into());
     let mut command = tokio::process::Command::new(shell);
     command
+        .host_env()
         .arg("-lc")
         .arg(script)
         .current_dir(&ctx.cwd)

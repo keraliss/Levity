@@ -97,7 +97,7 @@ test("live split preview, task list, project image, diagram and relative link", 
 test("inline edit is reviewed and applied without saving", async ({ page }) => {
   await page.locator(".tree-row", { hasText: "main.ts" }).click();
   await page.locator(".cm-content").focus();
-  await page.keyboard.press("ControlOrMeta+i");
+  await page.keyboard.press("Meta+i");
   await page.getByPlaceholder("Describe the edit…").fill("rename to updated");
   await page.getByText("Suggest edit").click();
   await expect(page.locator(".inline-edit .after")).toContainText("updated");

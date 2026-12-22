@@ -9,6 +9,7 @@
 //! takes several values.
 
 use crate::chat::{Level, ToolStatus};
+use crate::platform::HostEnv;
 use crate::cli::{
     AgentUsage, CliModel, CliOut, CliProcess, QuotaWindow, format_reset_value, now_ms, one_line,
     rel,
@@ -389,6 +390,7 @@ pub async fn cli_models(binary: Option<PathBuf>) -> Vec<CliModel> {
     let listed = if let Some(binary) = binary {
         let mut command = tokio::process::Command::new(binary);
         command
+            .host_env()
             .args(["debug", "models"])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

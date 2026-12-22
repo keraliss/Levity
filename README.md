@@ -1,6 +1,6 @@
 # Levity
 
-A lightweight macOS coding harness for Claude Code and Codex sessions sharing one real local folder. See [DESIGN.md](DESIGN.md) for the desktop application design.
+A lightweight macOS and Linux coding harness for Claude Code and Codex sessions sharing one real local folder. See [DESIGN.md](DESIGN.md) for the desktop application design.
 
 ## Desktop UI
 
@@ -15,7 +15,7 @@ npm run dev
 npx tauri build --debug --bundles app
 ```
 
-The local app is generated at `src-tauri/target/debug/bundle/macos/Levity.app`. Open a folder from the top bar using the native macOS folder browser. Folder switching, terminal closing, and closing a started agent use in-app confirmation dialogs. Hiding a terminal or switching tabs preserves its process.
+The local app is generated at `src-tauri/target/debug/bundle/macos/Levity.app`. Open a folder from the top bar using the system's folder browser. Folder switching, terminal closing, and closing a started agent use in-app confirmation dialogs. Hiding a terminal or switching tabs preserves its process.
 
 Files and diffs open in separate document tabs, leaving every agent session intact. Use the file tab’s close button or Cmd+W to close it. The viewer also provides refresh and open-in-external-editor actions. New terminal tabs can be individually closed, including the last one; exited sessions show a Restart button.
 
@@ -26,6 +26,16 @@ When Claude asks a question, shows a plan or needs a permission, a card opens ab
 Agents that Claude starts are listed above the message box with their current activity, tool calls, tokens and time. Each can be stopped on its own. They keep running after the turn ends (the tab dot and the footer show it), and Claude's follow-up appears by itself when they finish.
 
 The app starts on the welcome screen with your recent projects; opening one restores its tabs and conversations. File changes are picked up by a watcher, with a slow poll as a fallback while the window is visible.
+
+### Linux
+
+`npx tauri build` makes an AppImage and a `.deb` in `src-tauri/target/release/bundle`. Building needs the WebKitGTK libraries (Ubuntu 22.04 or later, or the same packages of your distribution):
+
+```sh
+sudo apt install build-essential libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libssl-dev patchelf
+```
+
+Shortcuts use Ctrl instead of ⌘. In a focused terminal Ctrl with a letter goes to the shell, so add Shift there for Levity's own shortcuts (Ctrl+Shift+P for quick open); Ctrl+J and Ctrl+1 to 9 always work. Ctrl+Shift+C and Ctrl+Shift+V copy and paste in a terminal. Notifications use `notify-send`, and passphrases are asked for with `zenity`, `kdialog` or `ssh-askpass`, whichever is installed.
 
 ### Finished work becomes a pull request
 

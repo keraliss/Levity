@@ -3,7 +3,7 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { listen } from "@tauri-apps/api/event";
 import { call } from "./ipc";
-import { isAppShortcut } from "./keys";
+import { isAppShortcut, isTerminalCopy } from "./keys";
 import "@xterm/xterm/css/xterm.css";
 
 /** xterm colours from the active theme's CSS variables (neutral fallbacks). */
@@ -63,7 +63,16 @@ export function Terminal({
     terminalRef.current = term;
     // Let app shortcuts (toggle terminal, new tab, ...) bubble to the window
     // instead of being consumed by xterm while it has focus.
-    term.attachCustomKeyEventHandler((e) => !isAppShortcut(e));
+    term.attachCustomKeyEventHandler((e) => {
+      if (!isTerminalCopy(e)) return !isAppShortcut(e);
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.type === "keydown" && term.hasSelection())
+        void navigator.clipboard
+          .writeText(term.getSelection())
+          .catch((error) => callbacks.current.onError(String(error)));
+      return false;
+    });
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host.current!);

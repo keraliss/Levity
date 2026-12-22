@@ -6,6 +6,7 @@ mod codex_cli;
 mod fs_safe;
 mod git_diff;
 mod mcp;
+mod platform;
 mod providers;
 mod pull_request;
 mod runtime;
@@ -14,6 +15,7 @@ mod tools;
 mod workspace;
 
 use chat::{ChatConfig, ChatEvent, ChatManager, Conversation, ConversationSummary, EventSink};
+use platform::HostEnv;
 use portable_pty::{CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use settings::Settings;
@@ -272,6 +274,7 @@ fn safe_in(base: &Path, path: &str) -> Reply<PathBuf> {
 fn git_command(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command
+        .host_env()
         .arg("--literal-pathspecs")
         .current_dir(dir)
         .env("PATH", augmented_path())
@@ -305,23 +308,14 @@ fn git_error(out: &std::process::Output) -> String {
         || text.contains("failed to write commit object")
     {
         format!(
-            "{text}\n\nCommit signing failed. Enter your SSH key passphrase in the dialog, or load the key once with `ssh-add --apple-use-keychain ~/.ssh/id_ed25519`."
+            "{text}\n\nCommit signing failed. Enter your SSH key passphrase in the dialog, or load the key once with `{}`.",
+            platform::SSH_ADD
         )
     } else {
         text
     }
 }
-/// Script that asks for SSH passphrases with a native macOS dialog (commit signing, ssh remotes).
-fn askpass_script() -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
-    let path =
-        std::env::temp_dir().join(format!("levity-askpass-{}.sh", unsafe { libc::getuid() }));
-    let script = "#!/bin/sh\nexec /usr/bin/osascript -e 'on run argv' -e 'display dialog (item 1 of argv) default answer \"\" with hidden answer with title \"Levity\" with icon note' -e 'text returned of result' -e 'end run' \"$1\"\n";
-    std::fs::write(&path, script).ok()?;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).ok()?;
-    Some(path)
-}
-/// Ensures Homebrew/local bin directories are on PATH for macOS GUI launches
+/// Ensures Homebrew/local bin directories are on PATH for GUI launches
 /// (e.g. git credential helpers like `gh auth git-credential`).
 fn augmented_path() -> std::ffi::OsString {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
@@ -347,18 +341,14 @@ async fn git_slow_in(dir: PathBuf, args: &[&str]) -> Reply<String> {
 async fn slow_in(program: &Path, dir: PathBuf, args: &[&str]) -> Reply<String> {
     let mut command = tokio::process::Command::new(program);
     command
+        .host_env()
         .current_dir(dir)
         .args(args)
         .stdin(std::process::Stdio::null())
         .env("PATH", augmented_path())
         .env("GIT_TERMINAL_PROMPT", "0")
         .kill_on_drop(true);
-    if let Some(askpass) = askpass_script() {
-        command
-            .env("SSH_ASKPASS", &askpass)
-            .env("SSH_ASKPASS_REQUIRE", "force")
-            .env("DISPLAY", ":0");
-    }
+    platform::ask_with_dialog(&mut command);
     // SAFETY: setsid is async-signal-safe; it detaches git from any controlling terminal.
     unsafe {
         command.pre_exec(|| {
@@ -608,7 +598,7 @@ fn open_url(url: String) -> Reply<()> {
 }
 #[tauri::command]
 fn notify(title: String, body: String) -> Reply<()> {
-    workspace::notify(&title, &body)
+    platform::notify(&title, &body)
 }
 #[tauri::command]
 fn close_project_path(
@@ -874,6 +864,7 @@ fn search_with_rg(
     use std::process::Stdio;
 
     let mut child = Command::new(rg)
+        .host_env()
         .args([
             "--json",
             "--no-config",
@@ -1081,12 +1072,7 @@ async fn open_in_editor(
 ) -> Reply<()> {
     let base = state.resolve_root(window.label(), project_path.as_deref())?;
     blocking(move || {
-        Command::new("/usr/bin/open")
-            .arg("-t")
-            .arg(safe_in(&base, &path)?)
-            .status()
-            .map_err(|e| e.to_string())?;
-        Ok(())
+        platform::open_text_file(&safe_in(&base, &path)?)
     })
     .await
 }
@@ -1595,7 +1581,8 @@ async fn gh_status() -> GhStatus {
         };
     };
     let mut cmd = tokio::process::Command::new(bin);
-    cmd.args(["auth", "status"])
+    cmd.host_env()
+        .args(["auth", "status"])
         .stdin(std::process::Stdio::null())
         .env("PATH", augmented_path())
         .kill_on_drop(true);
@@ -1678,18 +1665,14 @@ async fn git_publish_github(
     }
     let mut command = tokio::process::Command::new(gh);
     command
+        .host_env()
         .current_dir(&dir)
         .args(&args)
         .stdin(std::process::Stdio::null())
         .env("PATH", augmented_path())
         .env("GIT_TERMINAL_PROMPT", "0")
         .kill_on_drop(true);
-    if let Some(askpass) = askpass_script() {
-        command
-            .env("SSH_ASKPASS", &askpass)
-            .env("SSH_ASKPASS_REQUIRE", "force")
-            .env("DISPLAY", ":0");
-    }
+    platform::ask_with_dialog(&mut command);
     // SAFETY: setsid is async-signal-safe; it detaches gh/git from any controlling terminal.
     unsafe {
         command.pre_exec(|| {
@@ -1795,7 +1778,8 @@ fn session_command(kind: Option<&str>, settings: &Settings) -> Reply<CommandBuil
     match kind {
         None | Some("shell") => {
             let mut command =
-                CommandBuilder::new(std::env::var("SHELL").unwrap_or("/bin/zsh".into()));
+                CommandBuilder::new(std::env::var("SHELL").unwrap_or(platform::DEFAULT_SHELL.into()));
+            command.host_env();
             command.arg("-l");
             Ok(command)
         }
@@ -1806,6 +1790,7 @@ fn session_command(kind: Option<&str>, settings: &Settings) -> Reply<CommandBuil
                 cli::discover(name)?
             };
             let mut command = CommandBuilder::new(bin);
+            command.host_env();
             if name == "claude" {
                 command.arg("--permission-mode");
                 command.arg(&settings.claude_permission_mode);
@@ -2301,6 +2286,7 @@ fn quit(app: &tauri::AppHandle) {
     }
 }
 fn main() {
+    platform::prepare();
     let initial = std::env::args()
         .nth(1)
         .and_then(|p| std::fs::canonicalize(p).ok())
@@ -2323,7 +2309,11 @@ fn main() {
             if let Some(root) = app.state::<Workspace>().root_of("main") {
                 set_window_root(app.handle(), "main", &root, false);
             }
-            install_menu(app)?;
+            // Elsewhere the menu would be a bar inside the window whose Ctrl+C, Ctrl+V and other
+            // keys are taken from the terminals. The window has all of its actions itself.
+            if cfg!(target_os = "macos") {
+                install_menu(app)?;
+            }
             let handle = app.handle().clone();
             chat.runtime()
                 .set_sink(Arc::new(move |status: &runtime::RuntimeStatus| {

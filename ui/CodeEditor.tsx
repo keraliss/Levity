@@ -42,7 +42,7 @@ import { bracketColors, changeGutter } from "./editorDecorations";
 import { EditorNavigation } from "./EditorNavigation";
 import { InlineEdit, type EditTarget } from "./InlineEdit";
 import { call } from "./ipc";
-import { hasModifier } from "./keys";
+import { hasModifier, shortcut } from "./keys";
 import {
   ArrowUpRight,
   Check,
@@ -584,7 +584,7 @@ export function CodeEditor({
         </div>
         {!preview && (
           <button
-            title="Wrap lines (⌥Z)"
+            title={`Wrap lines (${shortcut("⌥Z")})`}
             aria-pressed={wrap}
             onClick={() => setWrap((w) => !w)}
           >
@@ -592,7 +592,10 @@ export function CodeEditor({
           </button>
         )}
         {!preview && (
-          <button title="Edit with AI (⌘I)" onClick={startEdit}>
+          <button
+            title={`Edit with AI (${shortcut("⌘I")})`}
+            onClick={startEdit}
+          >
             <WandSparkles size={14} />
           </button>
         )}
@@ -609,8 +612,8 @@ export function CodeEditor({
           aria-label="Ask AI"
           title={
             selection
-              ? `Ask AI about lines ${selection.fromLine}–${selection.toLine} (⌘L)`
-              : "Ask AI about this file (⌘L)"
+              ? `Ask AI about lines ${selection.fromLine}–${selection.toLine} (${shortcut("⌘L")})`
+              : `Ask AI about this file (${shortcut("⌘L")})`
           }
           onClick={() => triggerAskAi()}
         >
@@ -623,7 +626,7 @@ export function CodeEditor({
           className={`editor-save ${dirty ? "active" : ""}`}
           disabled={!dirty || saving}
           aria-label="Save"
-          title="Save file (⌘S)"
+          title={`Save file (${shortcut("⌘S")})`}
           onClick={() => void triggerSave()}
         >
           <Save size={13} />

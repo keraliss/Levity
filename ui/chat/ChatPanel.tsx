@@ -63,6 +63,7 @@ import {
   type ToolStatus,
 } from "../chatApi";
 import type { Entry, Folder } from "../ipc";
+import { shortcut } from "../keys";
 import { folderFiles, fuzzyFilter } from "../files";
 import { ModelPicker, type Catalog } from "./ModelPicker";
 import {
@@ -1973,7 +1974,7 @@ export const ChatPanel = memo(function ChatPanel({
                 ? "Say what to change in the plan, or use the buttons above"
                 : "Type an answer here, or choose above"
               : busy
-                ? "Working… Enter queues, ⌘Enter stops and sends now"
+                ? `Working… Enter queues, ${shortcut("⌘Enter")} stops and sends now`
                 : kind === "claude"
                   ? "Ask Claude to build, fix or explain…"
                   : kind === "codex"

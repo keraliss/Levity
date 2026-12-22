@@ -202,6 +202,7 @@ test("runtime listener survives mounting a second subscriber before listener res
     };
   });
   await page.goto("/");
+  await expect(page.locator(".folder-label")).toContainText("sample");
 
   // Open a Local chat tab so both RuntimeFooter and ChatPanel subscribe to useRuntime() concurrently.
   await page.keyboard.press("Meta+n");
@@ -239,6 +240,7 @@ test("search disables stale actions, jumps to match line, and routes Ask AI to c
     };
   });
   await page.goto("/");
+  await expect(page.locator(".folder-label")).toContainText("sample");
 
   // Open search sidebar and run first query.
   await page.keyboard.press("Meta+Shift+f");

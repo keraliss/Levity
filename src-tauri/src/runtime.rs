@@ -1,6 +1,7 @@
 //! Managed local runtime: discovers GGUF files and runs at most one `llama-server` child
 //! (see "Managed local runtime" in docs/LOCAL_AGENT.md).
 
+use crate::platform::HostEnv;
 use crate::settings::{KV_CACHE_TYPES, Settings, expand_tilde};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
@@ -300,6 +301,7 @@ pub fn memory_bytes(pid: u32) -> Option<u64> {
 /// Resident memory of a process, via `ps` (works for any pid we own on macOS/Linux).
 pub fn rss_bytes(pid: u32) -> Option<u64> {
     let out = std::process::Command::new("ps")
+        .host_env()
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
         .ok()?;
@@ -656,6 +658,7 @@ impl Inner {
         let port = free_port()?;
         let mut command = tokio::process::Command::new(&binary);
         command
+            .host_env()
             .args(config.args(model, port, find_mmproj(Path::new(model)).as_deref()))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
