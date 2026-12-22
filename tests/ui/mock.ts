@@ -591,9 +591,13 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
             return null;
           }
           if (command === "search_files") {
-            const rows = await w.__test.onSearchFiles?.(args) ?? [];
+            const rows = (await w.__test.onSearchFiles?.(args)) ?? [];
             return {
-              matches: rows.map((row: any) => ({column: 0, highlights: [], ...row})),
+              matches: rows.map((row: any) => ({
+                column: 0,
+                highlights: [],
+                ...row,
+              })),
               truncated: false,
             };
           }
@@ -892,7 +896,11 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
             );
             return null;
           }
-          if (command === "chat_update" || command === "chat_close")
+          if (
+            command === "chat_update" ||
+            command === "chat_close" ||
+            command === "chat_stop_task"
+          )
             return null;
           throw new Error(`Unmocked command ${command}`);
         },

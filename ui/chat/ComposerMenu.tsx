@@ -244,7 +244,10 @@ export function UsageMeter({
           {windows.length > 0 ? (
             <div className="usage-list">
               {windows.map((w) => {
-                const pct = Math.max(0, Math.min(100, Math.round(w.usedPercent)));
+                const pct = Math.max(
+                  0,
+                  Math.min(100, Math.round(w.usedPercent)),
+                );
                 const reset = formatResetTime(w.resetsAt);
                 const wLevel = windowLevel(w);
                 return (

@@ -2,6 +2,7 @@
 //! `~` paths are accepted too (security is intentionally relaxed for this personal tool).
 
 use serde_json::{Value, json};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,10 +57,6 @@ fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> 
             "parameters": {"type": "object", "properties": properties, "required": required},
         }
     })
-}
-
-pub fn specs() -> Vec<Value> {
-    specs_with_bridge(false)
 }
 
 pub fn specs_with_bridge(include_agent_bridge: bool) -> Vec<Value> {
@@ -141,7 +138,7 @@ pub fn specs_with_bridge(include_agent_bridge: bool) -> Vec<Value> {
     if include_agent_bridge {
         list.push(tool(
             "list_agents",
-            "List other coding agents available in Levity (claude, agy/Antigravity, codex, local) and whether each is installed.",
+            "List other coding agents available in Levity (claude, agy/Antigravity, codex) and whether each is installed.",
             json!({}),
             &[],
         ));
@@ -304,38 +301,151 @@ fn read_file(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     if path.is_dir() {
         return Err(format!("{given} is a directory; use list_dir"));
     }
-    let bytes = std::fs::read(&path).map_err(|e| format!("Cannot read {given}: {e}"))?;
-    if bytes.iter().take(8000).any(|&b| b == 0) {
-        return Err(format!("{given} looks like a binary file"));
+    if path.exists() && !path.is_file() {
+        return Err(format!("{given} is not a regular file"));
     }
-    let text = String::from_utf8_lossy(&bytes);
     let offset = int_arg(args, "offset").unwrap_or(1).max(1) as usize;
     let limit = int_arg(args, "limit").unwrap_or(2000).max(1) as usize;
-    let total = text.lines().count();
+    let mut file = std::fs::File::open(&path).map_err(|e| format!("Cannot read {given}: {e}"))?;
+    let mut lines = LineWindow::new(offset, limit);
+    let mut buf = vec![0; 64 * 1024];
+    let mut read = 0;
+    let mut whole = true;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Cannot read {given}: {e}")),
+        };
+        if buf[..n]
+            .iter()
+            .take(8000usize.saturating_sub(read))
+            .any(|&b| b == 0)
+        {
+            return Err(format!("{given} looks like a binary file"));
+        }
+        read += n;
+        lines.push(&buf[..n]);
+        // The rest is only read to count its lines; do not go through gigabytes for that.
+        if lines.full && read >= READ_COUNT_LIMIT {
+            whole = false;
+            break;
+        }
+    }
+    if whole {
+        lines.finish();
+    }
+    let total = lines.total;
     if total == 0 {
         return Ok(format!("({given} is empty)"));
     }
     if offset > total {
         return Err(format!("offset {offset} is past the end ({total} lines)"));
     }
-    let mut out = String::new();
-    let mut last = offset;
-    for (i, line) in text.lines().enumerate().skip(offset - 1).take(limit) {
-        last = i + 1;
-        let line: String = if line.chars().count() > 2000 {
-            line.chars().take(2000).collect::<String>() + "…"
-        } else {
-            line.to_owned()
-        };
-        out.push_str(&format!("{:>6}\t{line}\n", i + 1));
-    }
+    let (mut out, last) = (lines.out, lines.last);
     if last < total {
         out.push_str(&format!(
-            "\n(Showing lines {offset}-{last} of {total}. Use offset={} to read more.)",
+            "\n(Showing lines {offset}-{last} of {}{total}. Use offset={} to read more.)",
+            if whole { "" } else { "more than " },
             last + 1
         ));
     }
     Ok(out)
+}
+
+/// Longest line `read_file` shows, in characters.
+const READ_LINE_CHARS: usize = 2000;
+/// Formatted text kept from one `read_file` call (cut further to `MAX_OUTPUT` in the end).
+const READ_CAPTURE_LIMIT: usize = 256 * 1024;
+/// Once the wanted lines are found, line counting stops after this many bytes.
+const READ_COUNT_LIMIT: usize = 256 * 1024 * 1024;
+
+/// Picks numbered lines out of a file that is fed in chunks, holding only what will be shown.
+struct LineWindow {
+    offset: usize,
+    limit: usize,
+    /// The start of the current line; bytes past what can be shown are only noted in `cut`.
+    line: Vec<u8>,
+    cut: bool,
+    started: bool,
+    out: String,
+    /// Number of the last line in `out`.
+    last: usize,
+    /// Complete lines seen so far.
+    total: usize,
+    full: bool,
+}
+
+impl LineWindow {
+    fn new(offset: usize, limit: usize) -> Self {
+        LineWindow {
+            offset,
+            limit,
+            line: Vec::new(),
+            cut: false,
+            started: false,
+            out: String::new(),
+            last: offset,
+            total: 0,
+            full: false,
+        }
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        for part in chunk.split_inclusive(|&b| b == b'\n') {
+            let (text, ended) = match part.strip_suffix(b"\n") {
+                Some(text) => (text, true),
+                None => (part, false),
+            };
+            self.started = true;
+            if !self.full && self.total + 1 >= self.offset {
+                // Room for the longest line in four-byte characters, and its line ending.
+                let room = (4 * READ_LINE_CHARS + 2).saturating_sub(self.line.len());
+                self.cut |= text.len() > room;
+                self.line.extend_from_slice(&text[..text.len().min(room)]);
+            }
+            if ended {
+                self.end_line(true);
+            }
+        }
+    }
+
+    /// The last line may lack a newline.
+    fn finish(&mut self) {
+        if self.started {
+            self.end_line(false);
+        }
+    }
+
+    fn end_line(&mut self, newline: bool) {
+        self.started = false;
+        self.total += 1;
+        if self.full || self.total < self.offset {
+            return;
+        }
+        let mut bytes = self.line.as_slice();
+        if newline && !self.cut {
+            bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+        }
+        let text = String::from_utf8_lossy(bytes);
+        let shown = text
+            .char_indices()
+            .nth(READ_LINE_CHARS)
+            .map_or(text.len(), |(end, _)| end);
+        let more = if shown < text.len() || self.cut {
+            "…"
+        } else {
+            ""
+        };
+        self.out
+            .push_str(&format!("{:>6}\t{}{more}\n", self.total, &text[..shown]));
+        self.last = self.total;
+        self.line.clear();
+        self.cut = false;
+        self.full =
+            self.total + 1 - self.offset >= self.limit || self.out.len() >= READ_CAPTURE_LIMIT;
+    }
 }
 
 fn write_file(args: &Value, ctx: &ToolContext) -> Result<String, String> {
@@ -609,27 +719,81 @@ async fn grep(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
         c.arg("-e").arg(pattern).arg("--").arg(&target);
         c
     };
-    let output = command
-        .current_dir(&ctx.cwd)
+    command.current_dir(&ctx.cwd);
+    run_search(command, GREP_TIMEOUT).await
+}
+
+const GREP_TIMEOUT: Duration = Duration::from_secs(60);
+/// Search output kept in memory; the search is stopped once it has printed this much.
+const GREP_CAPTURE_LIMIT: usize = 256 * 1024;
+
+/// Runs a grep-like command, keeping the matches found before an error, the output limit or
+/// the timeout stopped it.
+async fn run_search(
+    mut command: tokio::process::Command,
+    timeout: Duration,
+) -> Result<ToolOutput, String> {
+    let mut child = command
         .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
         .kill_on_drop(true)
-        .output()
-        .await
+        .spawn()
         .map_err(|e| format!("Cannot run search: {e}"))?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    match output.status.code() {
-        Some(0) => Ok(ToolOutput::ok(
-            stdout
-                .lines()
-                .map(|l| l.strip_prefix("./").unwrap_or(l))
-                .collect::<Vec<_>>()
-                .join("\n"),
+    let mut stdout = child.stdout.take().ok_or("Cannot read the search output")?;
+    let (stderr, stderr_task) = spawn_reader(child.stderr.take());
+    let mut found = Vec::new();
+    let mut chunk = vec![0; 16 * 1024];
+    let status = tokio::time::timeout(timeout, async {
+        while found.len() < GREP_CAPTURE_LIMIT {
+            match stdout.read(&mut chunk).await {
+                Ok(0) | Err(_) => return child.wait().await.ok(),
+                Ok(n) => found.extend_from_slice(&chunk[..n]),
+            }
+        }
+        None
+    })
+    .await;
+    let note = match &status {
+        Err(_) => Some(format!(
+            "search stopped after {} s; narrow the pattern or path",
+            timeout.as_secs()
         )),
-        Some(1) => Ok(ToolOutput::ok("No matches")),
-        _ => Err(format!(
+        Ok(None) => Some("more matches not shown; narrow the pattern or path".into()),
+        Ok(Some(_)) => None,
+    };
+    if note.is_some() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+        // The last line may be half a match.
+        found.truncate(found.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1));
+    }
+    drain_reader(
+        stderr_task,
+        tokio::time::Instant::now() + BASH_DRAIN_TIMEOUT,
+    )
+    .await;
+    let text = String::from_utf8_lossy(&found);
+    let mut lines: Vec<&str> = text
+        .lines()
+        .map(|l| l.strip_prefix("./").unwrap_or(l))
+        .collect();
+    let note = note.map(|n| format!("… ({n})"));
+    if !lines.is_empty() {
+        lines.extend(note.as_deref());
+        return Ok(ToolOutput::ok(lines.join("\n")));
+    }
+    match status {
+        Ok(Some(s)) if matches!(s.code(), Some(0 | 1)) => Ok(ToolOutput::ok("No matches")),
+        Ok(Some(_)) => Err(format!(
             "Search failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
+            stderr
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .render()
+                .trim()
         )),
+        _ => Err(note.unwrap_or_default()),
     }
 }
 
@@ -747,7 +911,10 @@ fn spawn_reader<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
 }
 
 async fn drain_reader(mut handle: tokio::task::JoinHandle<()>, deadline: tokio::time::Instant) {
-    if tokio::time::timeout_at(deadline, &mut handle).await.is_err() {
+    if tokio::time::timeout_at(deadline, &mut handle)
+        .await
+        .is_err()
+    {
         handle.abort();
     }
 }
@@ -794,8 +961,14 @@ async fn bash(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
         drain_reader(stdout_task, drain_deadline),
         drain_reader(stderr_task, drain_deadline),
     );
-    let mut text = stdout_buf.lock().unwrap_or_else(|e| e.into_inner()).render();
-    let err = stderr_buf.lock().unwrap_or_else(|e| e.into_inner()).render();
+    let mut text = stdout_buf
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .render();
+    let err = stderr_buf
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .render();
     if !err.trim().is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -871,12 +1044,33 @@ fn html_to_text(html: &str) -> String {
     lines.join("\n").trim().to_owned()
 }
 
+/// Body bytes read by `fetch_url` before giving up on the rest: far more than is shown, as
+/// markup and scripts are dropped from HTML.
+const FETCH_CAPTURE_LIMIT: usize = 4_000_000;
+
+/// Text of a body in the charset its content type names (reqwest does the decoding).
+async fn decode_body(
+    bytes: Vec<u8>,
+    content_type: Option<reqwest::header::HeaderValue>,
+) -> Result<String, String> {
+    let mut response = tauri::http::Response::new(bytes);
+    if let Some(value) = content_type {
+        response
+            .headers_mut()
+            .insert(reqwest::header::CONTENT_TYPE, value);
+    }
+    reqwest::Response::from(response)
+        .text()
+        .await
+        .map_err(|e| format!("Cannot read body: {e}"))
+}
+
 async fn fetch_url(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
     let url = required(args, "url")?.trim();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         return Err("Only http(s) URLs are supported".into());
     }
-    let response = ctx
+    let mut response = ctx
         .client
         .get(url)
         .header("User-Agent", "Levity/0.1")
@@ -885,17 +1079,36 @@ async fn fetch_url(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, String
         .await
         .map_err(|e| format!("Fetch failed: {e}"))?;
     let status = response.status();
-    let html = response
+    let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
+        .cloned();
+    let html = content_type
+        .as_ref()
         .and_then(|v| v.to_str().ok())
         .is_some_and(|t| t.contains("html"));
-    let body = response
-        .text()
-        .await
-        .map_err(|e| format!("Cannot read body: {e}"))?;
+    let mut bytes = Vec::new();
+    let mut cut = false;
+    while !cut
+        && let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|e| format!("Cannot read body: {e}"))?
+    {
+        let room = FETCH_CAPTURE_LIMIT - bytes.len();
+        cut = chunk.len() > room;
+        bytes.extend_from_slice(&chunk[..chunk.len().min(room)]);
+    }
+    drop(response);
+    let body = decode_body(bytes, content_type).await?;
     let body = if html { html_to_text(&body) } else { body };
-    let body = truncate(&body, MAX_FETCH);
+    let mut body = truncate(&body, MAX_FETCH);
+    if cut {
+        body.push_str(&format!(
+            "\n\n… (only the first {} MB were read)",
+            FETCH_CAPTURE_LIMIT / 1_000_000
+        ));
+    }
     if status.is_success() {
         Ok(ToolOutput::ok(body))
     } else {
@@ -917,7 +1130,9 @@ async fn ask_agent_tool(args: &Value, ctx: &ToolContext) -> Result<String, Strin
     let target = required(args, "agent")?.to_owned();
     let prompt = required(args, "prompt")?.to_owned();
     let allow_edits = bool_arg(args, "allow_edits");
-    let timeout_secs = int_arg(args, "timeout_seconds").unwrap_or(180).clamp(15, 600);
+    let timeout_secs = int_arg(args, "timeout_seconds")
+        .unwrap_or(180)
+        .clamp(15, 600);
     delegate
         .ask_agent(crate::mcp::DelegateRequest {
             target,
@@ -1113,14 +1328,17 @@ mod tests {
             std::fs::read_to_string(&target).unwrap(),
             "#!/bin/sh\necho v2\n"
         );
-        assert_eq!(target.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            target.metadata().unwrap().permissions().mode() & 0o777,
+            0o755
+        );
     }
 
     #[tokio::test]
     async fn bounded_capture_keeps_head_and_tail_and_drain_aborts_stuck_reader() {
         let mut cap = BoundedCapture::new(16, 16);
         cap.push(b"HEAD_0123456789_");
-        cap.push(&vec![b'x'; 200]);
+        cap.push(&[b'x'; 200]);
         cap.push(b"FINAL_ERROR_LINE");
         let rendered = cap.render();
         assert!(rendered.starts_with("HEAD_0123456789_"), "{rendered}");
@@ -1141,9 +1359,12 @@ mod tests {
 
     #[tokio::test]
     async fn local_agent_bridge_tools_respect_write_gate_and_delegate() {
-        assert_eq!(specs().len(), 8);
+        assert_eq!(specs_with_bridge(false).len(), 8);
         assert_eq!(specs_with_bridge(true).len(), 10);
-        assert!(!is_write_call("ask_agent", &json!({"agent": "claude", "prompt": "hi"})));
+        assert!(!is_write_call(
+            "ask_agent",
+            &json!({"agent": "claude", "prompt": "hi"})
+        ));
         assert!(!is_write_call(
             "ask_agent",
             &json!({"agent": "claude", "prompt": "hi", "allow_edits": false})
@@ -1180,7 +1401,11 @@ mod tests {
             delegate: Some(Arc::new(MockDelegate)),
         };
         let list = execute("list_agents", &json!({}), &c).await;
-        assert!(list.ok && list.output.contains("Claude Code"), "{}", list.output);
+        assert!(
+            list.ok && list.output.contains("Claude Code"),
+            "{}",
+            list.output
+        );
         let reply = execute(
             "ask_agent",
             &json!({"agent": "claude", "prompt": "check diff"}),
@@ -1189,5 +1414,178 @@ mod tests {
         .await;
         assert!(reply.ok);
         assert_eq!(reply.output, "from claude: check diff (edits=false)");
+    }
+
+    /// What `read_file` returned when it still loaded the whole file.
+    fn read_all_at_once(text: &str, offset: usize, limit: usize) -> String {
+        let total = text.lines().count();
+        let mut out = String::new();
+        let mut last = offset;
+        for (i, line) in text.lines().enumerate().skip(offset - 1).take(limit) {
+            last = i + 1;
+            let mut line = line.to_owned();
+            if line.chars().count() > 2000 {
+                line = line.chars().take(2000).collect::<String>() + "…";
+            }
+            out.push_str(&format!("{:>6}\t{line}\n", i + 1));
+        }
+        if last < total {
+            out.push_str(&format!(
+                "\n(Showing lines {offset}-{last} of {total}. Use offset={} to read more.)",
+                last + 1
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn read_file_streams_with_the_same_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ctx(dir.path());
+        let read = |args: Value| read_file(&args, &c);
+        let long = "é😀".repeat(1500);
+        // Lines and a character that cross the 64 KB chunk boundary.
+        let chunky = format!("{}\n{}é{}\n", "a".repeat(40_000), "b".repeat(25_534), "c");
+        let exact = format!("{}\nend", "😀".repeat(2000));
+        for text in [
+            "one\n",
+            "one\r\ntwo\r\n\r\nfour",
+            "\n\n\n",
+            "no newline\r",
+            &format!("{long}\n{long}"),
+            &chunky,
+            &exact,
+        ] {
+            std::fs::write(dir.path().join("f"), text).unwrap();
+            for (offset, limit) in [(1, 2000), (1, 1), (2, 1), (3, 5)] {
+                let got = read(json!({"path":"f","offset":offset,"limit":limit}));
+                if offset <= text.lines().count() {
+                    assert_eq!(
+                        got.unwrap(),
+                        read_all_at_once(text, offset, limit),
+                        "{text:.40}"
+                    );
+                } else {
+                    assert!(got.unwrap_err().contains("past the end"));
+                }
+            }
+        }
+        std::fs::write(dir.path().join("f"), "").unwrap();
+        assert_eq!(read(json!({"path":"f"})).unwrap(), "(f is empty)");
+        std::fs::write(dir.path().join("f"), "a\0b").unwrap();
+        assert!(read(json!({"path":"f"})).unwrap_err().contains("binary"));
+        assert!(read(json!({"path":"."})).unwrap_err().contains("directory"));
+        assert!(
+            read(json!({"path":"none"}))
+                .unwrap_err()
+                .contains("Cannot read")
+        );
+        if Path::new("/dev/zero").exists() {
+            assert!(
+                read(json!({"path":"/dev/zero"}))
+                    .unwrap_err()
+                    .contains("regular")
+            );
+        }
+    }
+
+    #[test]
+    fn read_file_holds_only_what_it_shows() {
+        // One endless line, and more lines than fit.
+        let mut lines = LineWindow::new(1, usize::MAX);
+        for _ in 0..1000 {
+            lines.push(&[b'x'; 4096]);
+        }
+        assert!(lines.line.len() <= 4 * READ_LINE_CHARS + 2);
+        lines.push(b"\n");
+        for _ in 0..100_000 {
+            lines.push(b"0123456789\n");
+        }
+        assert!(lines.full);
+        assert!(lines.out.len() < READ_CAPTURE_LIMIT + 10_000);
+        assert_eq!(lines.total, 100_001);
+        assert!(lines.last < 20_000);
+    }
+
+    fn sh(script: &str) -> tokio::process::Command {
+        let mut command = tokio::process::Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[tokio::test]
+    async fn searches_are_bounded_and_keep_partial_results() {
+        let long = Duration::from_secs(20);
+        let start = std::time::Instant::now();
+        let r = run_search(sh("exec yes ./src/a.rs:1:hit"), long)
+            .await
+            .unwrap();
+        assert!(start.elapsed() < long);
+        assert!(r.output.starts_with("src/a.rs:1:hit\n"));
+        assert!(r.output.len() < 2 * GREP_CAPTURE_LIMIT);
+        assert!(
+            r.output
+                .ends_with("hit\n… (more matches not shown; narrow the pattern or path)")
+        );
+
+        let short = Duration::from_millis(300);
+        let r = run_search(sh("echo a:1:x; printf half; exec sleep 20"), short)
+            .await
+            .unwrap();
+        assert!(
+            r.output.starts_with("a:1:x\n… (search stopped"),
+            "{}",
+            r.output
+        );
+        let e = run_search(sh("exec sleep 20"), short).await.err().unwrap();
+        assert!(e.contains("search stopped"), "{e}");
+        assert!(start.elapsed() < long);
+
+        // Exit code 2 with matches: some file could not be read.
+        let r = run_search(sh("echo a:1:x; echo denied >&2; exit 2"), long)
+            .await
+            .unwrap();
+        assert_eq!(r.output, "a:1:x");
+        let e = run_search(sh("echo bad regex >&2; exit 2"), long)
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(e, "Search failed: bad regex");
+        let r = run_search(sh("exit 1"), long).await.unwrap();
+        assert_eq!(r.output, "No matches");
+    }
+
+    /// Serves one response: `head`, then `chunk` over and over (or once).
+    fn serve(head: &'static str, chunk: Vec<u8>, endless: bool) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(format!("HTTP/1.1 200 OK\r\n{head}\r\n\r\n").as_bytes());
+            while stream.write_all(&chunk).is_ok() && endless {}
+        });
+        url
+    }
+
+    #[tokio::test]
+    async fn fetch_stops_reading_endless_bodies_and_keeps_charsets() {
+        let c = ctx(Path::new("/"));
+        let url = serve("Content-Type: text/plain", vec![b'x'; 65536], true);
+        let start = std::time::Instant::now();
+        let r = execute("fetch_url", &json!({"url": url}), &c).await;
+        assert!(start.elapsed() < Duration::from_secs(15));
+        assert!(
+            r.ok && r.output.ends_with("(only the first 4 MB were read)"),
+            "{:.200}",
+            r.output
+        );
+
+        let head = "Content-Type: text/html; charset=iso-8859-1\r\nConnection: close";
+        let url = serve(head, b"<p>caf\xe9</p>".to_vec(), false);
+        let r = execute("fetch_url", &json!({"url": url}), &c).await;
+        assert!(r.ok);
+        assert_eq!(r.output, "café");
     }
 }

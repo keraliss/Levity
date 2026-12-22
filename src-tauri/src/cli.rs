@@ -131,6 +131,21 @@ pub enum CliOut {
         args: Value,
         summary: String,
         parent: Option<String>,
+        /// Permission updates the CLI offers for "always allow" (`permission_suggestions`).
+        suggestions: Vec<Value>,
+    },
+    /// The CLI withdrew a permission request; it no longer wants an answer.
+    Withdrawn {
+        request_id: String,
+    },
+    /// Every subagent / background task known to the process, after a change.
+    Tasks(Vec<TaskInfo>),
+    /// The CLI reports the permission mode it now runs in.
+    Mode(String),
+    /// The CLI answered one of our control requests.
+    Control {
+        request_id: String,
+        error: Option<String>,
     },
     /// Text written by a subagent (not shown as main-chat text).
     SubagentText {
@@ -154,6 +169,47 @@ pub enum CliOut {
     Status(String),
     /// The turn ended; `Some` carries an error message.
     TurnDone(Option<String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TaskStatus {
+    Running,
+    Completed,
+    Failed,
+    Stopped,
+}
+
+/// A subagent or background command of an agent CLI, for the activity list.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskInfo {
+    pub id: String,
+    /// The Task/Agent (or Bash) call that started it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
+    /// `agent`, `shell`, or the CLI's own task type.
+    pub kind: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_type: Option<String>,
+    /// What it is doing right now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+    pub tool_uses: u64,
+    pub tokens: u64,
+    /// Keeps running after the turn that started it.
+    pub background: bool,
+    pub status: TaskStatus,
+    pub started_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+}
+
+impl TaskInfo {
+    pub fn running(&self) -> bool {
+        self.status == TaskStatus::Running
+    }
 }
 
 /// One subscription/quota rate-limit window (e.g. "5h", "7d", or a per-model quota bucket).

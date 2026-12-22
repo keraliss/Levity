@@ -435,8 +435,8 @@ export function ModelSettings({ onError }: { onError: (e: string) => void }) {
             </div>
             <p className="form-hint">
               Agents can call <code>ask_agent</code> and{" "}
-              <code>list_agents</code> to delegate between Claude Code,
-              Antigravity, Codex, and Local (read-only plan mode by default).
+              <code>list_agents</code> to delegate to Claude Code,
+              Antigravity and Codex (read-only plan mode by default).
               {bridge.agySynced
                 ? " Synced to Antigravity MCP config while Levity is open."
                 : ""}

@@ -75,6 +75,14 @@ pub fn args(o: &ExecOptions) -> Vec<String> {
             "-c".into(),
             format!("mcp_servers.levity.url={}", toml_string(url.trim())),
         ]);
+        // Codex must not give up before the bridge's own longest delegate timeout does.
+        args.extend([
+            "-c".into(),
+            format!(
+                "mcp_servers.levity.tool_timeout_sec={}",
+                crate::mcp::MAX_TIMEOUT_SECS + 60
+            ),
+        ]);
         if !o.mcp_headers.is_empty() {
             let pairs: Vec<String> = o
                 .mcp_headers
@@ -710,6 +718,7 @@ mod tests {
                 CliOut::Notice(..) => "notice",
                 CliOut::Status(_) => "status",
                 CliOut::TurnDone(_) => "done",
+                _ => "claude only",
             })
             .collect();
         assert_eq!(
@@ -821,6 +830,10 @@ mod tests {
         .join(" ");
         assert!(
             with_mcp.contains("-c mcp_servers.levity.url=\"http://127.0.0.1:4567/mcp\""),
+            "{with_mcp}"
+        );
+        assert!(
+            with_mcp.contains("-c mcp_servers.levity.tool_timeout_sec=660"),
             "{with_mcp}"
         );
         assert!(

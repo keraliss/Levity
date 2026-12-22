@@ -1,5 +1,8 @@
 //! Per-file git diff for the changes view: runs `git diff` and parses it into hunks.
 
+use std::ffi::OsStr;
+use std::ops::Range;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path};
 use std::process::Command;
 
@@ -65,7 +68,18 @@ struct Parsed {
     status: Option<FileStatus>,
     old_path: Option<String>,
     hunks: Vec<Hunk>,
+    /// Where each of `hunks` sits in the raw output, for building patches from git's own bytes.
+    spans: Vec<HunkSpan>,
     binary: bool,
+}
+
+/// Byte ranges in raw `git diff` output.
+#[derive(Debug, Clone)]
+struct HunkSpan {
+    /// The file header (`diff --git` up to the first `@@`) the hunk belongs to.
+    file: Range<usize>,
+    /// The hunk's lines after its `@@` line, including any `\ No newline` marker.
+    body: Range<usize>,
 }
 
 /// Parses `@@ -a[,b] +c[,d] @@ section` into `(a, b, c, d)`; omitted counts mean 1.
@@ -88,13 +102,20 @@ fn parse_hunk_header(line: &str) -> Option<(u32, u32, u32, u32)> {
 /// Parses `git diff` output for one file. Hunk bodies are consumed by the counts in
 /// their headers, so content lines that look like `---`/`+++` are never mistaken for
 /// file headers.
-fn parse_unified(text: &str) -> Parsed {
+fn parse_unified(raw: &[u8]) -> Parsed {
     let mut p = Parsed::default();
+    let mut file = 0..0;
+    let mut pos = 0;
     let (mut old_rem, mut new_rem) = (0u32, 0u32);
     let (mut old_no, mut new_no) = (0u32, 0u32);
 
-    for raw in text.split('\n') {
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
+    for bytes in raw.split_inclusive(|&b| b == b'\n') {
+        let start = pos;
+        pos += bytes.len();
+        // Line endings and invalid UTF-8 are only dropped for display.
+        let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+        let line = String::from_utf8_lossy(bytes.strip_suffix(b"\r").unwrap_or(bytes));
+        let line = line.as_ref();
 
         if old_rem > 0 || new_rem > 0 {
             let (kind, body) = match line.as_bytes().first() {
@@ -126,8 +147,9 @@ fn parse_unified(text: &str) -> Parsed {
                 new_no += 1;
                 new_rem = new_rem.saturating_sub(1);
             }
-            if let Some(h) = p.hunks.last_mut() {
+            if let (Some(h), Some(span)) = (p.hunks.last_mut(), p.spans.last_mut()) {
                 h.lines.push(dl);
+                span.body.end = pos;
             }
             continue;
         }
@@ -141,8 +163,23 @@ fn parse_unified(text: &str) -> Parsed {
                 new_lines: nl,
                 lines: Vec::new(),
             });
+            p.spans.push(HunkSpan {
+                file: file.clone(),
+                body: pos..pos,
+            });
             (old_rem, new_rem, old_no, new_no) = (ol, nl, os, ns);
-        } else if p.hunks.is_empty() {
+        } else if line.starts_with('\\') {
+            // The marker after a hunk's last line belongs to that hunk.
+            if let Some(span) = p.spans.last_mut() {
+                span.body.end = pos;
+            }
+        } else if line.starts_with("diff --git ") {
+            file = start..pos;
+        } else if p.spans.last().is_none_or(|s| s.file != file) {
+            file.end = pos;
+        }
+
+        if p.hunks.is_empty() {
             if line.starts_with("new file mode") {
                 p.status = Some(FileStatus::Added);
             } else if line.starts_with("deleted file mode") {
@@ -161,11 +198,20 @@ fn parse_unified(text: &str) -> Parsed {
     p
 }
 
+/// Git in `root`, taking paths literally and never waiting for a hidden prompt.
+fn command(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
+        .args(["--literal-pathspecs", "-c", "diff.relative=false"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .current_dir(root);
+    command
+}
+
 /// Runs git in `root` and returns stdout, or stderr as the error on failure.
 fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
-    let out = Command::new("git")
-        .arg("--literal-pathspecs")
-        .current_dir(root)
+    let out = command(root)
         .args(args)
         .output()
         .map_err(|e| format!("Failed to run git: {e}"))?;
@@ -176,7 +222,8 @@ fn git(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
     }
 }
 
-fn validate_relative(path: &str) -> Result<(), String> {
+/// Accepts paths below the folder git runs in, existing or not.
+pub fn validate_relative(path: &str) -> Result<(), String> {
     let ok = !path.is_empty()
         && Path::new(path)
             .components()
@@ -229,8 +276,10 @@ fn untracked_diff(root: &Path, path: &str) -> Result<FileDiff, String> {
 }
 
 /// Finds the old path if `path` is the target of a rename in the (staged) changes.
+/// Both are relative to `root`, which may be a subfolder of the repository; a file moved in
+/// from outside `root` counts as added, exactly like in the status list.
 fn find_rename_source(root: &Path, path: &str, staged: bool) -> Result<Option<String>, String> {
-    let mut args = vec!["diff", "-M", "--name-status", "-z"];
+    let mut args = vec!["diff", "-M", "--relative", "--name-status", "-z"];
     if staged {
         args.push("--cached");
     }
@@ -250,6 +299,31 @@ fn find_rename_source(root: &Path, path: &str, staged: bool) -> Result<Option<St
         }
     }
     Ok(None)
+}
+
+/// Git's own diff of one tracked file. The paths inside it are relative to the repository.
+fn raw_diff(
+    root: &Path,
+    path: &str,
+    old_path: Option<&str>,
+    staged: bool,
+) -> Result<Vec<u8>, String> {
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "-M",
+    ];
+    if staged {
+        args.push("--cached");
+    }
+    args.push("--");
+    args.extend(old_path);
+    args.push(path);
+    git(root, &args)
 }
 
 /// Returns the diff of one file, relative to `root`, either unstaged or staged.
@@ -274,17 +348,7 @@ pub fn file_diff(root: &Path, path: &str, staged: bool) -> Result<FileDiff, Stri
     }
 
     let old_path = find_rename_source(root, path, staged)?;
-    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M"];
-    if staged {
-        args.push("--cached");
-    }
-    args.push("--");
-    if let Some(old) = &old_path {
-        args.push(old);
-    }
-    args.push(path);
-    let out = git(root, &args)?;
-    let parsed = parse_unified(&String::from_utf8_lossy(&out));
+    let parsed = parse_unified(&raw_diff(root, path, old_path.as_deref(), staged)?);
 
     let status = if parsed.binary {
         FileStatus::Binary
@@ -306,40 +370,82 @@ pub fn file_diff(root: &Path, path: &str, staged: bool) -> Result<FileDiff, Stri
     })
 }
 
+/// The `@@` line for applying one hunk on its own. The side being patched (`old`, or `new` when
+/// the patch is applied in reverse) keeps its position; the other side is moved next to it, as
+/// the hunks before this one are not part of the patch. Git starts looking for the hunk there.
+fn lone_hunk_header(h: &Hunk, reverse: bool) -> String {
+    let (old, new) = (h.old_lines, h.new_lines);
+    // An empty side names the line before the change, a filled one its first line.
+    let beside = |start: u32, lines: u32, other: u32| match (lines, other) {
+        (0, 1..) => start + 1,
+        (1.., 0) => start.saturating_sub(1),
+        _ => start,
+    };
+    let (old_start, new_start) = if reverse {
+        (beside(h.new_start, new, old), h.new_start)
+    } else {
+        (h.old_start, beside(h.old_start, old, new))
+    };
+    format!("@@ -{old_start},{old} +{new_start},{new} @@\n")
+}
+
+/// The file header for a patch holding only content changes: git's own `+++` line (which is
+/// already quoted where needed) on both sides, so renames and mode changes are left alone.
+/// Created and deleted files keep git's full header.
+fn patch_header(header: &[u8]) -> Option<Vec<u8>> {
+    let mut lines = header.split_inclusive(|&b| b == b'\n');
+    if lines
+        .clone()
+        .any(|l| l.starts_with(b"new file mode") || l.starts_with(b"deleted file mode"))
+    {
+        return Some(header.to_vec());
+    }
+    let new = lines.find_map(|l| l.strip_prefix(b"+++ "))?;
+    let (quote, name) = match new.strip_prefix(b"\"b/") {
+        Some(name) => ("\"", name),
+        None => ("", new.strip_prefix(b"b/")?),
+    };
+    let mut out = Vec::new();
+    for side in ["--- ", "+++ "] {
+        out.extend_from_slice(side.as_bytes());
+        out.extend_from_slice(quote.as_bytes());
+        out.extend_from_slice(if side == "--- " { b"a/" } else { b"b/" });
+        out.extend_from_slice(name);
+    }
+    Some(out)
+}
+
 /// Stages (when `staged == false`) or unstages (when `staged == true`) a single hunk of `path`.
 pub fn apply_hunk(root: &Path, path: &str, hunk_index: usize, staged: bool) -> Result<(), String> {
     use std::io::Write;
     use std::process::Stdio;
-    validate_relative(path)?;
-    let diff = file_diff(root, path, staged)?;
-    if diff.status == FileStatus::Untracked {
+    if file_diff(root, path, staged)?.status == FileStatus::Untracked {
         // Untracked files can't be hunk-applied; stage the whole file.
         git(root, &["add", "--", path])?;
         return Ok(());
     }
-    let hunk = diff
-        .hunks
-        .get(hunk_index)
-        .ok_or_else(|| format!("Hunk #{hunk_index} not found"))?;
-    let old_p = diff.old_path.as_deref().unwrap_or(path);
-    let mut patch = format!("--- a/{old_p}\n+++ b/{path}\n{}\n", hunk.header);
-    for l in &hunk.lines {
-        let prefix = match l.kind {
-            LineKind::Add => '+',
-            LineKind::Del => '-',
-            LineKind::Context => ' ',
-        };
-        patch.push(prefix);
-        patch.push_str(&l.text);
-        patch.push('\n');
-    }
-    let mut args = vec!["apply", "--cached", "--unidiff-zero", "--recount"];
+    // The patch is cut out of git's own bytes: CR line endings, other encodings and missing
+    // final newlines would not survive the parsed form.
+    let old_path = find_rename_source(root, path, staged)?;
+    let raw = raw_diff(root, path, old_path.as_deref(), staged)?;
+    let parsed = parse_unified(&raw);
+    let (Some(hunk), Some(span)) = (parsed.hunks.get(hunk_index), parsed.spans.get(hunk_index))
+    else {
+        return Err(format!("Hunk #{hunk_index} not found"));
+    };
+    let mut patch =
+        patch_header(&raw[span.file.clone()]).ok_or("Could not read the diff's file header")?;
+    patch.extend_from_slice(lone_hunk_header(hunk, staged).as_bytes());
+    patch.extend_from_slice(&raw[span.body.clone()]);
+
+    // Paths in the diff start at the top of the repository, so the patch is applied there.
+    let top = git(root, &["rev-parse", "--show-toplevel"])?;
+    let top = Path::new(OsStr::from_bytes(top.strip_suffix(b"\n").unwrap_or(&top)));
+    let mut args = vec!["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn"];
     if staged {
         args.push("--reverse");
     }
-    let mut child = Command::new("git")
-        .arg("--literal-pathspecs")
-        .current_dir(root)
+    let mut child = command(top)
         .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -348,7 +454,7 @@ pub fn apply_hunk(root: &Path, path: &str, hunk_index: usize, staged: bool) -> R
         .map_err(|e| format!("Failed to run git apply: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(patch.as_bytes())
+            .write_all(&patch)
             .map_err(|e| format!("Failed to write patch: {e}"))?;
     }
     let out = child
@@ -629,7 +735,7 @@ index 1..2 100644
  tail
 +extra
 ";
-        let p = parse_unified(text);
+        let p = parse_unified(text.as_bytes());
         assert_eq!(p.status, None);
         assert!(!p.binary);
         assert_eq!(p.hunks.len(), 2);
@@ -657,17 +763,18 @@ index 1..2 100644
 
     #[test]
     fn parse_headers() {
-        let p =
-            parse_unified("diff --git a/x b/y\nsimilarity index 90%\nrename from x\nrename to y\n");
+        let p = parse_unified(
+            b"diff --git a/x b/y\nsimilarity index 90%\nrename from x\nrename to y\n",
+        );
         assert_eq!(p.status, Some(FileStatus::Renamed));
         assert_eq!(p.old_path.as_deref(), Some("x"));
         let p = parse_unified(
-            "diff --git a/x b/x\nnew file mode 100644\nBinary files /dev/null and b/x differ\n",
+            b"diff --git a/x b/x\nnew file mode 100644\nBinary files /dev/null and b/x differ\n",
         );
         assert_eq!(p.status, Some(FileStatus::Added));
         assert!(p.binary);
         let p = parse_unified(
-            "diff --git a/x b/x\ndeleted file mode 100644\nGIT binary patch\nliteral 0\n",
+            b"diff --git a/x b/x\ndeleted file mode 100644\nGIT binary patch\nliteral 0\n",
         );
         assert_eq!(p.status, Some(FileStatus::Deleted));
         assert!(p.binary);
@@ -697,5 +804,181 @@ index 1..2 100644
         apply_hunk(dir.path(), "f.txt", 0, true).unwrap();
         let staged_after = file_diff(dir.path(), "f.txt", true).unwrap();
         assert_eq!(staged_after.hunks.len(), 0);
+    }
+
+    fn git_out(dir: &Path, args: &[&str]) -> Vec<u8> {
+        git(dir, args).expect("git runs")
+    }
+
+    /// Stages every hunk one at a time (always the first one left), then unstages them again.
+    fn round_trip(dir: &Path, name: &str, base: &[u8], edited: &[u8], hunks: usize) {
+        write(dir, name, base);
+        commit_all(dir);
+        write(dir, name, edited);
+        let object = format!(":./{name}");
+        for left in (1..=hunks).rev() {
+            assert_eq!(file_diff(dir, name, false).unwrap().hunks.len(), left);
+            apply_hunk(dir, name, 0, false).unwrap();
+        }
+        assert_eq!(git_out(dir, &["cat-file", "blob", &object]), edited);
+        assert!(file_diff(dir, name, false).unwrap().hunks.is_empty());
+        for left in (1..=hunks).rev() {
+            assert_eq!(file_diff(dir, name, true).unwrap().hunks.len(), left);
+            apply_hunk(dir, name, left - 1, true).unwrap();
+        }
+        assert_eq!(git_out(dir, &["cat-file", "blob", &object]), base);
+    }
+
+    #[test]
+    fn hunks_keep_crlf_missing_newlines_and_other_encodings() {
+        let d = repo();
+        run(d.path(), &["config", "core.autocrlf", "false"]);
+        // Mnemonic or missing a/ b/ prefixes in the user's config must not matter.
+        run(d.path(), &["config", "diff.noprefix", "true"]);
+        let lines = |edit: &[(usize, &str)], eol: &str| -> String {
+            (1..=30)
+                .map(|n| {
+                    let text = edit.iter().find(|(at, _)| *at == n);
+                    text.map_or(format!("line {n}"), |(_, t)| t.to_string()) + eol
+                })
+                .collect()
+        };
+        let crlf = lines(&[], "\r\n");
+        let crlf_edit = lines(&[(2, "two"), (29, "x\r\ny")], "\r\n");
+        round_trip(
+            d.path(),
+            "crlf.txt",
+            crlf.as_bytes(),
+            crlf_edit.as_bytes(),
+            2,
+        );
+        // Only the line endings differ.
+        round_trip(d.path(), "eol.txt", b"a\nb\n", b"a\r\nb\n", 1);
+        let (old, new) = (lines(&[], "\n"), lines(&[(1, "one"), (30, "last")], "\n"));
+        for (name, a, b) in [
+            ("both.txt", old.trim_end(), new.trim_end()),
+            ("added newline.txt", old.trim_end(), new.as_str()),
+            ("lost.txt", old.as_str(), new.trim_end()),
+        ] {
+            round_trip(d.path(), name, a.as_bytes(), b.as_bytes(), 2);
+        }
+        round_trip(
+            d.path(),
+            "latin1 \u{e9}\t\"q\".txt",
+            b"caf\xe9\nb\n",
+            b"th\xe9\nb\n",
+            1,
+        );
+    }
+
+    #[test]
+    fn a_lone_hunk_lands_on_its_own_copy_of_repeated_text() {
+        let d = repo();
+        let block = "{\n  a\n  b\n  c\n}\n";
+        let base = block.repeat(12);
+        write(d.path(), "f.txt", &base);
+        commit_all(d.path());
+        // Ten new lines at the top shift the new side by two blocks; the second edit is
+        // surrounded by text that looks the same everywhere.
+        let edited = format!("{}{}", "new\n".repeat(10), base);
+        let at = edited.len() - 3 * block.len();
+        let edited = format!(
+            "{}{}",
+            &edited[..at],
+            edited[at..].replacen("  b\n", "  B\n", 1)
+        );
+        write(d.path(), "f.txt", &edited);
+        assert_eq!(file_diff(d.path(), "f.txt", false).unwrap().hunks.len(), 2);
+        apply_hunk(d.path(), "f.txt", 1, false).unwrap();
+        let at = base.len() - 3 * block.len();
+        let expected = format!(
+            "{}{}",
+            &base[..at],
+            base[at..].replacen("  b\n", "  B\n", 1)
+        );
+        assert_eq!(
+            String::from_utf8(git_out(d.path(), &["cat-file", "blob", ":f.txt"])).unwrap(),
+            expected
+        );
+        // Reverse: with both staged, unstaging the second one leaves only the first.
+        run(d.path(), &["add", "-A"]);
+        apply_hunk(d.path(), "f.txt", 1, true).unwrap();
+        assert_eq!(
+            String::from_utf8(git_out(d.path(), &["cat-file", "blob", ":f.txt"])).unwrap(),
+            format!("{}{}", "new\n".repeat(10), base)
+        );
+    }
+
+    #[test]
+    fn hunks_of_created_deleted_and_renamed_files() {
+        let d = repo();
+        let text: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+        write(d.path(), "gone.txt", "a\nb\n");
+        write(d.path(), "old.txt", &text);
+        commit_all(d.path());
+        let status = || {
+            String::from_utf8(git_out(d.path(), &["status", "--porcelain=v1", "-uall"])).unwrap()
+        };
+        fs::remove_file(d.path().join("gone.txt")).unwrap();
+        apply_hunk(d.path(), "gone.txt", 0, false).unwrap();
+        assert_eq!(status(), "D  gone.txt\n");
+        apply_hunk(d.path(), "gone.txt", 0, true).unwrap();
+        assert_eq!(status(), " D gone.txt\n");
+        run(d.path(), &["checkout", "--", "gone.txt"]);
+
+        write(d.path(), "new.txt", "x\ny\n");
+        apply_hunk(d.path(), "new.txt", 0, false).unwrap();
+        assert_eq!(status(), "A  new.txt\n");
+        apply_hunk(d.path(), "new.txt", 0, true).unwrap();
+        assert_eq!(status(), "?? new.txt\n");
+        fs::remove_file(d.path().join("new.txt")).unwrap();
+
+        // One hunk of a staged rename goes back; the rename and the other hunk stay.
+        run(d.path(), &["mv", "old.txt", "moved file.txt"]);
+        let edited = text
+            .replace("line 2\n", "two\n")
+            .replace("line 29\n", "x\n");
+        write(d.path(), "moved file.txt", &edited);
+        run(d.path(), &["add", "-A"]);
+        apply_hunk(d.path(), "moved file.txt", 0, true).unwrap();
+        assert_eq!(status(), "RM old.txt -> \"moved file.txt\"\n");
+        assert_eq!(
+            git_out(d.path(), &["cat-file", "blob", ":moved file.txt"]),
+            text.replace("line 29\n", "x\n").as_bytes()
+        );
+    }
+
+    #[test]
+    fn subfolder_paths_never_reach_the_same_name_at_the_top() {
+        let d = repo();
+        let sub = d.path().join("my app");
+        write(d.path(), "README.md", "top\n");
+        write(&sub, "README.md", "sub\n");
+        write(&sub, "old name.txt", "a\nb\nc\nd\ne\nf\ng\nh\n");
+        commit_all(d.path());
+        write(d.path(), "README.md", "top edited\n");
+        write(&sub, "README.md", "sub edited\n");
+        let diff = file_diff(&sub, "README.md", false).unwrap();
+        assert_eq!(diff.path, "README.md");
+        assert_eq!(diff.hunks[0].lines[1].text, "sub edited");
+        apply_hunk(&sub, "README.md", 0, false).unwrap();
+        let staged = || git_out(d.path(), &["diff", "--cached", "--name-only", "-z"]);
+        assert_eq!(staged(), b"my app/README.md\0");
+        apply_hunk(&sub, "README.md", 0, true).unwrap();
+        assert_eq!(staged(), b"");
+
+        run(&sub, &["mv", "old name.txt", "new name.txt"]);
+        write(&sub, "new name.txt", "a\nb\nc\nd\ne\nf\ng\nH\n");
+        run(&sub, &["add", "new name.txt"]);
+        let diff = file_diff(&sub, "new name.txt", true).unwrap();
+        assert_eq!(diff.status, FileStatus::Renamed);
+        assert_eq!(diff.old_path.as_deref(), Some("old name.txt"));
+        apply_hunk(&sub, "new name.txt", 0, true).unwrap();
+        assert!(
+            file_diff(&sub, "new name.txt", true)
+                .unwrap()
+                .hunks
+                .is_empty()
+        );
     }
 }

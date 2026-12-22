@@ -1,5 +1,12 @@
 import { createRoot } from "react-dom/client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type RefCallback,
+} from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowDown,
@@ -64,6 +71,7 @@ import {
   workspaceStateSet,
   type ChatState,
   type ConversationSummary,
+  type DiffHunk,
   type FileDiff,
   type GhStatus,
   type GitRemoteInfo,
@@ -73,9 +81,13 @@ import { DiffView } from "./DiffView";
 import type { Location as DefinitionLocation } from "./definitions";
 import { FileIcon } from "./EditorNavigation";
 import { CodeEditor, type EditorMemory } from "./CodeEditor";
-import { CommandPalette, type PaletteAction } from "./CommandPalette";
+import {
+  CommandPalette,
+  QuickOpen,
+  type PaletteAction,
+} from "./CommandPalette";
 import { SearchPanel } from "./SearchPanel";
-import { folderFiles, invalidateFiles } from "./files";
+import { folderFiles, invalidateFiles, toLf, withEndings } from "./files";
 import { sha256Hex } from "./sha256";
 import { THEMES, applyTheme, loadTheme, type ThemeId } from "./themes";
 import "./styles.css";
@@ -114,7 +126,10 @@ type Viewer = {
   key: string;
   path: string;
   projectPath?: string;
+  /** Loaded text with LF line endings, which is what the editor works in. */
   text: string;
+  /** The same text exactly as on disk, so a save keeps the file's line endings. */
+  disk?: string;
   /** SHA-256 hex of the last loaded/saved disk text, for optimistic conflict checks on save. */
   baseSha256?: string;
   draft?: string;
@@ -144,6 +159,84 @@ const kindOf = (agent?: string): Tab["kind"] =>
       : agent === "agy"
         ? "Antigravity"
         : "Local";
+// These take plain strings: chat panels may report states newer than ChatState.
+const isWorkingState = (state?: string) =>
+  state === "working" || state === "waiting";
+/** The main turn is idle, but agents it started are still running. */
+const isBackgroundState = (state?: string) => state === "background";
+/** What closing these tabs would interrupt, worded for a confirmation. */
+function runningWork(
+  tabs: Tab[],
+  chatStates: Record<number, string>,
+  sessionStates: Record<number, SessionStatus>,
+): { reason: string; them: "it" | "them" } | null {
+  const chats = tabs.filter((t) => !t.terminal);
+  const terminals = tabs.filter(
+    (t) =>
+      t.terminal && ["starting", "running"].includes(sessionStates[t.id] ?? ""),
+  ).length;
+  const background = chats.some((t) => isBackgroundState(chatStates[t.id]));
+  const reasons = [
+    chats.some((t) => isWorkingState(chatStates[t.id])) &&
+      "an agent is still working",
+    background && "background agents are still running",
+    terminals === 1 && "an agent terminal is still running",
+    terminals > 1 && `${terminals} agent terminals are still running`,
+  ].filter((r): r is string => Boolean(r));
+  if (!reasons.length) return null;
+  const text = reasons.join(" and ");
+  return {
+    reason: text[0].toUpperCase() + text.slice(1),
+    them: reasons.length > 1 || background || terminals > 1 ? "them" : "it",
+  };
+}
+type ChatCallbacks = Pick<
+  ComponentProps<typeof ChatPanel>,
+  | "onConversation"
+  | "onWrites"
+  | "onTouched"
+  | "onHandoff"
+  | "onOpenTerminal"
+  | "onHistory"
+  | "onOpenSettings"
+  | "onTitle"
+  | "onState"
+> & { handleRef: RefCallback<ChatHandle> };
+/** Wrappers whose identity never changes but which always run the latest version. */
+function useStableCallbacks<
+  T extends Record<string, (...args: never[]) => unknown>,
+>(latest: T): T {
+  const ref = useRef(latest);
+  ref.current = latest;
+  const [stable] = useState(
+    () =>
+      Object.fromEntries(
+        Object.keys(latest).map((key) => [
+          key,
+          (...args: never[]) => ref.current[key](...args),
+        ]),
+      ) as T,
+  );
+  return stable;
+}
+/** Where a hunk the user is looking at sits in a freshly loaded diff, or -1. */
+function findHunk(shown: DiffHunk, fresh: DiffHunk[]) {
+  const matches = fresh
+    .map((hunk, index) => ({ hunk, index }))
+    .filter(
+      ({ hunk }) =>
+        hunk.lines.length === shown.lines.length &&
+        hunk.lines.every(
+          (l, i) =>
+            l.kind === shown.lines[i].kind && l.text === shown.lines[i].text,
+        ),
+    );
+  const exact = matches.find(({ hunk }) => hunk.header === shown.header);
+  // Edits elsewhere only move the hunk; two equal candidates are ambiguous.
+  return (
+    (exact ?? (matches.length === 1 ? matches[0] : undefined))?.index ?? -1
+  );
+}
 type Layout = {
   files: boolean;
   changes: boolean;
@@ -356,6 +449,88 @@ function RuntimeFooter({ onError }: { onError: (e: string) => void }) {
   );
 }
 
+/** Message box, amend toggle and commit button; typing re-renders only this. */
+function CommitForm({
+  draft,
+  changes,
+  staged,
+  amend,
+  busy,
+  onAmend,
+  onCommit,
+}: {
+  /** Keeps the message while the panel is hidden or moved. */
+  draft: { current: string };
+  changes: number;
+  staged: number;
+  amend: boolean;
+  busy: boolean;
+  onAmend: (checked: boolean) => void;
+  onCommit: () => Promise<boolean>;
+}) {
+  const [message, setMessage] = useState(draft.current);
+  const canSubmit = (changes > 0 || amend) && Boolean(message.trim()) && !busy;
+  const submit = () => {
+    if (!canSubmit) return;
+    void onCommit().then((ok) => {
+      if (ok) setMessage("");
+    });
+  };
+  return (
+    <>
+      <textarea
+        id="commit"
+        placeholder="What changed?"
+        value={message}
+        onChange={(e) => {
+          draft.current = e.target.value;
+          setMessage(e.target.value);
+        }}
+        onKeyDown={(e) => {
+          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+            e.preventDefault();
+            submit();
+          }
+        }}
+      />
+      <label className="amend-check">
+        <input
+          type="checkbox"
+          checked={amend}
+          onChange={(e) => onAmend(e.target.checked)}
+        />
+        <span>Amend last commit</span>
+      </label>
+      <button
+        className="commit"
+        disabled={!canSubmit}
+        title={
+          !changes && !amend
+            ? "No changes to commit"
+            : !message.trim()
+              ? "Write a commit message first"
+              : amend
+                ? "Amend the last commit with this message and staged changes"
+                : staged
+                  ? "Commit the staged changes"
+                  : "Nothing is staged: stage and commit every change"
+        }
+        onClick={submit}
+      >
+        <GitCommitHorizontal size={15} />
+        {busy
+          ? "Working…"
+          : amend
+            ? "Amend commit"
+            : staged || !changes
+              ? "Commit changes"
+              : "Commit all changes"}
+        <kbd>⌘ ↵</kbd>
+      </button>
+    </>
+  );
+}
+
 interface WindowInfo {
   label: string;
   name: string;
@@ -423,6 +598,7 @@ function App() {
   const [history, setHistory] = useState(false);
   const [chatStates, setChatStates] = useState<Record<number, ChatState>>({});
   const chatHandles = useRef(new Map<number, ChatHandle>());
+  const chatCallbacks = useRef(new Map<number, ChatCallbacks>());
   const pendingChat = useRef(
     new Map<number, { text: string; mode: "insert" | "send" | "focus" }>(),
   );
@@ -454,7 +630,9 @@ function App() {
     text: string;
     url?: string;
   } | null>(null);
-  const [message, setMessage] = useState("");
+  const commitDraft = useRef("");
+  /** Bumped to start over with an empty commit message. */
+  const [commitForm, setCommitForm] = useState(0);
   const [busy, setBusy] = useState(false);
   const [viewers, setViewers] = useState<Viewer[]>([]);
   const historyByProject = useRef(new Map<string, DefinitionLocation[]>());
@@ -515,7 +693,6 @@ function App() {
   const [activeTerminal, setActiveTerminal] = useState(1);
   const nextTerminal = useRef(2);
   const [quick, setQuick] = useState(false);
-  const [query, setQuery] = useState("");
   const [allFiles, setAllFiles] = useState<Entry[]>([]);
   const [fsChange, setFsChange] = useState<FsChange>({ n: 0, dirs: [] });
   const [recents, setRecents] = useState<RecentFolder[]>([]);
@@ -531,6 +708,8 @@ function App() {
   activeViewRef.current = activeView;
   const chatStatesRef = useRef(chatStates);
   chatStatesRef.current = chatStates;
+  const sessionStatesRef = useRef(sessionStates);
+  sessionStatesRef.current = sessionStates;
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
   const viewersRef = useRef(viewers);
@@ -636,10 +815,12 @@ function App() {
     () => localStorage.setItem("levity.layout", JSON.stringify(layout)),
     [layout],
   );
+  /** Projects with a status run in flight; true when it must run once more. */
+  const statusRuns = useRef(new Map<string, boolean>());
   const loadStatus = useCallback(() => {
-    const reqGen = ++gitStatusGen.current;
     const targetPath = folder?.path;
     if (!targetPath) {
+      gitStatusGen.current++;
       setBranch("");
       setAheadBehind({ ahead: 0, behind: 0 });
       setChanges([]);
@@ -647,67 +828,106 @@ function App() {
       setRemoteInfo(null);
       return;
     }
-    void call<string>("git_status", { projectPath: targetPath })
-      .then((raw) => {
-        if (
-          gitStatusGen.current !== reqGen ||
-          folderRef.current?.path !== targetPath
-        )
-          return;
-        const s = parseStatus(raw);
-        setBranch(s.branch);
-        setAheadBehind({ ahead: s.ahead, behind: s.behind });
-        setChanges(s.changes);
-        setGitError("");
-        void gitRemoteInfo(targetPath)
-          .then((info) => {
-            if (
-              gitStatusGen.current !== reqGen ||
-              folderRef.current?.path !== targetPath
-            )
-              return;
-            setRemoteInfo(info);
-          })
-          .catch(() => {
-            if (
-              gitStatusGen.current !== reqGen ||
-              folderRef.current?.path !== targetPath
-            )
-              return;
-            setRemoteInfo(null);
-          });
-      })
-      .catch((e) => {
-        if (
-          gitStatusGen.current !== reqGen ||
-          folderRef.current?.path !== targetPath
-        )
-          return;
-        setGitError(String(e));
-        setBranch("");
-        setAheadBehind({ ahead: 0, behind: 0 });
-        setChanges([]);
-        setRemoteInfo(null);
-      });
+    const runs = statusRuns.current;
+    if (runs.has(targetPath)) {
+      runs.set(targetPath, true);
+      return;
+    }
+    const run = async () => {
+      runs.set(targetPath, false);
+      const reqGen = ++gitStatusGen.current;
+      const current = () =>
+        gitStatusGen.current === reqGen &&
+        folderRef.current?.path === targetPath;
+      try {
+        const s = parseStatus(
+          await call<string>("git_status", { projectPath: targetPath }),
+        );
+        if (current()) {
+          setBranch(s.branch);
+          setAheadBehind({ ahead: s.ahead, behind: s.behind });
+          setChanges(s.changes);
+          setGitError("");
+          const info = await gitRemoteInfo(targetPath).catch(() => null);
+          if (current()) setRemoteInfo(info);
+        }
+      } catch (e) {
+        if (current()) {
+          setGitError(String(e));
+          setBranch("");
+          setAheadBehind({ ahead: 0, behind: 0 });
+          setChanges([]);
+          setRemoteInfo(null);
+        }
+      }
+      const again = runs.get(targetPath);
+      runs.delete(targetPath);
+      if (again && folderRef.current?.path === targetPath) void run();
+    };
+    void run();
   }, [folder]);
+  useEffect(() => setPublishNotice(null), [folder]);
+  // Every refresh (and folder change) reloads the status exactly once.
+  useEffect(loadStatus, [loadStatus, refresh]);
   useEffect(() => {
-    setPublishNotice(null);
-    loadStatus();
     if (!folder) return;
     // The file watcher does the real work; this is a slow fallback.
-    const timer = setInterval(() => {
-      loadStatus();
-      setRefresh((value) => value + 1);
-    }, 15000);
-    return () => clearInterval(timer);
-  }, [loadStatus]);
+    const poll = () => {
+      if (!document.hidden) setRefresh((value) => value + 1);
+    };
+    const timer = setInterval(poll, 15000);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+    };
+  }, [folder]);
+  /** Bring open diffs up to date in place, without selecting or reordering them. */
+  const reloadDiffs = useCallback(
+    (projectPath: string, touched: (path: string) => boolean) => {
+      for (const v of viewersRef.current) {
+        if (!v.diff || v.projectPath !== projectPath || !touched(v.path))
+          continue;
+        const reqId = (viewerReqGen.current.get(v.key) ?? 0) + 1;
+        viewerReqGen.current.set(v.key, reqId);
+        const update = (next: (item: Viewer) => Viewer) => {
+          if (viewerReqGen.current.get(v.key) !== reqId) return;
+          setViewers((items) =>
+            items.map((item) => (item.key === v.key ? next(item) : item)),
+          );
+        };
+        gitFileDiff(v.path, Boolean(v.staged), projectPath).then(
+          (fileDiff) =>
+            update((item) =>
+              !item.error &&
+              JSON.stringify(item.fileDiff) === JSON.stringify(fileDiff)
+                ? item
+                : { ...item, fileDiff, error: undefined },
+            ),
+          (e) =>
+            update((item) =>
+              item.fileDiff
+                ? item
+                : {
+                    ...item,
+                    error: String(e instanceof Error ? e.message : e),
+                  },
+            ),
+        );
+      }
+    },
+    [],
+  );
   useEffect(() => {
     if (!folder || !desktop) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const watchProject = folder.path;
-    void onFsChanged(({ paths }) => {
+    const changedPaths = new Set<string>();
+    let gitChanged = false;
+    void onFsChanged(({ paths, git }) => {
+      if (git) gitChanged = true;
       if (paths.length) {
         const dirs = new Set<string>();
         for (const raw of paths) {
@@ -722,6 +942,7 @@ function App() {
         const touchedSet = new Set(
           paths.map((r) => r.replace(/^\.\//, "").replace(/\/+$/, "")),
         );
+        touchedSet.forEach((path) => changedPaths.add(path));
         for (const v of viewersRef.current) {
           if (
             !v.diff &&
@@ -738,6 +959,7 @@ function App() {
               .then((fresh) => {
                 if (viewerReqGen.current.get(v.key) !== reqId) return;
                 const freshSha = sha256Hex(fresh);
+                const text = toLf(fresh);
                 setViewers((items) =>
                   items.map((item) =>
                     item.key === v.key &&
@@ -745,7 +967,8 @@ function App() {
                     !item.dirty
                       ? {
                           ...item,
-                          text: fresh,
+                          text,
+                          disk: fresh,
                           baseSha256: freshSha,
                           error: undefined,
                         }
@@ -758,7 +981,15 @@ function App() {
         }
       }
       clearTimeout(timer);
-      timer = setTimeout(loadStatus, 120);
+      timer = setTimeout(() => {
+        loadStatus();
+        const touched = new Set(changedPaths);
+        // The index or HEAD moved: any diff may differ now.
+        const all = gitChanged;
+        changedPaths.clear();
+        gitChanged = false;
+        reloadDiffs(watchProject, (path) => all || touched.has(path));
+      }, 120);
     })
       .then((fn) => {
         if (disposed) fn();
@@ -770,10 +1001,7 @@ function App() {
       clearTimeout(timer);
       unlisten?.();
     };
-  }, [folder, loadStatus]);
-  useEffect(() => {
-    loadStatus();
-  }, [refresh]);
+  }, [folder, loadStatus, reloadDiffs]);
   const loadWindows = () =>
     void call<WindowInfo[]>("windows_list")
       .then((list) => setWindows(Array.isArray(list) ? list : []))
@@ -822,10 +1050,10 @@ function App() {
     try {
       void getCurrentWindow()
         .onCloseRequested(async (event) => {
-          const working = Object.entries(chatStatesRef.current).some(
-            ([id, state]) =>
-              (state === "working" || state === "waiting") &&
-              !tabsRef.current.find((t) => t.id === Number(id))?.terminal,
+          const working = runningWork(
+            tabsRef.current,
+            chatStatesRef.current,
+            sessionStatesRef.current,
           );
           const hasDirty = viewersRef.current.some((v) => v.dirty);
           if (
@@ -833,9 +1061,9 @@ function App() {
             !(await confirmRef.current(
               "Close window?",
               working && hasDirty
-                ? "An agent is still working and you have unsaved file edits. Close the window anyway?"
+                ? `${working.reason}, and you have unsaved file edits. Close the window anyway?`
                 : working
-                  ? "An agent is still working in this window. Stop it and close the window? Conversations stay in history."
+                  ? `${working.reason} in this window. Stop ${working.them} and close the window? Conversations stay in history.`
                   : "You have unsaved file edits in this window. Close without saving?",
               "Close window",
             ))
@@ -899,6 +1127,22 @@ function App() {
       report(String(e));
     }
   };
+  /** Drop everything kept per tab. Every way of closing a tab goes through here. */
+  const forgetTab = (id: number) => {
+    const without = <T,>(all: Record<number, T>) => {
+      if (!(id in all)) return all;
+      const next = { ...all };
+      delete next[id];
+      return next;
+    };
+    setWrites(without);
+    setTouched(without);
+    setSessionStates(without);
+    setChatStates(without);
+    chatHandles.current.delete(id);
+    pendingChat.current.delete(id);
+    chatCallbacks.current.delete(id);
+  };
   const openPath = async (path: string) => {
     setFolderMenu(false);
     try {
@@ -937,7 +1181,8 @@ function App() {
         setViewers([]);
         setActiveView(null);
         setAmendByProject({});
-        setMessage("");
+        commitDraft.current = "";
+        setCommitForm((n) => n + 1);
         setBranch("");
         setAheadBehind({ ahead: 0, behind: 0 });
         setChanges([]);
@@ -945,11 +1190,8 @@ function App() {
         setRemoteInfo(null);
         const firstTab = nextTab.current++;
         setActive(firstTab);
+        tabsRef.current.forEach((t) => forgetTab(t.id));
         setTabs([{ id: firstTab, kind: "Claude", projectPath: f.path }]);
-        setSessionStates({});
-        setChatStates({});
-        setWrites({});
-        setTouched({});
         const firstTerm = nextTerminal.current++;
         setTerminals([firstTerm]);
         setTerminalProjects({ [firstTerm]: f.path });
@@ -995,7 +1237,11 @@ function App() {
       );
       setActive(saved?.active ?? targetTabs[0]?.id ?? 0);
       setActiveView(saved?.activeView ?? null);
-      setActiveTerminal(saved?.activeTerminal ?? targetTerms[0] ?? 0);
+      setActiveTerminal(
+        targetTerms.find((id) => id === saved?.activeTerminal) ??
+          targetTerms[0] ??
+          0,
+      );
       setAllFiles([]);
       setRefresh((v) => v + 1);
     } catch (e) {
@@ -1060,11 +1306,10 @@ function App() {
   /** Close one project tab in this window, confirming if an agent is mid-turn or buffers are dirty. */
   const closeProjectTab = async (path: string) => {
     const pTabs = tabsRef.current.filter((t) => t.projectPath === path);
-    const working = pTabs.some(
-      (t) =>
-        !t.terminal &&
-        (chatStatesRef.current[t.id] === "working" ||
-          chatStatesRef.current[t.id] === "waiting"),
+    const working = runningWork(
+      pTabs,
+      chatStatesRef.current,
+      sessionStatesRef.current,
     );
     const dirtyFiles = viewersRef.current.filter(
       (v) => v.projectPath === path && v.dirty,
@@ -1078,10 +1323,10 @@ function App() {
         dirtyFiles.length > 3 ? ` and ${dirtyFiles.length - 3} more` : "";
       const body =
         working && dirtyFiles.length > 0
-          ? `An agent is still working and you have unsaved edits in ${dirtySummary}${extraCount}. Stop the agent, discard unsaved edits, and close this project tab?`
+          ? `${working.reason}, and you have unsaved edits in ${dirtySummary}${extraCount}. Stop ${working.them}, discard unsaved edits, and close this project tab?`
           : dirtyFiles.length > 0
             ? `You have unsaved edits in ${dirtySummary}${extraCount}. Close this project tab without saving?`
-            : "An agent is still working in this project. Stop it and close the tab?";
+            : `${working?.reason} in this project. Stop ${working?.them} and close the tab?`;
       if (
         !(await confirm(
           "Close project tab?",
@@ -1099,6 +1344,9 @@ function App() {
       terminals.filter((id) => terminalProjects[id] === path),
     );
     setProjects(remaining);
+    tabsRef.current
+      .filter((t) => t.projectPath === path)
+      .forEach((t) => forgetTab(t.id));
     setTabs((list) => list.filter((t) => t.projectPath !== path));
     historyByProject.current.delete(path);
     for (const v of viewers)
@@ -1165,6 +1413,9 @@ function App() {
           }));
         if (restored.length) {
           const restoredActive = (restored[saved.active] ?? restored[0]).id;
+          tabsRef.current
+            .filter((t) => opts.replace || t.projectPath === f.path)
+            .forEach((t) => forgetTab(t.id));
           if (opts.replace) {
             setTabs(restored);
           } else {
@@ -1219,21 +1470,27 @@ function App() {
     restoredProjects.current.add(f.path);
   };
   const closeAgent = async (id: number) => {
-    const tab = tabs.find((t) => t.id === id);
-    const chatState = chatStates[id];
+    // Refs, not this render's values: shortcuts can fire before a re-render.
+    const tab = tabsRef.current.find((t) => t.id === id);
+    if (!tab) return;
+    const working =
+      !tab.terminal && runningWork([tab], chatStatesRef.current, {});
     if (
-      !tab?.terminal &&
-      (chatState === "working" || chatState === "waiting") &&
+      working &&
       !(await confirm(
-        `Close ${tab?.kind ?? "agent"} chat?`,
-        "The agent is still working. Stop it and close this tab? The conversation stays in history.",
+        `Close ${tab.kind} chat?`,
+        `${
+          isBackgroundState(chatStatesRef.current[id])
+            ? working.reason
+            : "The agent is still working"
+        }. Stop ${working.them} and close this tab? The conversation stays in history.`,
         "Close tab",
       ))
     )
       return;
     if (
-      tab?.terminal &&
-      tab?.started &&
+      tab.terminal &&
+      tab.started &&
       !(await confirm(
         "Close agent session?",
         `Stop this ${tab.kind} process and close its tab?`,
@@ -1242,27 +1499,13 @@ function App() {
     )
       return;
     setTabs((items) => items.filter((item) => item.id !== id));
-    setWrites((all) => {
-      const next = { ...all };
-      delete next[id];
-      return next;
-    });
-    setTouched((all) => {
-      const next = { ...all };
-      delete next[id];
-      return next;
-    });
-    setSessionStates((states) => {
-      const next = { ...states };
-      delete next[id];
-      return next;
-    });
-    setChatStates((states) => {
-      const next = { ...states };
-      delete next[id];
-      return next;
-    });
-    chatHandles.current.delete(id);
+    forgetTab(id);
+  };
+  const newTerminal = () => {
+    const id = nextTerminal.current++;
+    setTerminals((t) => [...t, id]);
+    if (folder) setTerminalProjects((m) => ({ ...m, [id]: folder.path }));
+    setActiveTerminal(id);
   };
   const closeTerminal = async (id: number) => {
     if (
@@ -1275,8 +1518,13 @@ function App() {
     )
       return;
     setTerminals((items) => items.filter((item) => item !== id));
-    if (activeTerminal === id)
-      setActiveTerminal(terminals.find((item) => item !== id) ?? 0);
+    setTerminalProjects((m) => {
+      const next = { ...m };
+      delete next[id];
+      return next;
+    });
+    const next = projectTerminals.find((item) => item !== id) ?? 0;
+    setActiveTerminal((current) => (current === id ? next : current));
   };
   const startAgent = () => {
     if (!folder) {
@@ -1366,7 +1614,8 @@ function App() {
         key,
         path,
         projectPath: targetProject,
-        text,
+        text: toLf(text),
+        disk: text,
         baseSha256: sha256Hex(text),
         diff: false,
         jumpTo: jump,
@@ -1519,11 +1768,11 @@ function App() {
       await call("git_action", {
         action: act,
         path,
-        message,
+        message: commitDraft.current,
         ...(targetProject ? { projectPath: targetProject } : {}),
       });
       if (act === "commit" || act === "amend") {
-        setMessage("");
+        commitDraft.current = "";
         if (targetProject) {
           setAmendByProject((m) => ({ ...m, [targetProject]: false }));
         }
@@ -1536,12 +1785,6 @@ function App() {
     } finally {
       setBusy(false);
     }
-  };
-  const canSubmitCommit =
-    (changes.length > 0 || amendCommit) && Boolean(message.trim()) && !busy;
-  const submitCommit = () => {
-    if (!canSubmitCommit) return;
-    void action(amendCommit ? "amend" : "commit");
   };
   const addTab = (kind: Tab["kind"], extra: Partial<Tab> = {}) => {
     const id = nextTab.current++;
@@ -1616,6 +1859,69 @@ function App() {
       else handle.focus();
     }
   };
+  const stable = useStableCallbacks({ toChat, addTab, registerChat });
+  /** One set of ChatPanel callbacks per tab, so a memoised panel can skip renders. */
+  const callbacksFor = (id: number, kind: Tab["kind"]) => {
+    const known = chatCallbacks.current.get(id);
+    if (known) return known;
+    const isOpen = () => tabsRef.current.some((t) => t.id === id);
+    const updateTab = (change: (tab: Tab) => Tab) =>
+      setTabs((items) => items.map((t) => (t.id === id ? change(t) : t)));
+    const created: ChatCallbacks = {
+      onConversation: (conversation) =>
+        updateTab((t) =>
+          conversation
+            ? { ...t, conversation }
+            : {
+                ...t,
+                conversation: undefined,
+                resume: undefined,
+                title: undefined,
+              },
+        ),
+      onWrites: (data) => {
+        if (isOpen()) setWrites((prev) => ({ ...prev, [id]: data }));
+      },
+      onTouched: (paths) => {
+        if (isOpen())
+          setTouched((all) =>
+            (all[id] ?? []).join("\n") === paths.join("\n")
+              ? all
+              : { ...all, [id]: paths },
+          );
+      },
+      onHandoff: (target, prompt, mode) =>
+        stable.toChat(
+          prompt,
+          mode,
+          kindOf(target),
+          tabsRef.current.find((t) => t.id === id)?.projectPath,
+        ),
+      onOpenTerminal:
+        kind === "Local"
+          ? undefined
+          : () => void stable.addTab(kind, { terminal: true }),
+      onHistory: () => setHistory(true),
+      onOpenSettings: () => {
+        setSettingsTab("models");
+        setSettings(true);
+      },
+      onTitle: (title) =>
+        updateTab((t) => (t.title ? t : { ...t, title: title.slice(0, 24) })),
+      onState: (state) => {
+        if (isOpen())
+          setChatStates((states) =>
+            states[id] === state ? states : { ...states, [id]: state },
+          );
+      },
+      handleRef: (handle) => {
+        stable.registerChat(id, handle);
+        return () => stable.registerChat(id, null);
+      },
+    };
+    chatCallbacks.current.set(id, created);
+    return created;
+  };
   const reopenChat = (conversation: ConversationSummary) => {
     setHistory(false);
     const existing = tabs.find(
@@ -1639,22 +1945,20 @@ function App() {
     setSearchFocus((n) => n + 1);
   };
   const openQuick = async () => {
-    setQuick(true);
-    setQuery("");
     if (!folder) {
-      setQuick(false);
       void openFolder();
       return;
     }
     setAllFiles([]);
+    setQuick(true);
     try {
       setAllFiles(await folderFiles(folder.path));
     } catch (e) {
       report(String(e));
     }
   };
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
+  const { onShortcut } = useStableCallbacks({
+    onShortcut: (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       if (hasModifier(e) && e.shiftKey && e.key.toLowerCase() === "m") {
         e.preventDefault();
@@ -1669,7 +1973,7 @@ function App() {
         const inEditor =
           e.target instanceof Element &&
           Boolean(e.target.closest(".cm-editor"));
-        if (viewer && !inEditor) closeViewer(viewer.key);
+        if (viewer && !inEditor && !quick) closeViewer(viewer.key);
         setQuick(false);
         setSettings(false);
         setHistory(false);
@@ -1729,28 +2033,18 @@ function App() {
         }
       }
       if (/^[1-9]$/.test(e.key)) {
-        const tab = tabs[Number(e.key) - 1];
+        const tab = projectTabs[Number(e.key) - 1];
         if (tab) {
           setActive(tab.id);
           setActiveView(null);
         }
       }
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [
-    tabs,
-    active,
-    folder,
-    activeView,
-    viewers,
-    publishBusy,
-    focusMode,
-    settings,
-    quick,
-    palette,
-    menu,
-  ]);
+    },
+  });
+  useEffect(() => {
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
+  }, [onShortcut]);
   const drag = (
     e: React.PointerEvent,
     which: "leftWidth" | "rightWidth" | "terminalHeight",
@@ -1793,6 +2087,64 @@ function App() {
     );
     return () => clearTimeout(timer);
   }, [folder, tabs, active, viewers, activeView, buildSavedWorkspace]);
+  // For the diff on screen; stable, so DiffView only renders when its data changes.
+  const diffActions = useStableCallbacks({
+    onStage: () => {
+      if (!viewer) return;
+      const { key, path, projectPath } = viewer;
+      const staged = Boolean(viewer.staged);
+      void action(staged ? "unstage" : "stage", path).then((ok) => {
+        if (!ok) return;
+        closeViewer(key);
+        void openDiff(path, !staged, projectPath);
+      });
+    },
+    onStageHunk: (hunkIndex: number) => {
+      const shown = viewer?.fileDiff?.hunks[hunkIndex];
+      if (!viewer || !shown) return;
+      const { path, projectPath } = viewer;
+      const staged = Boolean(viewer.staged);
+      setBusy(true);
+      void (async () => {
+        // The backend only takes an index into the diff as it is right now.
+        const fresh = await gitFileDiff(path, staged, projectPath);
+        const index = findHunk(shown, fresh.hunks);
+        if (index >= 0) {
+          await gitStageHunk(path, index, staged, projectPath);
+          setRefresh((v) => v + 1);
+        } else
+          report(
+            `"${path}" changed since this diff was loaded, so nothing was ${staged ? "unstaged" : "staged"}. The diff is up to date now: check the hunk and try again.`,
+          );
+        await openDiff(path, staged, projectPath);
+      })()
+        .catch((e) => report(String(e)))
+        .finally(() => setBusy(false));
+    },
+    onReview: (text: string) => {
+      if (viewer)
+        toChat(
+          `Please review this diff for \`${viewer.path}\`. Point out bugs, risky changes and anything unclear.\n\n\`\`\`diff\n${text}\n\`\`\``,
+          "send",
+          undefined,
+          viewer.projectPath,
+        );
+    },
+    onRefresh: () => {
+      if (viewer)
+        void openDiff(viewer.path, Boolean(viewer.staged), viewer.projectPath);
+    },
+    onEditor: () => {
+      if (viewer)
+        void call("open_in_editor", {
+          path: viewer.path,
+          ...(viewer.projectPath ? { projectPath: viewer.projectPath } : {}),
+        }).catch((e) => report(String(e)));
+    },
+    onClose: () => {
+      if (viewer) closeViewer(viewer.key);
+    },
+  });
   /** "Claude 2", or the conversation title. */
   const tabLabel = (tab: Tab) =>
     tab.title ??
@@ -2309,52 +2661,16 @@ function App() {
             </button>
           </div>
         </div>
-        <textarea
-          id="commit"
-          placeholder="What changed?"
-          value={message}
-          onChange={(e) => setMessage(e.target.value)}
-          onKeyDown={(e) => {
-            if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-              e.preventDefault();
-              submitCommit();
-            }
-          }}
+        <CommitForm
+          key={commitForm}
+          draft={commitDraft}
+          changes={changes.length}
+          staged={staged.length}
+          amend={amendCommit}
+          busy={busy}
+          onAmend={setAmendCommit}
+          onCommit={() => action(amendCommit ? "amend" : "commit")}
         />
-        <label className="amend-check">
-          <input
-            type="checkbox"
-            checked={amendCommit}
-            onChange={(e) => setAmendCommit(e.target.checked)}
-          />
-          <span>Amend last commit</span>
-        </label>
-        <button
-          className="commit"
-          disabled={!canSubmitCommit}
-          title={
-            !changes.length && !amendCommit
-              ? "No changes to commit"
-              : !message.trim()
-                ? "Write a commit message first"
-                : amendCommit
-                  ? "Amend the last commit with this message and staged changes"
-                  : staged.length
-                    ? "Commit the staged changes"
-                    : "Nothing is staged: stage and commit every change"
-          }
-          onClick={submitCommit}
-        >
-          <GitCommitHorizontal size={15} />
-          {busy
-            ? "Working…"
-            : amendCommit
-              ? "Amend commit"
-              : staged.length || !changes.length
-                ? "Commit changes"
-                : "Commit all changes"}
-          <kbd>⌘ ↵</kbd>
-        </button>
         {branch && remoteInfo && remoteInfo.remotes.length === 0 ? (
           <div className="sync-actions">
             <button
@@ -2589,13 +2905,11 @@ function App() {
           >
             {projects.map((p) => {
               const isCurrent = p.path === folder?.path;
-              const isWorking = tabs.some(
-                (t) =>
-                  t.projectPath === p.path &&
-                  !t.terminal &&
-                  (chatStates[t.id] === "working" ||
-                    chatStates[t.id] === "waiting"),
-              );
+              const states = tabs
+                .filter((t) => t.projectPath === p.path && !t.terminal)
+                .map((t) => chatStates[t.id]);
+              const isWorking = states.some(isWorkingState);
+              const isBackground = !isWorking && states.some(isBackgroundState);
               return (
                 <div
                   key={p.path}
@@ -2607,7 +2921,11 @@ function App() {
                     title={p.path}
                     onClick={() => void switchProjectTab(p)}
                   >
-                    {isWorking && <span className="project-working-dot" />}
+                    {(isWorking || isBackground) && (
+                      <span
+                        className={`project-working-dot ${isBackground ? "state-background" : ""}`}
+                      />
+                    )}
                     <span>{p.name}</span>
                   </button>
                   {projects.length > 1 && (
@@ -2890,69 +3208,11 @@ function App() {
                   <ChatPanel
                     agent={agentOf(tab.kind)}
                     tabTitle={tabLabel(tab)}
-                    onConversation={(id) =>
-                      setTabs((items) =>
-                        items.map((t) =>
-                          t.id !== tab.id
-                            ? t
-                            : id
-                              ? { ...t, conversation: id }
-                              : {
-                                  ...t,
-                                  conversation: undefined,
-                                  resume: undefined,
-                                  title: undefined,
-                                },
-                        ),
-                      )
-                    }
-                    onWrites={(data) =>
-                      setWrites((prev) => ({ ...prev, [tab.id]: data }))
-                    }
-                    onTouched={(paths) =>
-                      setTouched((all) =>
-                        (all[tab.id] ?? []).join("\n") === paths.join("\n")
-                          ? all
-                          : { ...all, [tab.id]: paths },
-                      )
-                    }
-                    onHandoff={(target, prompt, mode) =>
-                      toChat(prompt, mode, kindOf(target), tabFolder?.path)
-                    }
-                    onOpenTerminal={
-                      tab.kind === "Local"
-                        ? undefined
-                        : () => addTab(tab.kind, { terminal: true })
-                    }
                     visible={tabVisible}
                     folder={tabFolder}
                     resume={tab.resume}
                     onError={report}
-                    onHistory={() => setHistory(true)}
-                    onOpenSettings={() => {
-                      setSettingsTab("models");
-                      setSettings(true);
-                    }}
-                    onTitle={(title) =>
-                      setTabs((items) =>
-                        items.map((t) =>
-                          t.id === tab.id && !t.title
-                            ? { ...t, title: title.slice(0, 24) }
-                            : t,
-                        ),
-                      )
-                    }
-                    onState={(state) =>
-                      setChatStates((states) =>
-                        states[tab.id] === state
-                          ? states
-                          : { ...states, [tab.id]: state },
-                      )
-                    }
-                    handleRef={(h) => {
-                      registerChat(tab.id, h);
-                      return () => registerChat(tab.id, null);
-                    }}
+                    {...callbacksFor(tab.id, tab.kind)}
                   />
                 </div>
               );
@@ -2966,53 +3226,7 @@ function App() {
                 diff={viewer.fileDiff}
                 error={viewer.error}
                 busy={busy}
-                onStage={() => {
-                  const path = viewer.path;
-                  const staged = Boolean(viewer.staged);
-                  const proj = viewer.projectPath;
-                  void action(staged ? "unstage" : "stage", path).then((ok) => {
-                    if (!ok) return;
-                    closeViewer(viewer.key);
-                    void openDiff(path, !staged, proj);
-                  });
-                }}
-                onStageHunk={(hunkIndex) => {
-                  const path = viewer.path;
-                  const staged = Boolean(viewer.staged);
-                  const proj = viewer.projectPath;
-                  setBusy(true);
-                  void gitStageHunk(path, hunkIndex, staged, proj)
-                    .then(() => {
-                      setRefresh((v) => v + 1);
-                      return openDiff(path, staged, proj);
-                    })
-                    .catch((e) => report(String(e)))
-                    .finally(() => setBusy(false));
-                }}
-                onReview={(text) =>
-                  toChat(
-                    `Please review this diff for \`${viewer.path}\`. Point out bugs, risky changes and anything unclear.\n\n\`\`\`diff\n${text}\n\`\`\``,
-                    "send",
-                    undefined,
-                    viewer.projectPath,
-                  )
-                }
-                onRefresh={() =>
-                  void openDiff(
-                    viewer.path,
-                    Boolean(viewer.staged),
-                    viewer.projectPath,
-                  )
-                }
-                onEditor={() =>
-                  void call("open_in_editor", {
-                    path: viewer.path,
-                    ...(viewer.projectPath
-                      ? { projectPath: viewer.projectPath }
-                      : {}),
-                  }).catch((e) => report(String(e)))
-                }
-                onClose={() => closeViewer(viewer.key)}
+                {...diffActions}
               />
             ) : viewer ? (
               <CodeEditor
@@ -3081,8 +3295,9 @@ function App() {
                   const targetPath = viewer.path;
                   const targetProject = viewer.projectPath;
                   const baseSha = viewer.baseSha256;
+                  const disk = withEndings(content, viewer.disk ?? "");
                   const commitSuccess = () => {
-                    const nextSha = sha256Hex(content);
+                    const nextSha = sha256Hex(disk);
                     setViewers((items) =>
                       items.map((item) => {
                         if (item.key !== targetKey) return item;
@@ -3091,6 +3306,7 @@ function App() {
                         return {
                           ...item,
                           text: content,
+                          disk,
                           baseSha256: nextSha,
                           draft: stillMatches ? undefined : item.draft,
                           dirty: !stillMatches,
@@ -3102,7 +3318,7 @@ function App() {
                   try {
                     await call("write_file", {
                       path: targetPath,
-                      content,
+                      content: disk,
                       ...(targetProject ? { projectPath: targetProject } : {}),
                       ...(baseSha !== undefined
                         ? { expectedSha256: baseSha }
@@ -3122,7 +3338,7 @@ function App() {
                       try {
                         await call("write_file", {
                           path: targetPath,
-                          content,
+                          content: disk,
                           ...(targetProject
                             ? { projectPath: targetProject }
                             : {}),
@@ -3141,10 +3357,19 @@ function App() {
                 onAskAi={(prompt) =>
                   toChat(prompt, "insert", undefined, viewer.projectPath)
                 }
-                onRefresh={() => {
+                onRefresh={async () => {
                   const targetKey = viewer.key;
                   const targetPath = viewer.path;
                   const targetProject = viewer.projectPath;
+                  if (
+                    viewer.dirty &&
+                    !(await confirm(
+                      "Discard unsaved edits?",
+                      `"${targetPath}" has unsaved edits. Reload it from disk and lose them?`,
+                      "Discard & reload",
+                    ))
+                  )
+                    return;
                   setViewers((items) =>
                     items.map((item) =>
                       item.key === targetKey
@@ -3341,19 +3566,7 @@ function App() {
                       </button>
                     </div>
                   ))}
-                  <button
-                    title="New terminal"
-                    onClick={() => {
-                      const id = nextTerminal.current++;
-                      setTerminals((t) => [...t, id]);
-                      if (folder)
-                        setTerminalProjects((m) => ({
-                          ...m,
-                          [id]: folder.path,
-                        }));
-                      setActiveTerminal(id);
-                    }}
-                  >
+                  <button title="New terminal" onClick={newTerminal}>
                     <Plus size={14} />
                   </button>
                   <button
@@ -3369,24 +3582,22 @@ function App() {
                 <div className="terminal-body">
                   {projectTerminals.length === 0 ? (
                     <div className="terminal-placeholder">
-                      <button
-                        className="secondary"
-                        onClick={() => {
-                          const id = nextTerminal.current++;
-                          setTerminals((t) => [...t, id]);
-                          if (folder)
-                            setTerminalProjects((m) => ({
-                              ...m,
-                              [id]: folder.path,
-                            }));
-                          setActiveTerminal(id);
-                        }}
-                      >
+                      <button className="secondary" onClick={newTerminal}>
                         New terminal
                       </button>
                       <span>No terminal sessions open.</span>
                     </div>
-                  ) : folder && desktop ? (
+                  ) : (
+                    !(folder && desktop) && (
+                      <div className="terminal-placeholder">
+                        <span>~</span> Open a local folder to start your shell.
+                        <span className="block-cursor" />
+                      </div>
+                    )
+                  )}
+                  {/* All projects' terminals stay mounted: unmounting one kills its shell. */}
+                  {folder &&
+                    desktop &&
                     terminals.map((id) => {
                       const termPath = terminalProjects[id] ?? folder.path;
                       const termVisible =
@@ -3411,13 +3622,7 @@ function App() {
                           />
                         </div>
                       );
-                    })
-                  ) : (
-                    <div className="terminal-placeholder">
-                      <span>~</span> Open a local folder to start your shell.
-                      <span className="block-cursor" />
-                    </div>
-                  )}
+                    })}
                 </div>
               </section>
             </div>
@@ -3464,11 +3669,15 @@ function App() {
           )}
           <RuntimeFooter onError={report} />
           {(() => {
-            const workingCount = Object.values(chatStates).filter(
-              (s) => s === "working" || s === "waiting",
+            const chats = tabs.filter((tab) => !tab.terminal);
+            const workingCount = chats.filter((tab) =>
+              isWorkingState(chatStates[tab.id]),
+            ).length;
+            const backgroundCount = chats.filter((tab) =>
+              isBackgroundState(chatStates[tab.id]),
             ).length;
             const totalOpen =
-              tabs.filter((tab) => !tab.terminal).length +
+              chats.length +
               Object.values(sessionStates).filter(
                 (status) => status === "running",
               ).length;
@@ -3480,12 +3689,17 @@ function App() {
                 onClick={() => setActivityOpen((v) => !v)}
               >
                 <span
-                  className={`local-dot ${workingCount > 0 ? "working" : ""}`}
+                  className={`local-dot ${workingCount > 0 ? "working" : backgroundCount > 0 ? "state-background" : ""}`}
                 />
                 {workingCount > 0 && (
                   <strong className="working-count">
                     {workingCount} working ·{" "}
                   </strong>
+                )}
+                {backgroundCount > 0 && (
+                  <span className="background-count">
+                    {backgroundCount} in background ·{" "}
+                  </span>
                 )}
                 {totalOpen} agent sessions open
               </button>
@@ -3560,7 +3774,7 @@ function App() {
                     }}
                   >
                     <span
-                      className={`agent-dot ${agentOf(t.kind)} ${st === "working" || st === "waiting" ? `state-${st}` : ""}`}
+                      className={`agent-dot ${agentOf(t.kind)} ${isWorkingState(st) || isBackgroundState(st) ? `state-${st}` : ""}`}
                     />
                     <span className="activity-info">
                       <b>{tabLabel(t)}</b>
@@ -4264,37 +4478,13 @@ function App() {
         </div>
       )}
       {quick && (
-        <div className="modal-backdrop" onClick={() => setQuick(false)}>
-          <section
-            className="modal quick-modal"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <input
-              autoFocus
-              placeholder="Find a file…"
-              aria-label="Find a file"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-            <button onClick={() => openSearch(query)}>
-              <Search size={14} /> Search in files <kbd>{searchShortcut}</kbd>
-            </button>
-            <div>
-              {allFiles
-                .filter((f) =>
-                  f.path.toLowerCase().includes(query.toLowerCase()),
-                )
-                .slice(0, 80)
-                .map((f) => (
-                  <button key={f.path} onClick={() => void openFile(f.path)}>
-                    <FileIcon path={f.path} />
-                    {f.path}
-                  </button>
-                ))}
-              {!folder && <p>Open a folder first.</p>}
-            </div>
-          </section>
-        </div>
+        <QuickOpen
+          files={allFiles}
+          searchShortcut={searchShortcut}
+          onOpen={(path) => void openFile(path)}
+          onSearch={openSearch}
+          onClose={() => setQuick(false)}
+        />
       )}
     </div>
   );

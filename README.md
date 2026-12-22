@@ -19,9 +19,13 @@ The local app is generated at `src-tauri/target/debug/bundle/macos/Levity.app`. 
 
 Files and diffs open in separate document tabs, leaving every agent session intact. Use the file tab’s close button or Cmd+W to close it. The viewer also provides refresh and open-in-external-editor actions. New terminal tabs can be individually closed, including the last one; exited sessions show a Restart button.
 
-Choose **Start Claude Code**, or use **+ → New Claude Code / New Codex** after opening a project. Each agent runs its official interactive CLI in a dedicated PTY in the same project folder. Type and send messages in that CLI, with its own tools, permissions, slash commands, and login flow. Claude starts in `manual` permission mode. Codex starts with the `workspace-write` sandbox and `on-request` approvals in its own process (`--no-daemon`), verified against the installed `0.169.0-alpha.11.1` help. No model prompt is sent automatically. Agent environments remove the design-listed API-key variables; the shell terminal keeps its normal environment. CLI discovery checks PATH and common local installation paths, including the installed Codex VS Code extension on macOS.
+Choose **Start Claude Code**, or use **+ → New Claude Code / New Codex** after opening a project. Each tab is a structured chat on top of the official CLI, with your own login, tools and permissions. **Open in terminal** in a chat starts the same CLI interactively in a PTY instead. No model prompt is sent automatically, and agent environments remove the design-listed API-key variables; the shell terminal keeps its normal environment.
 
-The separate, structured chat renderer from the design is still pending; this build uses the working interactive CLIs instead. Sessions survive tab switches but are not restored after the app exits; CLI-owned history/resume remains available within each CLI. This is not completion of every M1–M4 requirement. Files and git status refresh every 2.5 seconds, with manual refresh controls as well. The viewer is plain read-only text, not CodeMirror yet. Git hunk staging, branch switching, conflicts UI, untracked all-added diffs, filesystem watching, and production performance validation remain. Quick-open currently uses a case-insensitive substring search over up to 10,000 files. Layout preferences are stored in the WebView; open tabs and sessions are not persisted.
+When Claude asks a question, shows a plan or needs a permission, a card opens above the message box. Choose an option or type your own answer; a plan can be approved or sent back with feedback.
+
+Agents that Claude starts are listed above the message box with their current activity, tool calls, tokens and time. Each can be stopped on its own. They keep running after the turn ends (the tab dot and the footer show it), and Claude's follow-up appears by itself when they finish.
+
+The app starts on the welcome screen with your recent projects; opening one restores its tabs and conversations. File changes are picked up by a watcher, with a slow poll as a fallback while the window is visible.
 
 ### Go to Definition
 

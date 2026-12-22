@@ -957,9 +957,9 @@ footer > span {
   text-align: left;
   font-size: 11px;
 }
-.quick-modal p {
-  padding: 15px;
-  color: #8f8f8f;
+.quick-modal button.selected {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--text-primary, #f4f4f4);
 }
 @media (max-height: 800px) {
   .welcome {
@@ -1926,6 +1926,24 @@ footer > span {
   color: var(--accent);
   font-weight: 500;
 }
+.background-count {
+  color: var(--text-secondary, #a4a4a4);
+}
+/* Main turn is idle, background agents still run: slower and calmer than working. */
+.agent-dot.state-background,
+.project-working-dot.state-background,
+.local-dot.state-background {
+  background: color-mix(in srgb, var(--accent) 65%, #8f8f8f);
+  box-shadow: none;
+  animation: pulse-dot 3.2s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .agent-dot.state-background,
+  .project-working-dot.state-background,
+  .local-dot.state-background {
+    animation: none;
+  }
+}
 @keyframes pulse-dot {
   0%,
   100% {
@@ -2671,6 +2689,10 @@ footer > span {
 .activity-badge.working {
   background: color-mix(in srgb, var(--accent) 16%, transparent);
   color: var(--accent);
+}
+.activity-badge.background {
+  background: color-mix(in srgb, var(--accent) 9%, transparent);
+  color: color-mix(in srgb, var(--accent) 65%, #8f8f8f);
 }
 .activity-badge.waiting {
   background: rgba(240, 180, 100, 0.18);

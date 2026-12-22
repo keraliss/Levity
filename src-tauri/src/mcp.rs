@@ -18,19 +18,22 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    sync::watch,
+    sync::{oneshot, watch},
 };
 
 pub const MAX_DELEGATION_DEPTH: u32 = 1;
 const DEFAULT_TIMEOUT_SECS: u64 = 180;
 const MIN_TIMEOUT_SECS: u64 = 15;
-const MAX_TIMEOUT_SECS: u64 = 600;
+pub(crate) const MAX_TIMEOUT_SECS: u64 = 600;
 const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE_CHARS: usize = 32_000;
 
@@ -68,6 +71,27 @@ pub type DelegateFuture = Pin<Box<dyn Future<Output = Result<String, String>> + 
 pub trait AgentDelegate: Send + Sync + 'static {
     fn list_agents(&self) -> Vec<AgentAvailability>;
     fn ask_agent(&self, req: DelegateRequest) -> DelegateFuture;
+    /// True while a delegated Antigravity child runs. Antigravity reads one shared MCP config,
+    /// so its calls cannot carry a per-process depth.
+    fn delegated_agy_running(&self) -> bool {
+        false
+    }
+}
+
+/// Counts one unit of running work until dropped (also when a future is cancelled).
+struct Running(Arc<AtomicUsize>);
+
+impl Running {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Normalizes agent names and aliases to canonical IDs (`claude`, `agy`, `codex`, `local`).
@@ -86,6 +110,7 @@ pub fn normalize_agent(raw: &str) -> Option<&'static str> {
 pub struct CliAgentDelegate {
     settings_fn: Arc<dyn Fn() -> Settings + Send + Sync>,
     local_fn: Option<Arc<dyn Fn(DelegateRequest) -> DelegateFuture + Send + Sync>>,
+    agy_running: Arc<AtomicUsize>,
 }
 
 impl CliAgentDelegate {
@@ -96,6 +121,7 @@ impl CliAgentDelegate {
         Self {
             settings_fn,
             local_fn,
+            agy_running: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -105,7 +131,10 @@ impl CliAgentDelegate {
             if p.is_file() {
                 return Ok(p);
             }
-            return Err(format!("Configured agy binary not found at {}", p.display()));
+            return Err(format!(
+                "Configured agy binary not found at {}",
+                p.display()
+            ));
         }
         cli::discover(name)
     }
@@ -120,7 +149,7 @@ impl AgentDelegate for CliAgentDelegate {
         let local_ready = self.local_fn.is_some()
             && !settings.default_provider.trim().is_empty()
             && !settings.default_model.trim().is_empty();
-        vec![
+        let mut agents = vec![
             AgentAvailability {
                 id: "claude".into(),
                 name: "Claude Code".into(),
@@ -148,7 +177,10 @@ impl AgentDelegate for CliAgentDelegate {
                     Err(e) => e,
                 },
             },
-            AgentAvailability {
+        ];
+        // Without a callback the local agent can never run, so it is not listed at all.
+        if self.local_fn.is_some() {
+            agents.push(AgentAvailability {
                 id: "local".into(),
                 name: "Local model".into(),
                 available: local_ready,
@@ -157,13 +189,19 @@ impl AgentDelegate for CliAgentDelegate {
                 } else {
                     "Configure a default local provider and model in Settings".into()
                 },
-            },
-        ]
+            });
+        }
+        agents
+    }
+
+    fn delegated_agy_running(&self) -> bool {
+        self.agy_running.load(Ordering::SeqCst) > 0
     }
 
     fn ask_agent(&self, req: DelegateRequest) -> DelegateFuture {
         let settings = (self.settings_fn)();
         let local_fn = self.local_fn.clone();
+        let agy_running = self.agy_running.clone();
         Box::pin(async move {
             if req.depth >= MAX_DELEGATION_DEPTH {
                 return Err(format!(
@@ -175,8 +213,9 @@ impl AgentDelegate for CliAgentDelegate {
             }
             let target = normalize_agent(&req.target).ok_or_else(|| {
                 format!(
-                    "Unsupported agent `{}`. Choose one of: claude, agy, codex, local",
-                    req.target
+                    "Unsupported agent `{}`. Choose one of: claude, agy, codex{}",
+                    req.target,
+                    if local_fn.is_some() { ", local" } else { "" }
                 )
             })?;
             match target {
@@ -186,6 +225,7 @@ impl AgentDelegate for CliAgentDelegate {
                 }
                 "agy" => {
                     let bin = Self::resolve_binary("agy", &settings)?;
+                    let _running = Running::new(&agy_running);
                     run_agy_once(&bin, &req).await
                 }
                 "codex" => {
@@ -213,8 +253,34 @@ fn truncate_reply(text: &str) -> String {
     format!("{prefix}\n\n[truncated]")
 }
 
+/// Prefixes what the delegate had already written with why it did not finish.
+fn partial_error(reason: String, partial: &str) -> String {
+    let partial = truncate_reply(partial);
+    if partial.is_empty() {
+        reason
+    } else {
+        format!("{reason}\n\nPartial reply before that (incomplete):\n\n{partial}")
+    }
+}
+
+fn timeout_message(what: &str, req: &DelegateRequest) -> String {
+    format!("{what} timed out after {}s", req.timeout.as_secs())
+}
+
+/// Sends the prompt on stdin and closes it.
+async fn send_prompt(stdin: Option<tokio::process::ChildStdin>, prompt: &str) {
+    if let Some(mut stdin) = stdin {
+        let _ = stdin.write_all(prompt.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+}
+
 async fn run_claude_once(bin: &Path, req: &DelegateRequest) -> Result<String, String> {
-    let mode = if req.allow_edits { "acceptEdits" } else { "plan" };
+    let mode = if req.allow_edits {
+        "acceptEdits"
+    } else {
+        "plan"
+    };
     let args = vec![
         "-p".to_owned(),
         "--output-format".to_owned(),
@@ -224,36 +290,83 @@ async fn run_claude_once(bin: &Path, req: &DelegateRequest) -> Result<String, St
         "--strict-mcp-config".to_owned(),
     ];
     let mut proc = CliProcess::spawn(bin, &args, &req.cwd)?;
-    if let Some(mut stdin) = proc.stdin.take() {
-        let _ = stdin.write_all(req.prompt.as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    }
-    let collect = async {
-        let mut out = String::new();
+    let stdin = proc.stdin.take();
+    // Kept outside the timed future so a timeout does not lose it.
+    let mut out = String::new();
+    let finished = tokio::time::timeout(req.timeout, async {
+        send_prompt(stdin, &req.prompt).await;
         while let Some(line) = proc.lines.recv().await {
             if !out.is_empty() {
                 out.push('\n');
             }
             out.push_str(&line);
         }
-        let status = proc.child.wait().await.map_err(|e| e.to_string())?;
-        if !status.success() && out.trim().is_empty() {
-            return Err(proc.exit_message("Claude").await);
-        }
-        Ok::<String, String>(out)
-    };
-    match tokio::time::timeout(req.timeout, collect).await {
-        Ok(Ok(text)) => Ok(truncate_reply(&text)),
-        Ok(Err(e)) => Err(e),
+        proc.child.wait().await.map_err(|e| e.to_string())
+    })
+    .await;
+    match finished {
+        Ok(Ok(status)) if status.success() => Ok(truncate_reply(&out)),
+        Ok(Ok(_)) => Err(partial_error(proc.exit_message("Claude").await, &out)),
+        Ok(Err(e)) => Err(partial_error(e, &out)),
         Err(_) => {
             proc.kill().await;
-            Err(format!("Claude timed out after {}s", req.timeout.as_secs()))
+            Err(partial_error(timeout_message("Claude", req), &out))
+        }
+    }
+}
+
+/// Runs a CLI with a line-based protocol mapper to the end of its output.
+async fn collect_mapped(
+    what: &str,
+    mut proc: CliProcess,
+    req: &DelegateRequest,
+    stdin_prompt: bool,
+    mut map: impl FnMut(&str) -> Vec<CliOut>,
+) -> Result<String, String> {
+    let stdin = proc.stdin.take();
+    let mut text = String::new();
+    let mut turn_error: Option<String> = None;
+    let finished = tokio::time::timeout(req.timeout, async {
+        if stdin_prompt {
+            send_prompt(stdin, &req.prompt).await;
+        } else {
+            drop(stdin);
+        }
+        while let Some(line) = proc.lines.recv().await {
+            for out in map(&line) {
+                match out {
+                    CliOut::Text(chunk) => text.push_str(&chunk),
+                    CliOut::TurnDone(Some(err)) => turn_error = Some(err),
+                    _ => {}
+                }
+            }
+        }
+        proc.child.wait().await.ok()
+    })
+    .await;
+    match finished {
+        Ok(status) => {
+            if let Some(err) = turn_error {
+                Err(partial_error(err, &text))
+            } else if status.is_some_and(|s| s.success()) {
+                Ok(truncate_reply(&text))
+            } else {
+                Err(partial_error(proc.exit_message(what).await, &text))
+            }
+        }
+        Err(_) => {
+            proc.kill().await;
+            Err(partial_error(timeout_message(what, req), &text))
         }
     }
 }
 
 async fn run_agy_once(bin: &Path, req: &DelegateRequest) -> Result<String, String> {
-    let mode = if req.allow_edits { "accept-edits" } else { "plan" };
+    let mode = if req.allow_edits {
+        "accept-edits"
+    } else {
+        "plan"
+    };
     let args = agy_cli::args(&agy_cli::AgyOptions {
         prompt: &req.prompt,
         conversation: None,
@@ -261,45 +374,12 @@ async fn run_agy_once(bin: &Path, req: &DelegateRequest) -> Result<String, Strin
         auto_approve: req.allow_edits,
         mode,
     });
-    let mut proc = CliProcess::spawn(bin, &args, &req.cwd)?;
-    drop(proc.stdin.take());
+    let proc = CliProcess::spawn(bin, &args, &req.cwd)?;
     let mut mapper = AgyMapper::new(&req.cwd, "mcp");
-    let collect = async {
-        let mut text = String::new();
-        let mut turn_error: Option<String> = None;
-        while let Some(line) = proc.lines.recv().await {
-            for out in mapper.feed_line(&line) {
-                match out {
-                    CliOut::Text(chunk) => text.push_str(&chunk),
-                    CliOut::TurnDone(err) => {
-                        if err.is_some() {
-                            turn_error = err;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let status = proc.child.wait().await.ok();
-        if let Some(err) = turn_error {
-            return Err(err);
-        }
-        if text.trim().is_empty() && !status.is_some_and(|s| s.success()) {
-            return Err(proc.exit_message("Antigravity").await);
-        }
-        Ok::<String, String>(text)
-    };
-    match tokio::time::timeout(req.timeout, collect).await {
-        Ok(Ok(text)) => Ok(truncate_reply(&text)),
-        Ok(Err(e)) => Err(e),
-        Err(_) => {
-            proc.kill().await;
-            Err(format!(
-                "Antigravity timed out after {}s",
-                req.timeout.as_secs()
-            ))
-        }
-    }
+    collect_mapped("Antigravity", proc, req, false, |line| {
+        mapper.feed_line(line)
+    })
+    .await
 }
 
 async fn run_codex_once(bin: &Path, req: &DelegateRequest) -> Result<String, String> {
@@ -318,45 +398,9 @@ async fn run_codex_once(bin: &Path, req: &DelegateRequest) -> Result<String, Str
         mcp_url: None,
         mcp_headers: &[],
     });
-    let mut proc = CliProcess::spawn(bin, &args, &req.cwd)?;
-    if let Some(mut stdin) = proc.stdin.take() {
-        let _ = stdin.write_all(req.prompt.as_bytes()).await;
-        let _ = stdin.shutdown().await;
-    }
+    let proc = CliProcess::spawn(bin, &args, &req.cwd)?;
     let mut mapper = CodexMapper::new(&req.cwd, "mcp");
-    let collect = async {
-        let mut text = String::new();
-        let mut turn_error: Option<String> = None;
-        while let Some(line) = proc.lines.recv().await {
-            for out in mapper.feed_line(&line) {
-                match out {
-                    CliOut::Text(chunk) => text.push_str(&chunk),
-                    CliOut::TurnDone(err) => {
-                        if err.is_some() {
-                            turn_error = err;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let status = proc.child.wait().await.ok();
-        if let Some(err) = turn_error {
-            return Err(err);
-        }
-        if text.trim().is_empty() && !status.is_some_and(|s| s.success()) {
-            return Err(proc.exit_message("Codex").await);
-        }
-        Ok::<String, String>(text)
-    };
-    match tokio::time::timeout(req.timeout, collect).await {
-        Ok(Ok(text)) => Ok(truncate_reply(&text)),
-        Ok(Err(e)) => Err(e),
-        Err(_) => {
-            proc.kill().await;
-            Err(format!("Codex timed out after {}s", req.timeout.as_secs()))
-        }
-    }
+    collect_mapped("Codex", proc, req, true, |line| mapper.feed_line(line)).await
 }
 
 /// Running local MCP server handle. Dropping or calling `shutdown()` stops the listener
@@ -366,6 +410,10 @@ pub struct McpBridge {
     token: String,
     delegate: Arc<dyn AgentDelegate>,
     stop_tx: watch::Sender<bool>,
+    /// Tool calls currently running.
+    in_flight: Arc<AtomicUsize>,
+    /// Tool calls that `notifications/cancelled` can stop, keyed by [`cancel_key`].
+    cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,
     agy_config_path: std::sync::Mutex<Option<PathBuf>>,
 }
 
@@ -390,6 +438,8 @@ impl McpBridge {
             token,
             delegate,
             stop_tx,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            cancels: Mutex::new(HashMap::new()),
             agy_config_path: std::sync::Mutex::new(None),
         });
 
@@ -494,8 +544,16 @@ impl McpBridge {
         Ok(())
     }
 
+    /// Stops the listener, cancels running tool calls (which kills their child processes) and
+    /// waits briefly for that, since the app may exit right after.
     pub fn shutdown(&self) {
-        let _ = self.stop_tx.send(true);
+        self.stop_tx.send_replace(true);
+        for _ in 0..100 {
+            if self.in_flight.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
         let path = self
             .agy_config_path
             .lock()
@@ -561,11 +619,24 @@ pub fn unregister_agy_mcp_at(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn tool_definitions() -> Value {
+fn tool_definitions(local: bool) -> Value {
+    let (names, local_name, local_help) = if local {
+        (
+            "claude, agy/Antigravity, codex, local",
+            ", or local",
+            ", 'local' for Local model",
+        )
+    } else {
+        ("claude, agy/Antigravity, codex", "", "")
+    };
+    let mut agent_ids = vec!["claude", "agy", "antigravity", "codex"];
+    if local {
+        agent_ids.push("local");
+    }
     json!([
         {
             "name": "list_agents",
-            "description": "List coding agents available through Levity (claude, agy/Antigravity, codex, local) and whether each is installed.",
+            "description": format!("List coding agents available through Levity ({names}) and whether each is installed."),
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -574,14 +645,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ask_agent",
-            "description": "Delegate a question, code review, research task, or edit to another coding agent managed by Levity (claude, agy/Antigravity, codex, or local). Runs in read-only plan mode by default unless allow_edits is true.",
+            "description": format!("Delegate a question, code review, research task, or edit to another coding agent managed by Levity (claude, agy/Antigravity, codex{local_name}). Runs in read-only plan mode by default unless allow_edits is true. Antigravity callers must pass `cwd` (an absolute path)."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "agent": {
                         "type": "string",
-                        "enum": ["claude", "agy", "antigravity", "codex", "local"],
-                        "description": "Target agent to invoke (e.g. 'claude' for Claude Code, 'agy' or 'antigravity' for Antigravity, 'codex' for Codex, 'local' for Local model)."
+                        "enum": agent_ids,
+                        "description": format!("Target agent to invoke (e.g. 'claude' for Claude Code, 'agy' or 'antigravity' for Antigravity, 'codex' for Codex{local_help}).")
                     },
                     "prompt": {
                         "type": "string",
@@ -593,7 +664,7 @@ fn tool_definitions() -> Value {
                     },
                     "cwd": {
                         "type": "string",
-                        "description": "Optional working directory path; defaults to the caller's workspace."
+                        "description": "Absolute path of the project directory to work in. Defaults to the caller's workspace when the client sends it; required when it does not (Antigravity)."
                     },
                     "timeout_seconds": {
                         "type": "integer",
@@ -721,9 +792,20 @@ async fn handle_connection(stream: TcpStream, bridge: Arc<McpBridge>) -> Result<
         }
     };
 
-    let id = rpc.get("id").cloned();
+    let mut id = rpc.get("id").cloned();
     let rpc_method = rpc.get("method").and_then(Value::as_str).unwrap_or("");
     let params = rpc.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let session = headers.get("mcp-session-id").map(String::as_str);
+    if rpc_method == "notifications/cancelled" {
+        if let Some(key) = cancel_key(session, params.get("requestId")) {
+            let sender = lock(&bridge.cancels).remove(&key);
+            if let Some(sender) = sender {
+                let _ = sender.send(());
+            }
+        }
+        id = None;
+    }
 
     // Notifications (no `id`) get HTTP 202 Accepted with empty body per Streamable HTTP spec.
     if id.is_none() || rpc_method.starts_with("notifications/") {
@@ -756,14 +838,44 @@ async fn handle_connection(stream: TcpStream, bridge: Arc<McpBridge>) -> Result<
             json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": { "tools": tool_definitions() }
+                "result": { "tools": tool_definitions(local_available(&bridge)) }
             }),
             None,
         ),
         "tools/call" => {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let tool_result = dispatch_tool(&bridge, name, &args, &headers).await;
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let key = cancel_key(session, Some(&id));
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            if let Some(key) = &key {
+                lock(&bridge.cancels).insert(key.clone(), cancel_tx);
+            }
+            let mut stop = bridge.stop_tx.subscribe();
+            // Dropped after the `select!`, once the dispatch future (and its child) is gone.
+            let _running = Running::new(&bridge.in_flight);
+            // Every branch but the first drops the dispatch future, which kills the child.
+            let tool_result = tokio::select! {
+                result = dispatch_tool(&bridge, name, &args, &headers) => Some(result),
+                _ = client_gone(&mut reader) => None,
+                _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => None,
+                _ = async {
+                    if cancel_rx.await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                } => Some(json!({
+                    "content": [{ "type": "text", "text": "Cancelled by the client" }],
+                    "isError": true
+                })),
+            };
+            if let Some(key) = &key {
+                lock(&bridge.cancels).remove(key);
+            }
+            let Some(tool_result) = tool_result else {
+                return Ok(());
+            };
             (
                 json!({
                     "jsonrpc": "2.0",
@@ -784,6 +896,35 @@ async fn handle_connection(stream: TcpStream, bridge: Arc<McpBridge>) -> Result<
     };
 
     send_json(&mut write_half, 200, &response, session_id.as_deref()).await
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Request ids are only unique within one MCP session, so without a session there is no key.
+fn cancel_key(session: Option<&str>, id: Option<&Value>) -> Option<String> {
+    Some(format!("{} {}", session?, id?))
+}
+
+/// Resolves once the client has closed its side of the connection (EOF or a read error).
+///
+/// A FIN from a half-close looks the same as a full close until something is written, so both
+/// count as gone. The HTTP clients of the CLIs (Node fetch, hyper, Go `net/http`) keep their
+/// write side open while they wait for a response, and close the socket to abort; hyper and Go
+/// servers treat EOF the same way. Extra (pipelined) bytes are discarded: every response closes
+/// the connection.
+async fn client_gone(reader: &mut (impl tokio::io::AsyncRead + Unpin)) {
+    let mut sink = [0u8; 1024];
+    while matches!(reader.read(&mut sink).await, Ok(n) if n > 0) {}
+}
+
+fn local_available(bridge: &McpBridge) -> bool {
+    bridge
+        .delegate
+        .list_agents()
+        .iter()
+        .any(|a| a.id == "local" && a.available)
 }
 
 async fn dispatch_tool(
@@ -826,21 +967,15 @@ async fn dispatch_tool(
                 .get("x-levity-depth")
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(0);
-            let raw_cwd = args
-                .get("cwd")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-                .or_else(|| headers.get("x-levity-cwd").cloned())
-                .or_else(|| std::env::var("HOME").ok())
-                .unwrap_or_else(|| ".".into());
-            let cwd = crate::settings::expand_tilde(&raw_cwd);
-            if !cwd.is_dir() {
-                return json!({
-                    "content": [{ "type": "text", "text": format!("Working directory does not exist: {}", cwd.display()) }],
-                    "isError": true
-                });
+            if caller.as_deref() == Some("agy") && bridge.delegate.delegated_agy_running() {
+                return tool_error(format!(
+                    "Maximum agent delegation depth ({MAX_DELEGATION_DEPTH}) reached: a delegated Antigravity agent is running, so Antigravity calls count as nested and cannot delegate. Answer the task yourself, or retry after that agent finishes."
+                ));
             }
+            let cwd = match requested_cwd(args, headers) {
+                Ok(cwd) => cwd,
+                Err(message) => return tool_error(message),
+            };
             let req = DelegateRequest {
                 target,
                 prompt,
@@ -855,17 +990,44 @@ async fn dispatch_tool(
                     "content": [{ "type": "text", "text": if text.is_empty() { "(empty reply)".to_owned() } else { text } }],
                     "isError": false
                 }),
-                Err(err) => json!({
-                    "content": [{ "type": "text", "text": err }],
-                    "isError": true
-                }),
+                Err(err) => tool_error(err),
             }
         }
-        other => json!({
-            "content": [{ "type": "text", "text": format!("Unknown tool: {other}") }],
-            "isError": true
-        }),
+        other => tool_error(format!("Unknown tool: {other}")),
     }
+}
+
+fn tool_error(message: String) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": message }],
+        "isError": true
+    })
+}
+
+/// The `cwd` argument, else the caller's `X-Levity-Cwd`. There is deliberately no fallback:
+/// an agent must never work in `$HOME` (or the app's directory) by accident.
+fn requested_cwd(args: &Value, headers: &HashMap<String, String>) -> Result<PathBuf, String> {
+    let given = |value: Option<&str>| {
+        value
+            .filter(|s| !s.trim().is_empty())
+            .map(crate::settings::expand_tilde)
+    };
+    let header = given(headers.get("x-levity-cwd").map(String::as_str));
+    let cwd = match (given(args.get("cwd").and_then(Value::as_str)), header) {
+        (Some(arg), Some(base)) => base.join(arg),
+        (Some(arg), None) if arg.is_absolute() => arg,
+        (None, Some(header)) => header,
+        _ => {
+            return Err("No working directory: your client did not send one. Call ask_agent again with the `cwd` argument set to the absolute path of the project directory.".into());
+        }
+    };
+    if !cwd.is_dir() {
+        return Err(format!(
+            "Working directory does not exist: {}",
+            cwd.display()
+        ));
+    }
+    Ok(cwd)
 }
 
 async fn send_json(
@@ -1104,5 +1266,273 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
         assert_eq!(after_rm["mcpServers"]["colab-mcp"]["command"], "uvx");
         assert!(after_rm["mcpServers"].get("levity").is_none());
+    }
+
+    /// A delegate that never answers; counts the calls still alive.
+    #[derive(Default)]
+    struct HangingDelegate {
+        started: Arc<AtomicUsize>,
+        alive: Arc<AtomicUsize>,
+    }
+
+    impl AgentDelegate for HangingDelegate {
+        fn list_agents(&self) -> Vec<AgentAvailability> {
+            Vec::new()
+        }
+
+        fn ask_agent(&self, _: DelegateRequest) -> DelegateFuture {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            let running = Running::new(&self.alive);
+            Box::pin(async move {
+                let _running = running;
+                std::future::pending().await
+            })
+        }
+    }
+
+    async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..300 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn ask_body(id: u32, cwd: &Path) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+            "name": "ask_agent",
+            "arguments": {"agent": "claude", "prompt": "hi", "cwd": cwd}
+        }})
+    }
+
+    /// Sends one `tools/call` on a raw socket and returns it still open.
+    async fn raw_ask(bridge: &McpBridge, cwd: &Path, trailing: &str) -> TcpStream {
+        let body = ask_body(1, cwd).to_string();
+        let addr = bridge
+            .url()
+            .trim_start_matches("http://")
+            .trim_end_matches("/mcp");
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}{trailing}",
+            bridge.token(),
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream
+    }
+
+    #[tokio::test]
+    async fn disconnecting_cancels_the_delegation_but_extra_bytes_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let hanging = Arc::new(HangingDelegate::default());
+        let (started, alive) = (hanging.started.clone(), hanging.alive.clone());
+        let bridge = McpBridge::start(hanging).await.unwrap();
+
+        let mut stream = raw_ask(&bridge, dir.path(), "").await;
+        eventually("dispatch", || started.load(Ordering::SeqCst) == 1).await;
+        stream
+            .write_all(b"GET /mcp HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(alive.load(Ordering::SeqCst), 1);
+
+        drop(stream);
+        eventually("cancellation", || alive.load(Ordering::SeqCst) == 0).await;
+        bridge.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_cancels_running_delegations_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        let hanging = Arc::new(HangingDelegate::default());
+        let (started, alive) = (hanging.started.clone(), hanging.alive.clone());
+        let bridge = McpBridge::start(hanging).await.unwrap();
+
+        let _stream = raw_ask(&bridge, dir.path(), "").await;
+        eventually("dispatch", || started.load(Ordering::SeqCst) == 1).await;
+        bridge.shutdown();
+        assert_eq!(alive.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_notification_stops_only_its_own_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let hanging = Arc::new(HangingDelegate::default());
+        let (started, alive) = (hanging.started.clone(), hanging.alive.clone());
+        let bridge = McpBridge::start(hanging).await.unwrap();
+        let client = reqwest::Client::new();
+        let post = |session: &str, body: Value| {
+            client
+                .post(bridge.url())
+                .header("Authorization", format!("Bearer {}", bridge.token()))
+                .header("Mcp-Session-Id", session)
+                .json(&body)
+                .send()
+        };
+        let call = tokio::spawn(post("one", ask_body(7, dir.path())));
+        eventually("dispatch", || started.load(Ordering::SeqCst) == 1).await;
+
+        let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}});
+        assert_eq!(post("two", cancel.clone()).await.unwrap().status(), 202);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(alive.load(Ordering::SeqCst), 1);
+
+        assert_eq!(post("one", cancel).await.unwrap().status(), 202);
+        let reply: Value = call.await.unwrap().unwrap().json().await.unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(alive.load(Ordering::SeqCst), 0);
+        bridge.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_call_without_a_working_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let fake = Arc::new(FakeDelegate {
+            seen: Mutex::new(Vec::new()),
+        });
+        let bridge = McpBridge::start(fake.clone()).await.unwrap();
+        let ask = |args: Value, header: Option<&Path>| {
+            let bridge = bridge.clone();
+            let headers: HashMap<String, String> = header
+                .map(|h| ("x-levity-cwd".into(), h.to_string_lossy().into_owned()))
+                .into_iter()
+                .collect();
+            async move { dispatch_tool(&bridge, "ask_agent", &args, &headers).await }
+        };
+        for args in [
+            json!({"agent": "claude", "prompt": "x"}),
+            json!({"agent": "claude", "prompt": "x", "cwd": "  "}),
+            json!({"agent": "claude", "prompt": "x", "cwd": "sub"}),
+        ] {
+            let reply = ask(args, None).await;
+            assert_eq!(reply["isError"], true);
+            assert!(
+                reply["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("`cwd`")
+            );
+        }
+        assert!(fake.seen.lock().unwrap().is_empty());
+
+        let relative = json!({"agent": "claude", "prompt": "x", "cwd": "sub"});
+        assert_eq!(ask(relative, Some(dir.path())).await["isError"], false);
+        assert_eq!(fake.seen.lock().unwrap()[0].cwd, dir.path().join("sub"));
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn local_is_only_advertised_when_it_can_run() {
+        let settings: Arc<dyn Fn() -> Settings + Send + Sync> = Arc::new(Settings::default);
+        let without = CliAgentDelegate::new(settings, None);
+        assert!(without.list_agents().iter().all(|a| a.id != "local"));
+        let listed = tool_definitions(false).to_string();
+        assert!(!listed.to_lowercase().contains("local"), "{listed}");
+        assert!(
+            tool_definitions(true)[1]["inputSchema"]["properties"]["agent"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("local"))
+        );
+    }
+
+    /// A delegate whose Antigravity binary is a shell script running `body`.
+    fn fake_agy(dir: &Path, body: &str) -> Arc<CliAgentDelegate> {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("agy");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let settings = Settings {
+            agy_path: script.to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        Arc::new(CliAgentDelegate::new(
+            Arc::new(move || settings.clone()),
+            None,
+        ))
+    }
+
+    const SAY_HALF: &str = r#"echo '{"event":"step_update","step_update":{"conversation_id":"c","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"half an answer"}}'"#;
+
+    fn agy_request(cwd: &Path, timeout: Duration) -> DelegateRequest {
+        DelegateRequest {
+            target: "agy".into(),
+            prompt: "x".into(),
+            cwd: cwd.to_owned(),
+            allow_edits: false,
+            timeout,
+            caller: None,
+            depth: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_text_survives_a_timeout_and_a_failed_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = fake_agy(dir.path(), &format!("{SAY_HALF}\nexec sleep 30"));
+        let err = slow
+            .ask_agent(agy_request(dir.path(), Duration::from_secs(2)))
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out after 2s"), "{err}");
+        assert!(err.ends_with("half an answer"), "{err}");
+
+        let failing = fake_agy(dir.path(), &format!("{SAY_HALF}\necho boom >&2\nexit 3"));
+        let err = failing
+            .ask_agent(agy_request(dir.path(), Duration::from_secs(20)))
+            .await
+            .unwrap_err();
+        assert!(err.contains("exit code 3") && err.contains("boom"), "{err}");
+        assert!(err.ends_with("half an answer"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_running_delegated_agy_cannot_delegate_and_dies_with_its_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let delegate = fake_agy(
+            dir.path(),
+            &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
+        );
+        let bridge = McpBridge::start(delegate.clone()).await.unwrap();
+        let from_agy: HashMap<String, String> =
+            [("x-levity-caller".to_owned(), "agy".to_owned())].into();
+        let args = json!({"agent": "nobody", "prompt": "x", "cwd": dir.path()});
+
+        let call =
+            tokio::spawn(delegate.ask_agent(agy_request(dir.path(), Duration::from_secs(20))));
+        let pid = || {
+            std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+        };
+        eventually("the child", || pid().is_some()).await;
+        let reply = dispatch_tool(&bridge, "ask_agent", &args, &from_agy).await;
+        assert!(
+            reply["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("depth")
+        );
+
+        // Dropping the delegation future kills the child and lifts the limit.
+        call.abort();
+        let pid = pid().unwrap();
+        // SAFETY: signal 0 only checks that the process exists.
+        eventually("the child to die", || unsafe { libc::kill(pid, 0) != 0 }).await;
+        assert!(!delegate.delegated_agy_running());
+        let reply = dispatch_tool(&bridge, "ask_agent", &args, &from_agy).await;
+        assert!(
+            reply["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Unsupported agent")
+        );
+        bridge.shutdown();
     }
 }

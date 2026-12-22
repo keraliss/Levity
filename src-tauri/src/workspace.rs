@@ -2,6 +2,7 @@
 //! (`open_url`, `notify`).
 
 use crate::chat::{now_ms, write_atomic};
+use ignore::gitignore::Gitignore;
 use notify_debouncer_mini::{
     DebounceEventResult, Debouncer, new_debouncer,
     notify::{RecommendedWatcher, RecursiveMode},
@@ -10,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     path::{Component, Path, PathBuf},
     time::Duration,
 };
@@ -138,6 +139,89 @@ pub fn classify(relative: &Path) -> PathKind {
     }
 }
 
+/// Folders that build tools and test runners fill with output, in noisy bursts.
+const BUILD_OUTPUT: [&str; 17] = [
+    "dist",
+    "build",
+    "out",
+    "coverage",
+    "__pycache__",
+    "DerivedData",
+    ".next",
+    ".nuxt",
+    ".turbo",
+    ".cache",
+    ".parcel-cache",
+    ".svelte-kit",
+    ".gradle",
+    ".dart_tool",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+];
+
+/// Tells build output from real folders that happen to be called `build` or `dist`: only the
+/// ones a `.gitignore` excludes count. Those files are only read when such a name shows up.
+struct BuildOutput {
+    /// The folder whose `.gitignore` files apply: the repository around the open folder.
+    top: PathBuf,
+}
+
+/// `.gitignore` files read for one batch of events, by folder.
+type Ignores = HashMap<PathBuf, Gitignore>;
+
+impl BuildOutput {
+    fn new(root: &Path) -> Self {
+        let repo = root.ancestors().find(|dir| dir.join(".git").exists());
+        BuildOutput {
+            top: repo.unwrap_or(root).to_owned(),
+        }
+    }
+
+    fn contains(&self, root: &Path, path: &Path, ignores: &mut Ignores) -> bool {
+        let Ok(relative) = path.strip_prefix(root) else {
+            return false;
+        };
+        let Some(depth) = relative.components().position(|c| {
+            BUILD_OUTPUT
+                .iter()
+                .any(|name| c.as_os_str() == std::ffi::OsStr::new(name))
+        }) else {
+            return false;
+        };
+        let folder = root.join(relative.components().take(depth + 1).collect::<PathBuf>());
+        // A file called `build` is not a folder of build output.
+        if folder == path && folder.is_file() {
+            return false;
+        }
+        // Git looks no further inside an ignored folder, so any ignored ancestor decides.
+        let mut parents: Vec<&Path> = folder
+            .ancestors()
+            .take_while(|dir| *dir != self.top)
+            .collect();
+        parents.reverse();
+        parents.iter().any(|dir| self.ignored(dir, ignores))
+    }
+
+    /// Whether the `.gitignore` files between the repository and `dir` exclude it; the nearest
+    /// one with an opinion wins.
+    fn ignored(&self, dir: &Path, ignores: &mut Ignores) -> bool {
+        for parent in dir.ancestors().skip(1) {
+            let rules = ignores
+                .entry(parent.to_owned())
+                .or_insert_with(|| Gitignore::new(parent.join(".gitignore")).0);
+            let found = rules.matched(dir, true);
+            if !found.is_none() {
+                return found.is_ignore();
+            }
+            if parent == self.top {
+                break;
+            }
+        }
+        false
+    }
+}
+
 /// Folds a batch of absolute paths into one event; `None` when nothing relevant changed.
 pub fn summarize_changes<'a>(
     root: &Path,
@@ -175,11 +259,15 @@ impl FolderWatcher {
     ) -> Result<Self, String> {
         let root = root.canonicalize().map_err(|e| e.to_string())?;
         let base = root.clone();
+        let output = BuildOutput::new(&root);
         let mut debouncer = new_debouncer(DEBOUNCE, move |result: DebounceEventResult| {
-            if let Ok(events) = result
-                && let Some(change) =
-                    summarize_changes(&base, events.iter().map(|e| e.path.as_path()))
-            {
+            let Ok(events) = result else { return };
+            let mut ignores = Ignores::new();
+            let paths = events
+                .iter()
+                .map(|e| e.path.as_path())
+                .filter(|path| !output.contains(&base, path, &mut ignores));
+            if let Some(change) = summarize_changes(&base, paths) {
                 on_change(change);
             }
         })
@@ -371,6 +459,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("node_modules")).unwrap();
         std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(dir.path().join("dist")).unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "/dist\n").unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let watcher = FolderWatcher::start(dir.path(), move |c| {
             let _ = tx.send(c);
@@ -380,6 +470,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(300));
         while rx.try_recv().is_ok() {}
         std::fs::write(dir.path().join("node_modules/skip.js"), "x").unwrap();
+        std::fs::write(dir.path().join("dist/skip.js"), "x").unwrap();
         std::fs::write(dir.path().join("hello.txt"), "hi").unwrap();
         std::fs::write(dir.path().join(".git/HEAD"), "ref").unwrap();
         let mut paths = BTreeSet::new();
@@ -393,10 +484,7 @@ mod tests {
         }
         assert!(paths.contains("hello.txt"), "{paths:?}");
         assert!(git);
-        assert!(
-            !paths.iter().any(|p| p.contains("node_modules")),
-            "{paths:?}"
-        );
+        assert!(!paths.iter().any(|p| p.contains("skip.js")), "{paths:?}");
         drop(watcher);
         // Stopped: later writes produce nothing.
         std::thread::sleep(Duration::from_millis(300));
@@ -460,5 +548,44 @@ mod tests {
             script,
             r#"display notification "\" & (do shell script \"touch /tmp/x\") & \"" with title "t""#
         );
+    }
+
+    #[test]
+    fn only_ignored_build_folders_are_skipped() {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path().join("web");
+        for dir in [
+            ".git",
+            "web/build",
+            "web/pkg/dist",
+            "web/src/build",
+            "web/tmp",
+        ] {
+            std::fs::create_dir_all(repo.path().join(dir)).unwrap();
+        }
+        std::fs::write(repo.path().join(".gitignore"), "build/\ntmp/\n").unwrap();
+        std::fs::write(root.join(".gitignore"), "dist\n!/src/build/\n").unwrap();
+        std::fs::write(root.join("pkg/out"), "a file").unwrap();
+        let output = BuildOutput::new(&root);
+        assert_eq!(output.top, repo.path());
+        let skipped = |p: &str| output.contains(&root, &root.join(p), &mut Ignores::new());
+        assert!(skipped("build/app.js"));
+        assert!(skipped("build"));
+        assert!(skipped("pkg/dist/deep/a/b.js"));
+        assert!(skipped("tmp/coverage/x"));
+        // Kept by a nearer rule, not ignored at all, or not a build folder's name.
+        assert!(!skipped("src/build/mod.rs"));
+        assert!(!skipped("coverage/x"));
+        assert!(!skipped("pkg/out"));
+        assert!(!skipped("tmp/notes.txt"));
+        assert!(!skipped("src/main.rs"));
+
+        // Without a repository only the folder's own rules count.
+        std::fs::remove_dir(repo.path().join(".git")).unwrap();
+        let output = BuildOutput::new(&root);
+        if output.top == root {
+            assert!(!output.contains(&root, &root.join("build/app.js"), &mut Ignores::new()));
+            assert!(output.contains(&root, &root.join("dist/app.js"), &mut Ignores::new()));
+        }
     }
 }

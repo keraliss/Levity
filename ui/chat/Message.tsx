@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowRightLeft,
+  BellRing,
   Brain,
   ChevronRight,
   Pencil,
@@ -9,6 +10,7 @@ import {
 } from "lucide-react";
 import {
   imageUrl,
+  type Decision,
   type ChatAgent,
   type ChatItem,
   type ImageAttachment,
@@ -173,6 +175,8 @@ const statusLabel: Record<ToolStatus, string> = {
   denied: "Denied",
 };
 
+type Decide = (callId: string, decision: Decision) => void;
+
 /** Task/Agent calls run a subagent; Levity shows them as a nested block. */
 export const isSubagentCall = (item: ToolItem) =>
   /^(task|agent)$/i.test(item.name) || item.subagentText !== undefined;
@@ -181,19 +185,27 @@ export function SubagentRow({
   item,
   calls,
   root,
+  reveal,
   onApprove,
 }: {
   item: ToolItem & { background?: boolean };
   calls: ToolItem[];
   root?: string;
-  onApprove: (callId: string, allow: boolean) => void;
+  /** Changes when the user asks to see this agent: open it. */
+  reveal?: number;
+  onApprove: Decide;
 }) {
   const pending = calls.some((c) => c.status === "pending");
-  const [open, setOpen] = useState(pending);
+  const [open, setOpen] = useState(pending || Boolean(reveal));
   const [autoOpened, setAutoOpened] = useState(pending);
   if (pending && !autoOpened) {
     setAutoOpened(true);
     setOpen(true);
+  }
+  const [revealed, setRevealed] = useState(reveal);
+  if (reveal !== revealed) {
+    setRevealed(reveal);
+    if (reveal) setOpen(true);
   }
   const a = record(item.args);
   const kind = str(a, "subagent_type");
@@ -208,7 +220,10 @@ export function SubagentRow({
   const text = item.subagentText?.trim() || "";
   const result = item.background ? "" : item.output?.trim() || "";
   return (
-    <div className={`tool-row subagent ${open ? "open" : ""}`}>
+    <div
+      className={`tool-row subagent ${open ? "open" : ""}`}
+      data-call={item.callId}
+    >
       <div className="tool-head">
         <button
           className="tool-toggle"
@@ -225,7 +240,9 @@ export function SubagentRow({
           <span className="tool-summary">{description}</span>
           <span className="subagent-meta">
             · {calls.length} tool {calls.length === 1 ? "call" : "calls"} ·{" "}
-            {statusLabel[status]}
+            {item.background && !pending
+              ? "Running in background"
+              : statusLabel[status]}
           </span>
           <ChevronRight size={12} className="tool-chevron" />
         </button>
@@ -270,7 +287,7 @@ export const ToolRow = memo(function ToolRow({
 }: {
   item: ToolItem;
   root?: string;
-  onApprove: (callId: string, allow: boolean) => void;
+  onApprove: Decide;
 }) {
   const [open, setOpen] = useState(item.status === "pending");
   const [autoOpened, setAutoOpened] = useState(item.status === "pending");
@@ -287,7 +304,7 @@ export const ToolRow = memo(function ToolRow({
     command ||
     str(a, "path", "file_path", "pattern", "url", "query");
   return (
-    <div className={`tool-row ${open ? "open" : ""}`}>
+    <div className={`tool-row ${open ? "open" : ""}`} data-call={item.callId}>
       <div className="tool-head">
         <button
           className="tool-toggle"
@@ -313,13 +330,24 @@ export const ToolRow = memo(function ToolRow({
           <span className="tool-actions">
             <button
               className="allow"
-              onClick={() => onApprove(item.callId, true)}
+              onClick={() => onApprove(item.callId, { allow: true })}
             >
               Allow
             </button>
+            {item.always && (
+              <button
+                className="always"
+                title={`Allow ${item.always} until this chat is closed`}
+                onClick={() =>
+                  onApprove(item.callId, { allow: true, always: true })
+                }
+              >
+                Always
+              </button>
+            )}
             <button
               className="deny"
-              onClick={() => onApprove(item.callId, false)}
+              onClick={() => onApprove(item.callId, { allow: false })}
             >
               Deny
             </button>
@@ -391,6 +419,7 @@ export function Work({
   running,
   ms,
   force,
+  note,
 }: {
   children: ReactNode;
   steps: number;
@@ -398,6 +427,8 @@ export function Work({
   ms?: number;
   /** Something needs the user (an approval): keep open. */
   force?: boolean;
+  /** Shown next to the summary, e.g. agents still running. */
+  note?: string;
 }) {
   const [pinned, setPinned] = useState<boolean | undefined>(undefined);
   const open = force || (pinned ?? running);
@@ -417,6 +448,7 @@ export function Work({
       >
         <ChevronRight size={12} className="tool-chevron" />
         <span>{summary}</span>
+        {note && !running && <span className="work-note">{note}</span>}
       </button>
       {open && <div className="work-body">{children}</div>}
     </div>
@@ -592,7 +624,7 @@ export const Message = memo(function Message({
   item: UiItem;
   root?: string;
   currentAgent?: ChatAgent;
-  onApprove: (callId: string, allow: boolean) => void;
+  onApprove: Decide;
   onImage: (image: ImageAttachment) => void;
   /** Edit this (last) user message. */
   onEdit?: () => void;
@@ -632,6 +664,13 @@ export const Message = memo(function Message({
     return <ToolRow item={item} root={root} onApprove={onApprove} />;
   if (item.type === "turn")
     return <div className="turn-footer chat-stats">{item.stats}</div>;
+  if (item.type === "notice" && item.wake)
+    return (
+      <div className="msg-wake">
+        <BellRing size={12} />
+        <span>{item.text}</span>
+      </div>
+    );
   if (item.type === "notice")
     return (
       <div className={`msg-notice ${item.level}`}>

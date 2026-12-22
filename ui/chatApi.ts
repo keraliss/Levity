@@ -133,15 +133,54 @@ export type ChatItem =
       parent?: string;
       /** Text the subagent wrote (only on Task/Agent calls). */
       subagentText?: string;
+      /** What "always allow" covers, while the call waits for approval. */
+      always?: string;
     }
-  | { type: "notice"; level: "info" | "error"; text: string };
+  | {
+      type: "notice";
+      level: "info" | "error";
+      text: string;
+      /** The agent started a turn by itself here. */
+      wake?: boolean;
+    };
 export type Conversation = {
   id: string;
   title: string;
   config: ChatConfig;
   items: ChatItem[];
 };
-export type ChatState = "idle" | "working" | "waiting" | "error";
+/** "background" is UI-only: the chat is idle but its agents still run. */
+export type ChatState = "idle" | "working" | "waiting" | "error" | "background";
+/** A subagent or background command, as last reported (`tasks` event). */
+export type AgentTask = {
+  id: string;
+  /** The tool call that started it. */
+  callId?: string;
+  kind: string;
+  title: string;
+  agentType?: string;
+  /** What it is doing right now. */
+  activity?: string;
+  toolUses: number;
+  tokens: number;
+  /** Goes on after the turn that started it. */
+  background: boolean;
+  status: "running" | "completed" | "failed" | "stopped";
+  startedAt: number;
+  endedAt?: number;
+};
+/** The user's reply to a permission prompt, question or plan. */
+export type Decision = {
+  allow: boolean;
+  /** Allow this kind of call until the chat is closed. */
+  always?: boolean;
+  /** Question text → answer. */
+  answers?: Record<string, string>;
+  /** Why it was refused, for the agent to act on. */
+  message?: string;
+  /** Permission mode to continue in (an approved plan). */
+  mode?: string;
+};
 export type ChatEvent =
   | { type: "state"; state: ChatState }
   | { type: "user"; text: string; images?: ImageAttachment[] }
@@ -164,16 +203,23 @@ export type ChatEvent =
       args: unknown;
       summary: string;
       parent?: string;
+      always?: string;
     }
   | {
       type: "tool_result";
       callId: string;
       output: string;
-      status: "ok" | "error" | "denied";
+      /** "running": a background agent was started; its result comes later. */
+      status: "ok" | "error" | "denied" | "running";
       parent?: string;
     }
   | { type: "subagent_text"; parent: string; text: string }
   | { type: "notice"; level: "info" | "error"; text: string }
+  /** The agent started a turn by itself; `text` says why. */
+  | { type: "wake"; text: string }
+  | { type: "tasks"; tasks: AgentTask[] }
+  /** The agent changed its own permission mode. */
+  | { type: "mode"; mode: string }
   /** Transient progress line for the running turn (not stored). */
   | { type: "status"; text: string }
   /** Subscription / account quota update (not stored). */
@@ -243,8 +289,11 @@ export const chatSend = (
     ...(cwd ? { cwd } : {}),
   });
 export const chatStop = (id: string) => call<null>("chat_stop", { id });
-export const chatApprove = (id: string, callId: string, allow: boolean) =>
-  call<null>("chat_approve", { id, callId, allow });
+export const chatApprove = (id: string, callId: string, decision: Decision) =>
+  call<null>("chat_approve", { id, callId, ...decision });
+/** Stop one subagent or background task. */
+export const chatStopTask = (id: string, taskId: string) =>
+  call<null>("chat_stop_task", { id, taskId });
 export const chatUpdate = (id: string, config: ChatConfig) =>
   call<null>("chat_update", { id, config });
 export const chatClose = (id: string) => call<null>("chat_close", { id });
@@ -317,10 +366,7 @@ export const gitStageHunk = (
   });
 export type BranchList = { current: string; branches: string[] };
 export const gitBranches = (projectPath?: string) =>
-  call<BranchList>(
-    "git_branches",
-    projectPath ? { projectPath } : undefined,
-  );
+  call<BranchList>("git_branches", projectPath ? { projectPath } : undefined);
 export const gitCheckout = (
   branch: string,
   create = false,

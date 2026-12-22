@@ -2,10 +2,11 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  memo,
+  useMemo,
   useReducer,
   useRef,
   useState,
-  type ReactNode,
   type Ref,
 } from "react";
 import {
@@ -33,6 +34,7 @@ import {
   chatSend,
   chatStart,
   chatStop,
+  chatStopTask,
   chatUpdate,
   cliModels,
   cliUsage,
@@ -45,6 +47,7 @@ import {
   useRuntime,
   settingsGet,
   SETTINGS_SAVED,
+  type AgentTask,
   type AgentUsage,
   type Approval,
   type ChatAgent,
@@ -52,6 +55,7 @@ import {
   type ChatEvent,
   type ChatState,
   type CliModel,
+  type Decision,
   type ImageAttachment,
   type Provider,
   type Settings,
@@ -62,12 +66,8 @@ import type { Entry, Folder } from "../ipc";
 import { folderFiles, fuzzyFilter } from "../files";
 import { ModelPicker, type Catalog } from "./ModelPicker";
 import {
-  isSubagentCall,
   Lightbox,
-  Message,
-  SubagentRow,
   Thumbs,
-  Work,
   toolLabel,
   type ToolItem,
   type UiItem,
@@ -79,6 +79,16 @@ import {
   type MenuItem,
 } from "./ComposerMenu";
 import { imageFiles, toAttachment } from "./images";
+import { Activity } from "./Activity";
+import {
+  ApprovalCard,
+  isPlan,
+  isQuestion,
+  PlanCard,
+  QuestionCard,
+  questionsOf,
+} from "./Prompt";
+import { startsTurn, Transcript } from "./Transcript";
 import "./chat.css";
 
 export type ChatHandle = {
@@ -163,12 +173,14 @@ type Action =
   | { type: "local_user"; text: string; images?: ImageAttachment[] }
   | { type: "local_notice"; level: "info" | "error"; text: string }
   | { type: "local_tool"; callId: string; status: ToolStatus }
+  /** The message was not accepted: take it back out of the transcript. */
+  | { type: "unsend"; text: string }
   | { type: "truncate"; at: number };
 
 /** Index where the current turn starts (ids may repeat across turns). */
 const turnStart = (items: UiItem[]) => {
   for (let i = items.length - 1; i >= 0; i--)
-    if (items[i].type === "user") return i;
+    if (startsTurn(items[i])) return i;
   return 0;
 };
 function patch(
@@ -215,6 +227,17 @@ function reduce(state: Model, action: Action): Model {
           },
         ],
       };
+    case "unsend": {
+      for (let i = state.items.length - 1; i >= 0; i--) {
+        const item = state.items[i];
+        if (item.type === "user" && item.text === action.text)
+          return {
+            items: state.items.filter((_, j) => j !== i),
+            echo: null,
+          };
+      }
+      return { ...state, echo: null };
+    }
     case "truncate":
       return { items: state.items.slice(0, action.at), echo: null };
     case "local_tool":
@@ -294,7 +317,14 @@ function reduce(state: Model, action: Action): Model {
         items: patch(
           state.items,
           isTool(e.callId),
-          (i) => ({ ...i, status }) as UiItem,
+          // An answered question comes back with the answers in its args.
+          (i) =>
+            ({
+              ...i,
+              status,
+              args: e.args,
+              always: e.type === "approval" ? e.always : undefined,
+            }) as UiItem,
           () => ({
             type: "tool",
             callId: e.callId,
@@ -303,10 +333,19 @@ function reduce(state: Model, action: Action): Model {
             summary: e.summary,
             status,
             ...(e.parent ? { parent: e.parent } : {}),
+            ...(e.type === "approval" && e.always ? { always: e.always } : {}),
           }),
         ),
       };
     }
+    case "wake":
+      return {
+        ...state,
+        items: [
+          ...state.items,
+          { type: "notice", level: "info", text: e.text, wake: true },
+        ],
+      };
     case "subagent_text":
       return {
         ...state,
@@ -320,7 +359,8 @@ function reduce(state: Model, action: Action): Model {
       // Background subagents report twice for one callId: a placeholder,
       // then the real result (possibly after a later turn started).
       const placeholder =
-        e.status === "ok" && /running in the background/i.test(e.output);
+        (e.status === "ok" || e.status === "running") &&
+        /running in the background/i.test(e.output);
       let at = -1;
       for (let i = state.items.length - 1; i >= 0; i--)
         if (isTool(e.callId)(state.items[i])) {
@@ -372,9 +412,7 @@ function reduce(state: Model, action: Action): Model {
           ...state.items.map((i) =>
             i.type === "assistant" && i.streaming
               ? { ...i, streaming: false }
-              : i.background
-                ? { ...i, background: false }
-                : i,
+              : i,
           ),
           {
             type: "turn",
@@ -642,7 +680,16 @@ function ChipSelect({
   );
 }
 
-export function ChatPanel({
+/** The latest `fn`, behind an identity that never changes. */
+function useStable<A extends unknown[], R>(fn: (...args: A) => R) {
+  const ref = useRef(fn);
+  ref.current = fn;
+  return useCallback((...args: A) => ref.current(...args), []);
+}
+/** Streamed text is applied at most this often (ms). */
+const FLUSH_MS = 32;
+
+export const ChatPanel = memo(function ChatPanel({
   agent = "local",
   visible,
   folder,
@@ -718,6 +765,14 @@ export function ChatPanel({
     tabTitle,
   });
   callbacks.current = { onState, onTitle, onError, onConversation, tabTitle };
+  const [tasks, setTasks] = useState<AgentTask[]>([]);
+  const [reveal, setReveal] = useState<{ callId: string; n: number } | null>(
+    null,
+  );
+  /** Prompts handed over by the shell before this panel could send. */
+  const early = useRef<string[]>([]);
+  /** The permission mode to go back to after a plan. */
+  const beforePlan = useRef("");
   const [queue, setQueue] = useState<Queued[]>([]);
   const queueId = useRef(0);
   const [context, setContext] = useState<{
@@ -849,8 +904,31 @@ export function ChatPanel({
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    // Tokens arrive much faster than the screen refreshes: collect them, and
+    // apply everything collected before any other event so order is kept.
+    let deltas: Extract<ChatEvent, { type: "delta" | "thinking" }>[] = [];
+    let timer: number | undefined;
+    const flush = () => {
+      window.clearTimeout(timer);
+      timer = undefined;
+      const ready = deltas;
+      deltas = [];
+      for (const event of ready) dispatch({ type: "event", event });
+    };
     void onChatEvent(({ session: id, event }) => {
       if (id !== session.current) return;
+      if (event.type === "tasks") {
+        setTasks(event.tasks);
+        return;
+      }
+      if (event.type === "mode") {
+        const current = configRef.current;
+        if (current) {
+          configRef.current = { ...current, permissionMode: event.mode };
+          setConfig(configRef.current);
+        }
+        return;
+      }
       if (event.type === "status") {
         setStatus(event.text);
         return;
@@ -867,7 +945,16 @@ export function ChatPanel({
         event.type === "turn_end"
       )
         setStatus("");
-      dispatch({ type: "event", event });
+      if (event.type === "delta" || event.type === "thinking") {
+        const last = deltas[deltas.length - 1];
+        if (last?.type === event.type && last.id === event.id)
+          deltas[deltas.length - 1] = { ...last, text: last.text + event.text };
+        else deltas.push(event);
+        timer ??= window.setTimeout(flush, FLUSH_MS);
+      } else {
+        flush();
+        dispatch({ type: "event", event });
+      }
       if (event.type === "state") setState(event.state);
       if (event.type === "assistant_start") answer.current = "";
       if (event.type === "delta") answer.current += event.text;
@@ -878,10 +965,12 @@ export function ChatPanel({
       if (event.type === "approval" && away())
         void notify(
           title(),
-          `Needs approval: ${toolLabel(event.name)}${event.summary ? ` ${event.summary}` : ""}`.slice(
-            0,
-            120,
-          ),
+          (event.name === "AskUserQuestion"
+            ? `Question: ${event.summary}`
+            : event.name === "ExitPlanMode"
+              ? "A plan is ready for review"
+              : `Needs approval: ${toolLabel(event.name)}${event.summary ? ` ${event.summary}` : ""}`
+          ).slice(0, 120),
         ).catch(() => {});
       if (event.type === "turn_end") {
         setState((s) => (s === "working" || s === "waiting" ? "idle" : s));
@@ -909,13 +998,18 @@ export function ChatPanel({
       .catch(() => {});
     return () => {
       disposed = true;
+      window.clearTimeout(timer);
       unlisten?.();
     };
   }, []);
 
+  // Idle, but agents still work: tabs and close dialogs must know.
+  const agentsRunning = tasks.some((t) => t.status === "running");
+  const shownState: ChatState =
+    state === "idle" && agentsRunning ? "background" : state;
   useEffect(() => {
-    callbacks.current.onState(state);
-  }, [state]);
+    callbacks.current.onState(shownState);
+  }, [shownState]);
 
   // Close the session when the panel goes away; the conversation stays saved.
   useEffect(
@@ -1117,8 +1211,15 @@ export function ChatPanel({
       const id = await ensureSession();
       await chatSend(id, text, attached, folder?.path);
     } catch (e) {
+      const message = String(e instanceof Error ? e.message : e);
+      if (/still working/i.test(message)) {
+        // The agent woke up by itself a moment earlier: send it afterwards.
+        dispatch({ type: "unsend", text });
+        enqueueRef.current(text, attached, true);
+        return;
+      }
       setState("error");
-      notice("error", String(e instanceof Error ? e.message : e));
+      notice("error", message);
     }
   };
   const sendRef = useRef(send);
@@ -1137,7 +1238,8 @@ export function ChatPanel({
         focus();
       },
       send: (text) => {
-        if (busyRef.current) enqueueRef.current(text, []);
+        if (!configRef.current) early.current.push(text);
+        else if (busyRef.current) enqueueRef.current(text, []);
         else void sendRef.current(text);
       },
       focus,
@@ -1164,17 +1266,45 @@ export function ChatPanel({
   const stop = () => {
     if (session.current) void chatStop(session.current).catch(() => {});
   };
-  const approve = useCallback((callId: string, allow: boolean) => {
+  // Prompts that arrived before the settings were loaded.
+  const configured = config !== null;
+  useEffect(() => {
+    if (!configured || !early.current.length) return;
+    const [first, ...rest] = early.current;
+    early.current = [];
+    void sendRef.current(first);
+    rest.forEach((text) => enqueueRef.current(text, []));
+  }, [configured]);
+
+  const decide = useCallback((callId: string, decision: Decision) => {
     if (!session.current) return;
     dispatch({
       type: "local_tool",
       callId,
-      status: allow ? "running" : "denied",
+      status: decision.allow ? "running" : "denied",
     });
-    void chatApprove(session.current, callId, allow).catch((e) =>
+    void chatApprove(session.current, callId, decision).catch((e) =>
       notice("error", String(e)),
     );
   }, []);
+  const stopTask = useCallback((id: string) => {
+    if (!session.current) return;
+    void chatStopTask(session.current, id).catch((e) =>
+      notice("error", String(e instanceof Error ? e.message : e)),
+    );
+  }, []);
+  /** Scroll to an agent's row, opening whatever hides it. */
+  const showCall = useCallback((callId: string) => {
+    stick.current = false;
+    setReveal((r) => ({ callId, n: (r?.n ?? 0) + 1 }));
+  }, []);
+  useEffect(() => {
+    if (!reveal) return;
+    const row = scroller.current?.querySelector(
+      `[data-call="${CSS.escape(reveal.callId)}"]`,
+    );
+    row?.scrollIntoView({ block: "center" });
+  }, [reveal]);
 
   // Message queue: Enter while working queues; sent one by one when idle.
   const enqueue = (
@@ -1253,6 +1383,8 @@ export function ChatPanel({
     if (session.current) void chatClose(session.current).catch(() => {});
     session.current = null;
     dispatch({ type: "reset", items: [] });
+    setTasks([]);
+    setReveal(null);
     setQueue([]);
     setContext(null);
     setEditing(null);
@@ -1396,6 +1528,18 @@ export function ChatPanel({
     if (!canSend) return;
     const text = input;
     const attached = images;
+    // While Claude waits for an answer, what the user types is the answer.
+    if (asking && !now && !attached.length && text.trim()) {
+      setInput("");
+      const questions = questionsOf(asking);
+      decide(
+        asking.callId,
+        isQuestion(asking) && questions.length === 1
+          ? { allow: true, answers: { [questions[0].question]: text.trim() } }
+          : { allow: false, message: `They replied: ${text.trim()}` },
+      );
+      return;
+    }
     if (editing === null && attached.length === 0 && onHandoff) {
       const routed = parseAgentRoute(text, kind);
       if (routed) {
@@ -1420,10 +1564,22 @@ export function ChatPanel({
     void send(text, attached);
   };
 
+  // Tool calls, with an identity that only changes when one of them does (not
+  // with every streamed word).
+  const toolsRef = useRef<ToolItem[]>([]);
+  const tools = useMemo(() => {
+    const next = model.items.filter((i): i is ToolItem => i.type === "tool");
+    const last = toolsRef.current;
+    if (next.length !== last.length || next.some((t, i) => t !== last[i]))
+      toolsRef.current = next;
+    return toolsRef.current;
+  }, [model.items]);
   // Files this chat wrote to, for the Changes panel.
-  const writes: Record<string, string[]> = Object.create(null);
-  const touched = touchedFiles(model.items, folder?.path, writes).join("\n");
-  const signature = JSON.stringify(writes);
+  const { touched, writes, signature } = useMemo(() => {
+    const writes: Record<string, string[]> = Object.create(null);
+    const touched = touchedFiles(tools, folder?.path, writes).join("\n");
+    return { touched, writes, signature: JSON.stringify(writes) };
+  }, [tools, folder?.path]);
   useEffect(() => {
     onWrites?.(writes);
   }, [signature]);
@@ -1433,26 +1589,39 @@ export function ChatPanel({
     onTouchedRef.current?.(touched ? touched.split("\n") : []);
   }, [touched]);
 
-  const handleMessageHandoff = useCallback(
-    (target: ChatAgent, text: string) => {
-      if (!onHandoff) return;
-      const sourceLabel = agentNames[kind];
-      const filesList = touched ? touched.split("\n") : [];
-      const filesNote = filesList.length
-        ? `\n\nFiles touched by ${sourceLabel}:\n${filesList
-            .map((p) => `- \`${p}\``)
-            .join("\n")}`
-        : "";
-      const body =
-        text.length > 16000 ? `${text.slice(0, 16000)}\n…[truncated]` : text;
-      onHandoff(
-        target,
-        `Handoff from ${sourceLabel}:${filesNote}\n\n${body}\n\n`,
-        "insert",
-      );
-    },
-    [kind, onHandoff, touched],
+  // What Claude waits for: a question or plan docks above the composer. So does
+  // an approval inside a background agent, whose row may be far up the chat.
+  const backgroundCalls = new Set(
+    tasks.flatMap((t) => (t.background && t.callId ? [t.callId] : [])),
   );
+  const pending = tools.filter((t) => t.status === "pending");
+  const asking = pending.find((t) => isQuestion(t) || isPlan(t));
+  const agentAsks = asking
+    ? undefined
+    : pending.find((t) => t.parent && backgroundCalls.has(t.parent));
+  const mode = config?.permissionMode ?? "";
+  if (mode && mode !== "plan") beforePlan.current = mode;
+  const modeAfterPlan = beforePlan.current || "auto";
+
+  const editLast = useStable(startEdit);
+  const retryLast = useStable(retry);
+  const handoffMessage = useStable((target: ChatAgent, text: string) => {
+    if (!onHandoff) return;
+    const sourceLabel = agentNames[kind];
+    const filesList = touched ? touched.split("\n") : [];
+    const filesNote = filesList.length
+      ? `\n\nFiles touched by ${sourceLabel}:\n${filesList
+          .map((p) => `- \`${p}\``)
+          .join("\n")}`
+      : "";
+    const body =
+      text.length > 16000 ? `${text.slice(0, 16000)}\n…[truncated]` : text;
+    onHandoff(
+      target,
+      `Handoff from ${sourceLabel}:${filesNote}\n\n${body}\n\n`,
+      "insert",
+    );
+  });
 
   // Auto-grow composer.
   useEffect(() => {
@@ -1527,159 +1696,6 @@ export function ChatPanel({
     );
   })();
 
-  // Consecutive tool calls render as one tight group.
-  const rendered: ReactNode[] = [];
-  let group: ReactNode[] = [];
-  // The "work" of a turn: narration plus tool calls, before the answer.
-  let work: {
-    nodes: ReactNode[];
-    tools: ToolItem[];
-    start: number;
-    turn: number;
-  } | null = null;
-  const turnMs = new Map<number, number>();
-  const lastTool = new Map<number, number>();
-  const flush = () => {
-    if (!group.length) return;
-    const el = (
-      <div className="tool-group" key={`g${rendered.length}`}>
-        {group}
-      </div>
-    );
-    group = [];
-    if (work) work.nodes.push(el);
-    else rendered.push(el);
-  };
-  const endWork = () => {
-    flush();
-    if (!work) return;
-    const w = work;
-    work = null;
-    if (!w.tools.length) {
-      rendered.push(...w.nodes);
-      return;
-    }
-    rendered.push(
-      <Work
-        key={`w${w.start}`}
-        steps={w.tools.length}
-        running={
-          busy && w.turn === lastUser && turnMs.get(w.turn) === undefined
-        }
-        ms={turnMs.get(w.turn)}
-        force={w.tools.some(
-          (t) => t.status === "pending" || t.status === "running",
-        )}
-      >
-        {w.nodes}
-      </Work>,
-    );
-  };
-  // Calls made inside a subagent render inside its block, not at top level.
-  const callIds = new Set<string>();
-  const nested = new Map<string, ToolItem[]>();
-  for (const item of model.items)
-    if (item.type === "tool") callIds.add(item.callId);
-  for (const item of model.items)
-    if (item.type === "tool" && item.parent && callIds.has(item.parent))
-      nested.set(item.parent, [...(nested.get(item.parent) ?? []), item]);
-  let lastAssistant = -1;
-  for (let i = model.items.length - 1; i > lastUser; i--)
-    if (model.items[i].type === "assistant") {
-      lastAssistant = i;
-      break;
-    }
-  // Per turn: the answer is the last assistant text with no tool call after
-  // it. Everything before it is progress, shown as the work section.
-  const answerAt = new Map<number, number>();
-  {
-    let start = 0;
-    lastTool.set(0, -1);
-    const closeTurn = (end: number) => {
-      let sawTool = false;
-      for (let i = end - 1; i >= start; i--) {
-        const it = model.items[i];
-        if (it.type === "turn" && it.ms !== undefined) turnMs.set(start, it.ms);
-        if (it.type === "tool") {
-          if (!sawTool) lastTool.set(start, i);
-          sawTool = true;
-        } else if (
-          it.type === "assistant" &&
-          it.text &&
-          !sawTool &&
-          !answerAt.has(start)
-        )
-          answerAt.set(start, i);
-      }
-      if (!answerAt.has(start)) answerAt.set(start, -1);
-    };
-    model.items.forEach((item, i) => {
-      if (item.type !== "user") return;
-      if (i > 0) closeTurn(i);
-      start = i;
-      lastTool.set(i, -1);
-    });
-    closeTurn(model.items.length);
-  }
-  let turnStartAt = 0;
-  model.items.forEach((item, i) => {
-    if (item.type === "user") {
-      endWork();
-      turnStartAt = i;
-    }
-    if (item.type === "tool" && item.parent && callIds.has(item.parent)) return;
-    const answer = answerAt.get(turnStartAt) ?? -1;
-    const key =
-      item.type === "assistant"
-        ? `a${item.id}-${i}`
-        : item.type === "tool"
-          ? `t${item.callId}`
-          : `${item.type}${i}`;
-    const inWork =
-      (item.type === "tool" || item.type === "assistant") &&
-      (answer < 0 || i < answer);
-    const toolFollows = i < (lastTool.get(turnStartAt) ?? -1);
-    const node =
-      item.type === "tool" &&
-      (isSubagentCall(item) || nested.has(item.callId)) ? (
-        <SubagentRow
-          key={key}
-          item={item}
-          calls={nested.get(item.callId) ?? []}
-          root={folder?.path}
-          onApprove={approve}
-        />
-      ) : (
-        <Message
-          key={key}
-          item={item}
-          root={folder?.path}
-          currentAgent={kind}
-          onApprove={approve}
-          onImage={setLightbox}
-          onEdit={canRewind && i === lastUser ? startEdit : undefined}
-          onRetry={canRewind && i === lastAssistant ? retry : undefined}
-          onHandoff={onHandoff ? handleMessageHandoff : undefined}
-          progress={inWork && item.type === "assistant" && toolFollows}
-        />
-      );
-    if (inWork) {
-      if (!work) work = { nodes: [], tools: [], start: i, turn: turnStartAt };
-      if (item.type === "tool") {
-        group.push(node);
-        work.tools.push(item);
-      } else {
-        flush();
-        work.nodes.push(node);
-      }
-      return;
-    }
-    endWork();
-    rendered.push(node);
-  });
-  // A turn still going keeps its work open.
-  endWork();
-
   const title =
     kind === "claude"
       ? "Claude Code"
@@ -1694,7 +1710,11 @@ export function ChatPanel({
   const canSend = Boolean(config) && (input.trim() || images.length);
   const working =
     state === "waiting"
-      ? "Waiting for approval"
+      ? asking
+        ? isPlan(asking)
+          ? "Waiting for your decision on the plan"
+          : "Waiting for your answer"
+        : "Waiting for approval"
       : managed && runtime.state === "loading"
         ? "Loading model…"
         : "Working…";
@@ -1795,7 +1815,20 @@ export function ChatPanel({
               </p>
             </div>
           ) : (
-            rendered
+            <Transcript
+              items={model.items}
+              busy={busy}
+              kind={kind}
+              root={folder?.path}
+              canRewind={canRewind}
+              lastUser={lastUser}
+              reveal={reveal}
+              onDecide={decide}
+              onImage={setLightbox}
+              onEdit={editLast}
+              onRetry={retryLast}
+              onHandoff={onHandoff ? handoffMessage : undefined}
+            />
           )}
           {busy && !empty && <WorkingLine label={working} status={status} />}
         </div>
@@ -1814,6 +1847,44 @@ export function ChatPanel({
           </button>
         )}
       </div>
+      <Activity
+        tasks={tasks}
+        quiet={Boolean(asking || agentAsks)}
+        onStop={stopTask}
+        onShow={showCall}
+        onClear={() => setTasks([])}
+      />
+      {asking && isQuestion(asking) ? (
+        <QuestionCard
+          key={asking.callId}
+          item={asking}
+          visible={visible}
+          onDecide={decide}
+        />
+      ) : asking ? (
+        <PlanCard
+          key={asking.callId}
+          item={asking}
+          visible={visible}
+          nextMode={[
+            modeAfterPlan,
+            claudeModes.find(([v]) => v === modeAfterPlan)?.[1] ??
+              modeAfterPlan,
+          ]}
+          onDecide={decide}
+        />
+      ) : agentAsks ? (
+        <ApprovalCard
+          key={agentAsks.callId}
+          item={agentAsks}
+          agent={
+            tasks.find((t) => t.callId === agentAsks.parent)?.title ??
+            "An agent"
+          }
+          root={folder?.path}
+          onDecide={decide}
+        />
+      ) : null}
       {queue.length > 0 && (
         <div className="composer-queue" aria-label="Queued messages">
           <Clock size={11} className="composer-queue-icon" />
@@ -1897,17 +1968,21 @@ export function ChatPanel({
           rows={1}
           disabled={!config}
           placeholder={
-            busy
-              ? "Working… Enter queues, ⌘Enter stops and sends now"
-              : kind === "claude"
-                ? "Ask Claude to build, fix or explain…"
-                : kind === "codex"
-                  ? "Ask Codex to do something…"
-                  : kind === "agy"
-                    ? "Ask Antigravity to build, refactor or explain…"
-                    : config?.tools
-                      ? "Ask the agent to do something…"
-                      : "Message your model…"
+            asking
+              ? isPlan(asking)
+                ? "Say what to change in the plan, or use the buttons above"
+                : "Type an answer here, or choose above"
+              : busy
+                ? "Working… Enter queues, ⌘Enter stops and sends now"
+                : kind === "claude"
+                  ? "Ask Claude to build, fix or explain…"
+                  : kind === "codex"
+                    ? "Ask Codex to do something…"
+                    : kind === "agy"
+                      ? "Ask Antigravity to build, refactor or explain…"
+                      : config?.tools
+                        ? "Ask the agent to do something…"
+                        : "Message your model…"
           }
           value={input}
           onChange={(e) => {
@@ -2238,4 +2313,4 @@ export function ChatPanel({
       )}
     </div>
   );
-}
+});

@@ -93,3 +93,43 @@ export function fuzzyFilter<T>(
     .slice(0, limit)
     .map((m) => m.item);
 }
+
+const lineBreak = /\r\n?|\n/g;
+
+/** Text with LF line endings, exactly as the editor normalises it. */
+export const toLf = (text: string) => text.replace(/\r\n?/g, "\n");
+
+/**
+ * LF text from the editor with the line endings of the file on disk. In a file
+ * with mixed endings, unchanged lines before and after the edit keep theirs.
+ */
+export function withEndings(text: string, disk: string) {
+  if (!disk.includes("\r")) return text;
+  const ends = disk.match(lineBreak)!;
+  const count = (end: string) => ends.filter((e) => e === end).length;
+  const common = ["\r\n", "\n", "\r"].sort((a, b) => count(b) - count(a))[0];
+  if (count(common) === ends.length) return text.replace(/\n/g, common);
+  const before = disk.split(lineBreak);
+  const after = text.split("\n");
+  const most = Math.min(before.length, after.length);
+  let head = 0;
+  while (head < most && before[head] === after[head]) head++;
+  let tail = 0;
+  while (
+    tail < most - head &&
+    before[before.length - 1 - tail] === after[after.length - 1 - tail]
+  )
+    tail++;
+  return after
+    .map((line, i) => {
+      if (i === after.length - 1) return line;
+      const at =
+        i < head
+          ? i
+          : i >= after.length - tail
+            ? i - after.length + before.length
+            : -1;
+      return line + (ends[at] ?? common);
+    })
+    .join("");
+}

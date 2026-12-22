@@ -5,6 +5,8 @@ use crate::settings::{Provider, ProviderKind};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::time::Duration;
+use tokio::time::{Instant, timeout_at};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -326,6 +328,8 @@ impl LineBuffer {
 #[derive(Default)]
 pub struct OllamaParser {
     completion: Completion,
+    /// The final `done: true` line arrived.
+    pub done: bool,
 }
 
 impl OllamaParser {
@@ -365,6 +369,7 @@ impl OllamaParser {
             });
         }
         if v["done"].as_bool() == Some(true) {
+            self.done = true;
             self.completion.prompt_tokens = v["prompt_eval_count"].as_u64();
             self.completion.completion_tokens = v["eval_count"].as_u64();
         }
@@ -387,7 +392,10 @@ struct PartialCall {
 pub struct SseParser {
     calls: Vec<(u64, PartialCall)>,
     completion: Completion,
+    /// `[DONE]` arrived.
     pub done: bool,
+    /// A choice carried a `finish_reason`; some servers send that and no `[DONE]`.
+    pub finished: bool,
 }
 
 impl SseParser {
@@ -414,6 +422,9 @@ impl SseParser {
         }
         let mut chunks = Vec::new();
         for choice in v["choices"].as_array().into_iter().flatten() {
+            if choice["finish_reason"].is_string() {
+                self.finished = true;
+            }
             let delta = &choice["delta"];
             for key in ["reasoning_content", "reasoning"] {
                 if let Some(t) = delta[key].as_str().filter(|t| !t.is_empty()) {
@@ -479,6 +490,19 @@ impl SseParser {
     }
 }
 
+/// How long a stream may stay silent. Loading a model and reading a long prompt can take
+/// minutes; once tokens flow, a long pause means the server is stuck.
+#[derive(Clone, Copy)]
+struct IdleTimeouts {
+    first_token: Duration,
+    between: Duration,
+}
+
+const IDLE_TIMEOUTS: IdleTimeouts = IdleTimeouts {
+    first_token: Duration::from_secs(600),
+    between: Duration::from_secs(120),
+};
+
 /// Streams one model call, forwarding text/reasoning chunks to `on_chunk`. A `Managed` provider
 /// must carry the running `llama-server` base URL (`http://127.0.0.1:<port>/v1`).
 #[allow(clippy::too_many_arguments)]
@@ -491,6 +515,32 @@ pub async fn stream_chat(
     tools: &[Value],
     options: RequestOptions,
     on_chunk: &mut (dyn FnMut(Chunk) + Send),
+) -> Result<Completion, String> {
+    stream_chat_with(
+        client,
+        provider,
+        model,
+        system,
+        messages,
+        tools,
+        options,
+        on_chunk,
+        IDLE_TIMEOUTS,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn stream_chat_with(
+    client: &reqwest::Client,
+    provider: &Provider,
+    model: &str,
+    system: &str,
+    messages: &[Message],
+    tools: &[Value],
+    options: RequestOptions,
+    on_chunk: &mut (dyn FnMut(Chunk) + Send),
+    idle: IdleTimeouts,
 ) -> Result<Completion, String> {
     let (url, body) = match provider.kind {
         ProviderKind::Ollama => (
@@ -508,32 +558,94 @@ pub async fn stream_chat(
             ),
         ),
     };
-    let response = authorized(provider, client.post(url))
-        .json(&body)
-        .send()
+    let silent = |limit: Duration| {
+        format!(
+            "{}: no response for {} s, giving up",
+            provider.name,
+            limit.as_secs()
+        )
+    };
+    // Ollama holds a tool call back until it is complete, which for a large file write on a
+    // slow model is a long silence in the middle of a healthy stream.
+    let between = if provider.kind == ProviderKind::Ollama && !tools.is_empty() {
+        idle.first_token
+    } else {
+        idle.between
+    };
+    let first_deadline = Instant::now() + idle.first_token;
+    let send = authorized(provider, client.post(url)).json(&body).send();
+    let response = timeout_at(first_deadline, send)
         .await
+        .map_err(|_| silent(idle.first_token))?
         .map_err(|e| request_error(provider, e))?;
     let response = check_status(provider, response).await?;
     let mut stream = response.bytes_stream();
     let mut lines = LineBuffer::default();
     let mut ollama = OllamaParser::default();
     let mut sse = SseParser::default();
-    let mut feed = |line: &str| -> Result<(), String> {
+    let mut started = false;
+    let mut feed = |line: &str,
+                    ollama: &mut OllamaParser,
+                    sse: &mut SseParser,
+                    started: &mut bool|
+     -> Result<(), String> {
         let chunks = match provider.kind {
             ProviderKind::Ollama => ollama.feed_line(line)?,
             ProviderKind::Openai | ProviderKind::Managed => sse.feed_line(line)?,
         };
+        // A role-only opening delta is not a token.
+        *started |=
+            !chunks.is_empty() || !sse.calls.is_empty() || !ollama.completion.tool_calls.is_empty();
         chunks.into_iter().for_each(&mut *on_chunk);
         Ok(())
     };
-    while let Some(bytes) = stream.next().await {
-        let bytes = bytes.map_err(|e| format!("{}: stream interrupted: {e}", provider.name))?;
+    let complete = |ollama: &OllamaParser, sse: &SseParser| ollama.done || sse.done || sse.finished;
+    let mut failure = None;
+    // Stop at the end marker: a server may keep the connection open afterwards.
+    while !(ollama.done || sse.done) {
+        let (deadline, limit) = if started {
+            (Instant::now() + between, between)
+        } else {
+            (first_deadline, idle.first_token)
+        };
+        let bytes = match timeout_at(deadline, stream.next()).await {
+            Ok(Some(Ok(bytes))) => bytes,
+            Ok(None) => break,
+            Ok(Some(Err(e))) => {
+                failure = Some(format!("{}: stream interrupted: {e}", provider.name));
+                break;
+            }
+            Err(_) => {
+                failure = Some(silent(limit));
+                break;
+            }
+        };
         for line in lines.push(&bytes) {
-            feed(&line)?;
+            feed(&line, &mut ollama, &mut sse, &mut started)?;
         }
     }
+    let early = || {
+        format!(
+            "{}: stream ended early, the answer is incomplete",
+            provider.name
+        )
+    };
     if let Some(line) = lines.finish() {
-        feed(&line)?;
+        // An unterminated last line of a cut-off stream is usually half a JSON object.
+        if let Err(e) = feed(&line, &mut ollama, &mut sse, &mut started)
+            && !complete(&ollama, &sse)
+        {
+            return Err(
+                if serde_json::from_str::<Value>(line.trim_start_matches("data:")).is_ok() {
+                    e
+                } else {
+                    failure.unwrap_or_else(early)
+                },
+            );
+        }
+    }
+    if !complete(&ollama, &sse) {
+        return Err(failure.unwrap_or_else(early));
     }
     Ok(match provider.kind {
         ProviderKind::Ollama => ollama.finish(),
@@ -808,5 +920,101 @@ mod tests {
             r#"{"command":"ls"}"#
         );
         assert_eq!(a["messages"][3]["tool_call_id"], "c1");
+    }
+
+    /// Answers one request with `parts` (pausing before each), then closes or holds the socket.
+    async fn serve(parts: Vec<(u64, &'static str)>, hold: bool) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = socket.read(&mut [0u8; 4096]).await;
+            let head = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(head.as_bytes()).await;
+            for (pause, part) in parts {
+                tokio::time::sleep(Duration::from_millis(pause)).await;
+                let _ = socket.write_all(part.as_bytes()).await;
+            }
+            if hold {
+                std::future::pending::<()>().await;
+            }
+        });
+        base
+    }
+
+    async fn run(
+        kind: ProviderKind,
+        parts: Vec<(u64, &'static str)>,
+        hold: bool,
+    ) -> (Result<Completion, String>, String) {
+        let provider = Provider {
+            name: "Test".into(),
+            kind,
+            base_url: serve(parts, hold).await,
+            ..Provider::default()
+        };
+        let idle = IdleTimeouts {
+            first_token: Duration::from_millis(1500),
+            between: Duration::from_millis(300),
+        };
+        let mut text = String::new();
+        let result = stream_chat_with(
+            &client(),
+            &provider,
+            "m",
+            "s",
+            &[],
+            &[],
+            RequestOptions::default(),
+            &mut |chunk| {
+                if let Chunk::Content(t) = chunk {
+                    text.push_str(&t);
+                }
+            },
+            idle,
+        )
+        .await;
+        (result, text)
+    }
+
+    const ROLE: &str = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n";
+    const HI: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n";
+    const STOP: &str = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+    const DONE: &str = "data: [DONE]\n\n";
+
+    #[tokio::test]
+    async fn a_stream_is_complete_only_with_an_end_marker() {
+        use ProviderKind::{Ollama, Openai};
+        for parts in [vec![(0, HI), (0, DONE)], vec![(0, HI), (0, STOP)]] {
+            for hold in [false, true] {
+                let (result, text) = run(Openai, parts.clone(), hold).await;
+                assert!(result.is_ok(), "{result:?}");
+                assert_eq!(text, "Hi");
+            }
+        }
+        for parts in [vec![(0, HI)], vec![(0, HI), (0, "data: {\"cho")], vec![]] {
+            let (result, _) = run(Openai, parts, false).await;
+            assert!(result.unwrap_err().contains("ended early"));
+        }
+        let line = "{\"message\":{\"content\":\"Hi\"},\"done\":false}\n";
+        let (result, text) = run(Ollama, vec![(0, line)], false).await;
+        assert!(result.unwrap_err().contains("ended early"));
+        assert_eq!(text, "Hi");
+        let last = "{\"message\":{\"content\":\"\"},\"done\":true}";
+        let (result, _) = run(Ollama, vec![(0, line), (0, last)], false).await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn a_silent_stream_times_out_but_a_slow_first_token_does_not() {
+        let slow_start = vec![(0, ROLE), (700, HI), (0, DONE)];
+        let (result, text) = run(ProviderKind::Openai, slow_start, false).await;
+        assert!(result.is_ok(), "{result:?}");
+        assert_eq!(text, "Hi");
+        let (result, _) = run(ProviderKind::Openai, vec![(0, HI)], true).await;
+        assert!(result.unwrap_err().contains("no response"));
+        let (result, _) = run(ProviderKind::Openai, vec![(0, ROLE)], true).await;
+        assert!(result.unwrap_err().contains("no response"));
     }
 }

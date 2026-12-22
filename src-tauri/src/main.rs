@@ -23,8 +23,10 @@ use std::{
     process::Command,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        mpsc,
     },
+    time::{Duration, Instant},
 };
 use tauri::{Emitter, Manager, State};
 use tauri_plugin_dialog::DialogExt;
@@ -32,12 +34,45 @@ use tauri_plugin_dialog::DialogExt;
 type Reply<T> = Result<T, String>;
 struct TerminalSession {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    /// Input for the terminal's writer thread, which stops when this is dropped.
+    input: mpsc::Sender<Vec<u8>>,
     child: Box<dyn portable_pty::Child + Send + Sync>,
 }
 struct Terminal {
     window: String,
     session: TerminalSession,
+}
+/// Runs blocking work (files, git, processes) away from the main thread and the async workers.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Reply<T> + Send + 'static) -> Reply<T> {
+    tauri::async_runtime::spawn_blocking(work)
+        .await
+        .map_err(|e| e.to_string())?
+}
+/// Keeps saves of the same thing in the order they were asked for, although each runs on its
+/// own thread: one that is overtaken by a newer save is dropped.
+#[derive(Default)]
+struct Saves {
+    next: AtomicU64,
+    /// The newest ticket saved per key. Held while saving.
+    done: Mutex<HashMap<String, u64>>,
+}
+impl Saves {
+    fn ticket(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::Relaxed)
+    }
+    fn run(&self, key: &str, ticket: u64, save: impl FnOnce() -> Reply<()>) -> Reply<()> {
+        let mut done = self.done.lock().unwrap_or_else(|e| e.into_inner());
+        if done.get(key).is_some_and(|newest| *newest > ticket) {
+            return Ok(());
+        }
+        save()?;
+        done.insert(key.to_owned(), ticket);
+        Ok(())
+    }
+    /// Waits until a save that is being written is complete.
+    fn settle(&self) {
+        drop(self.done.lock());
+    }
 }
 /// Per-window state: every window (keyed by its label) has its own folder and watcher.
 #[derive(Default)]
@@ -51,6 +86,7 @@ struct Workspace {
     watchers: Mutex<HashMap<String, workspace::FolderWatcher>>,
     /// Active search cancellation token per window, replaced when a newer search starts.
     searches: Mutex<HashMap<(String, bool), Arc<AtomicBool>>>,
+    saves: Saves,
 }
 impl Workspace {
     fn root_of(&self, label: &str) -> Option<PathBuf> {
@@ -148,18 +184,34 @@ fn canonical_dir(path: &str) -> Reply<PathBuf> {
     Ok(picked)
 }
 fn kill_terminals(state: &Workspace, label: &str) {
-    let mut terminals = state.terminals.lock().unwrap_or_else(|e| e.into_inner());
-    let ids: Vec<u32> = terminals
-        .iter()
-        .filter(|(_, t)| t.window == label)
-        .map(|(id, _)| *id)
-        .collect();
-    for id in ids {
-        if let Some(mut t) = terminals.remove(&id) {
-            let _ = t.session.child.kill();
-            let _ = t.session.child.wait();
+    let sessions: Vec<TerminalSession> = {
+        let mut terminals = state.terminals.lock().unwrap_or_else(|e| e.into_inner());
+        terminals
+            .extract_if(|_, t| t.window == label)
+            .map(|(_, t)| t.session)
+            .collect()
+    };
+    // Each may take a moment to go; end them side by side.
+    std::thread::scope(|scope| {
+        for session in sessions {
+            scope.spawn(move || end_session(session));
         }
+    });
+}
+/// Stops a terminal's process and waits for it; never call this with the terminals locked.
+/// macOS keeps a killed process around until its last output is read, so the reader has to be
+/// running (or gone).
+fn end_session(mut session: TerminalSession) -> Reply<()> {
+    if session
+        .child
+        .try_wait()
+        .map_err(|e| e.to_string())?
+        .is_none()
+    {
+        session.child.kill().map_err(|e| e.to_string())?;
+        let _ = session.child.wait();
     }
+    Ok(())
 }
 /// Sets `label`'s folder: updates its root, watcher and title; kills terminals unless `keep_terminals` is true.
 fn set_window_root(app: &tauri::AppHandle, label: &str, root: &Path, keep_terminals: bool) {
@@ -215,10 +267,18 @@ fn root(state: &Workspace, label: &str) -> Reply<PathBuf> {
 fn safe_in(base: &Path, path: &str) -> Reply<PathBuf> {
     levity::paths::resolve(base, Path::new(path)).map_err(|e| e.to_string())
 }
-fn git_in(dir: &Path, args: &[&str]) -> Reply<String> {
-    let out = Command::new("git")
+/// Git in `dir`, taking paths literally. It must never wait for a prompt nobody can see.
+fn git_command(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
         .arg("--literal-pathspecs")
         .current_dir(dir)
+        .env("PATH", augmented_path())
+        .env("GIT_TERMINAL_PROMPT", "0");
+    command
+}
+fn git_in(dir: &Path, args: &[&str]) -> Reply<String> {
+    let out = git_command(dir)
         .args(args)
         .output()
         .map_err(|e| e.to_string())?;
@@ -227,8 +287,10 @@ fn git_in(dir: &Path, args: &[&str]) -> Reply<String> {
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
-fn git(state: &Workspace, label: &str, args: &[&str]) -> Reply<String> {
-    git_in(&root(state, label)?, args)
+/// Where `dir` sits in its repository: `""` at the top, else like `apps/web/`.
+fn repo_prefix(dir: &Path) -> Reply<String> {
+    let prefix = git_in(dir, &["rev-parse", "--show-prefix"])?;
+    Ok(prefix.strip_suffix('\n').unwrap_or(&prefix).to_owned())
 }
 /// Git's failure text: stderr, or stdout for commands like `commit` that report there.
 fn git_error(out: &std::process::Output) -> String {
@@ -298,7 +360,7 @@ async fn git_slow_in(dir: PathBuf, args: &[&str]) -> Reply<String> {
             Ok(())
         });
     }
-    let out = tokio::time::timeout(std::time::Duration::from_secs(300), command.output())
+    let out = tokio::time::timeout(Duration::from_secs(300), command.output())
         .await
         .map_err(|_| format!("git {} timed out after 5 minutes", args[0]))?
         .map_err(|e| e.to_string())?;
@@ -306,9 +368,6 @@ async fn git_slow_in(dir: PathBuf, args: &[&str]) -> Reply<String> {
         return Err(git_error(&out));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-async fn git_slow(state: &Workspace, label: &str, args: &[&str]) -> Reply<String> {
-    git_slow_in(root(state, label)?, args).await
 }
 #[tauri::command]
 fn workspace(window: tauri::WebviewWindow, state: State<'_, Workspace>) -> Reply<Option<Folder>> {
@@ -349,13 +408,13 @@ async fn open_path(
     path: String,
     keep_terminals: Option<bool>,
 ) -> Reply<Option<Folder>> {
-    let picked = canonical_dir(&path)?;
-    set_window_root(
-        &app,
-        window.label(),
-        &picked,
-        keep_terminals.unwrap_or(false),
-    );
+    let label = window.label().to_owned();
+    blocking(move || {
+        let picked = canonical_dir(&path)?;
+        set_window_root(&app, &label, &picked, keep_terminals.unwrap_or(false));
+        Ok(())
+    })
+    .await?;
     workspace(window, state)
 }
 #[derive(Serialize)]
@@ -419,12 +478,12 @@ fn open_window(app: &tauri::AppHandle, path: Option<&str>) -> Reply<String> {
 async fn window_open(app: tauri::AppHandle, path: Option<String>) -> Reply<String> {
     // ⌘⇧N can reach both the menu accelerator and the page's shortcut; open one window.
     if path.is_none() {
-        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if last.is_some_and(|t| t.elapsed() < std::time::Duration::from_millis(600)) {
+        if last.is_some_and(|t| t.elapsed() < Duration::from_millis(600)) {
             return Ok(String::new());
         }
-        *last = Some(std::time::Instant::now());
+        *last = Some(Instant::now());
     }
     open_window(&app, path.as_deref())
 }
@@ -467,7 +526,15 @@ fn scratch_folder() -> Reply<String> {
 }
 /// Creates `<parent>/<name>`, optionally runs `git init` and writes `README.md`, and returns its path.
 #[tauri::command]
-fn create_project(parent: String, name: String, git_init: bool, readme: bool) -> Reply<String> {
+async fn create_project(
+    parent: String,
+    name: String,
+    git_init: bool,
+    readme: bool,
+) -> Reply<String> {
+    blocking(move || create_project_in(&parent, &name, git_init, readme)).await
+}
+fn create_project_in(parent: &str, name: &str, git_init: bool, readme: bool) -> Reply<String> {
     let name = name.trim();
     if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
         return Err("Enter a valid folder name (no slashes)".into());
@@ -476,7 +543,7 @@ fn create_project(parent: String, name: String, git_init: bool, readme: bool) ->
         let home = std::env::var_os("HOME").ok_or("Home directory unavailable")?;
         PathBuf::from(home).join("projects")
     } else {
-        settings::expand_tilde(&parent)
+        settings::expand_tilde(parent)
     };
     std::fs::create_dir_all(&parent_path).map_err(|e| e.to_string())?;
     let target = parent_path.join(name);
@@ -488,33 +555,40 @@ fn create_project(parent: String, name: String, git_init: bool, readme: bool) ->
         let _ = std::fs::write(target.join("README.md"), format!("# {name}\n"));
     }
     if git_init {
-        let out = Command::new("git")
-            .arg("init")
-            .current_dir(&target)
-            .output()
-            .map_err(|e| format!("Failed to run git init: {e}"))?;
-        if !out.status.success() {
-            return Err(git_error(&out));
-        }
+        git_in(&target, &["init"])?;
     }
     let canonical = canonical_dir(&target.to_string_lossy())?;
     Ok(canonical.to_string_lossy().into_owned())
 }
 #[tauri::command]
-fn workspace_state_get(data: State<'_, AppData>, path: String) -> Option<serde_json::Value> {
-    workspace::state_get(&data.0, &path)
+async fn workspace_state_get(
+    app: tauri::AppHandle,
+    path: String,
+) -> Reply<Option<serde_json::Value>> {
+    blocking(move || {
+        app.state::<Workspace>().saves.settle();
+        Ok(workspace::state_get(&app.state::<AppData>().0, &path))
+    })
+    .await
 }
 #[tauri::command]
-fn workspace_state_set(
-    data: State<'_, AppData>,
+async fn workspace_state_set(
+    app: tauri::AppHandle,
     path: String,
     state: serde_json::Value,
 ) -> Reply<()> {
-    workspace::state_set(&data.0, &path, &state)
+    let ticket = app.state::<Workspace>().saves.ticket();
+    blocking(move || {
+        let data = &app.state::<AppData>().0;
+        app.state::<Workspace>()
+            .saves
+            .run(&path, ticket, || workspace::state_set(data, &path, &state))
+    })
+    .await
 }
 #[tauri::command]
-fn recent_folders(data: State<'_, AppData>) -> Vec<workspace::RecentFolder> {
-    workspace::recents(&data.0)
+async fn recent_folders(app: tauri::AppHandle) -> Reply<Vec<workspace::RecentFolder>> {
+    blocking(move || Ok(workspace::recents(&app.state::<AppData>().0))).await
 }
 #[tauri::command]
 fn open_url(url: String) -> Reply<()> {
@@ -543,7 +617,10 @@ async fn list_files(
     project_path: Option<String>,
 ) -> Reply<Vec<Entry>> {
     let base = state.resolve_root(window.label(), project_path.as_deref())?;
-    let dir = safe_in(&base, &path)?;
+    blocking(move || list_files_in(&base, &path)).await
+}
+fn list_files_in(base: &Path, path: &str) -> Reply<Vec<Entry>> {
+    let dir = safe_in(base, path)?;
     let mut entries = Vec::new();
     for entry in ignore::WalkBuilder::new(dir)
         .max_depth(Some(1))
@@ -564,7 +641,7 @@ async fn list_files(
             name: entry.file_name().to_string_lossy().into_owned(),
             path: entry
                 .path()
-                .strip_prefix(&base)
+                .strip_prefix(base)
                 .map_err(|e| e.to_string())?
                 .to_string_lossy()
                 .into_owned(),
@@ -586,19 +663,23 @@ async fn editor_head(
     project_path: Option<String>,
 ) -> Reply<String> {
     let base = state.resolve_root(window.label(), project_path.as_deref())?;
-    safe_in(&base, &path)?;
-    if Path::new(&path)
+    blocking(move || editor_head_in(&base, &path)).await
+}
+fn editor_head_in(base: &Path, path: &str) -> Reply<String> {
+    safe_in(base, path)?;
+    if Path::new(path)
         .components()
         .any(|c| !matches!(c, std::path::Component::Normal(_)))
     {
         return Err("Invalid project path".into());
     }
+    // `./` makes git take the path from the open folder, not from the top of the repository.
     let object = format!("HEAD:./{path}");
-    let size = git_in(&base, &["cat-file", "-s", &object])?;
+    let size = git_in(base, &["cat-file", "-s", &object])?;
     if size.trim().parse::<usize>().unwrap_or(usize::MAX) > 2_000_000 {
         return Err("Git base exceeds the editor limit".into());
     }
-    git_in(&base, &["cat-file", "blob", &object])
+    git_in(base, &["cat-file", "blob", &object])
 }
 
 #[tauri::command]
@@ -608,9 +689,12 @@ async fn preview_image(
     path: String,
     project_path: Option<String>,
 ) -> Reply<String> {
-    use base64::Engine;
     let base = state.resolve_root(window.label(), project_path.as_deref())?;
-    let path = safe_in(&base, &path)?;
+    blocking(move || preview_image_in(&base, &path)).await
+}
+fn preview_image_in(base: &Path, path: &str) -> Reply<String> {
+    use base64::Engine;
+    let path = safe_in(base, path)?;
     let mime = match path
         .extension()
         .and_then(|e| e.to_str())
@@ -643,7 +727,10 @@ async fn read_file(
     project_path: Option<String>,
 ) -> Reply<String> {
     let base = state.resolve_root(window.label(), project_path.as_deref())?;
-    let path = safe_in(&base, &path)?;
+    blocking(move || read_file_in(&base, &path)).await
+}
+fn read_file_in(base: &Path, path: &str) -> Reply<String> {
+    let path = safe_in(base, path)?;
     let meta = path.metadata().map_err(|e| e.to_string())?;
     if meta.is_dir() {
         return Err("That is a folder, not a file — open it in the file tree instead".into());
@@ -667,12 +754,15 @@ async fn write_file(
     expected_sha256: Option<String>,
 ) -> Reply<()> {
     let base = state.resolve_root(window.label(), project_path.as_deref())?;
-    fs_safe::write_workspace_file(
-        &base,
-        Path::new(&path),
-        content.as_bytes(),
-        expected_sha256.as_deref(),
-    )
+    blocking(move || {
+        fs_safe::write_workspace_file(
+            &base,
+            Path::new(&path),
+            content.as_bytes(),
+            expected_sha256.as_deref(),
+        )
+    })
+    .await
 }
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -846,8 +936,9 @@ fn search_with_rg(
         });
     }
 
+    // 2 means some file could not be read; what was found elsewhere still counts.
     let status = child.wait().ok()?;
-    if status.success() || status.code() == Some(1) {
+    if matches!(status.code(), Some(0 | 1)) || (status.code() == Some(2) && !matches.is_empty()) {
         Some(SearchResults {
             matches,
             truncated: false,
@@ -941,7 +1032,10 @@ async fn search_files(
 ) -> Reply<SearchResults> {
     let query = query.trim().to_owned();
     // Definition lookups and the Search panel cancel only their own prior request.
-    let label = (window.label().to_owned(), definition_lookup.unwrap_or(false));
+    let label = (
+        window.label().to_owned(),
+        definition_lookup.unwrap_or(false),
+    );
     let cancel = Arc::new(AtomicBool::new(false));
     {
         let mut guard = state.searches.lock().unwrap_or_else(|e| e.into_inner());
@@ -974,13 +1068,15 @@ async fn open_in_editor(
     project_path: Option<String>,
 ) -> Reply<()> {
     let base = state.resolve_root(window.label(), project_path.as_deref())?;
-    let path = safe_in(&base, &path)?;
-    Command::new("/usr/bin/open")
-        .arg("-t")
-        .arg(path)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    Ok(())
+    blocking(move || {
+        Command::new("/usr/bin/open")
+            .arg("-t")
+            .arg(safe_in(&base, &path)?)
+            .status()
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await
 }
 #[tauri::command]
 async fn git_status(
@@ -989,21 +1085,64 @@ async fn git_status(
     project_path: Option<String>,
 ) -> Reply<String> {
     let dir = state.resolve_root(window.label(), project_path.as_deref())?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let out = Command::new("git")
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .arg("--literal-pathspecs")
-            .current_dir(dir)
-            .args(["status", "--porcelain=v1", "--branch", "-z", "-uall"])
-            .output()
-            .map_err(|e| e.to_string())?;
-        if !out.status.success() {
-            return Err(git_error(&out));
+    blocking(move || git_status_in(&dir)).await
+}
+/// Changes inside `dir`, with paths relative to it, so that every path in the list can be opened
+/// and handed back to the other git commands (which run in `dir`) as it is. Git itself always
+/// reports paths from the top of the repository here.
+fn git_status_in(dir: &Path) -> Reply<String> {
+    let prefix = repo_prefix(dir)?;
+    let mut command = git_command(dir);
+    command.env("GIT_OPTIONAL_LOCKS", "0").args([
+        "status",
+        "--porcelain=v1",
+        "--branch",
+        "-z",
+        "-uall",
+    ]);
+    if !prefix.is_empty() {
+        command.args(["--", "."]);
+    }
+    let out = command.output().map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err(git_error(&out));
+    }
+    Ok(relative_status(
+        &String::from_utf8_lossy(&out.stdout),
+        &prefix,
+    ))
+}
+/// Takes `prefix` off the paths in `git status --porcelain=v1 --branch -z` output.
+fn relative_status(raw: &str, prefix: &str) -> String {
+    if prefix.is_empty() {
+        return raw.to_owned();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut parts = raw.split_terminator('\0');
+    while let Some(part) = parts.next() {
+        if part.starts_with("## ") {
+            out.push_str(part);
+            out.push('\0');
+            continue;
         }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    })
-    .await
-    .map_err(|e| e.to_string())?
+        let Some((code, path)) = part.split_at_checked(3) else {
+            continue;
+        };
+        // `R  new\0old\0`
+        let old = code.contains(['R', 'C']).then(|| parts.next()).flatten();
+        // Never show a path that would mean another file when used from here.
+        let Some(path) = path.strip_prefix(prefix) else {
+            continue;
+        };
+        out.push_str(code);
+        out.push_str(path);
+        out.push('\0');
+        if let Some(old) = old {
+            out.push_str(old.strip_prefix(prefix).unwrap_or(old));
+            out.push('\0');
+        }
+    }
+    out
 }
 #[tauri::command]
 async fn git_file_diff(
@@ -1014,9 +1153,7 @@ async fn git_file_diff(
     project_path: Option<String>,
 ) -> Reply<git_diff::FileDiff> {
     let root = state.resolve_root(window.label(), project_path.as_deref())?;
-    tauri::async_runtime::spawn_blocking(move || git_diff::file_diff(&root, &path, staged))
-        .await
-        .map_err(|e| e.to_string())?
+    blocking(move || git_diff::file_diff(&root, &path, staged)).await
 }
 #[tauri::command]
 async fn git_stage_hunk(
@@ -1028,11 +1165,7 @@ async fn git_stage_hunk(
     project_path: Option<String>,
 ) -> Reply<()> {
     let root = state.resolve_root(window.label(), project_path.as_deref())?;
-    tauri::async_runtime::spawn_blocking(move || {
-        git_diff::apply_hunk(&root, &path, hunk_index, staged)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    blocking(move || git_diff::apply_hunk(&root, &path, hunk_index, staged)).await
 }
 #[derive(Serialize)]
 struct BranchList {
@@ -1046,21 +1179,24 @@ async fn git_branches(
     project_path: Option<String>,
 ) -> Reply<BranchList> {
     let dir = state.resolve_root(window.label(), project_path.as_deref())?;
-    let current = git_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .unwrap_or_default()
-        .trim()
-        .to_owned();
-    let raw = git_in(
-        &dir,
-        &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
-    )?;
-    let branches: Vec<String> = raw
-        .lines()
-        .map(str::trim)
-        .filter(|b| !b.is_empty())
-        .map(String::from)
-        .collect();
-    Ok(BranchList { current, branches })
+    blocking(move || {
+        let current = git_in(&dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        let raw = git_in(
+            &dir,
+            &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+        )?;
+        let branches: Vec<String> = raw
+            .lines()
+            .map(str::trim)
+            .filter(|b| !b.is_empty())
+            .map(String::from)
+            .collect();
+        Ok(BranchList { current, branches })
+    })
+    .await
 }
 #[tauri::command]
 async fn git_checkout(
@@ -1070,16 +1206,19 @@ async fn git_checkout(
     create: Option<bool>,
     project_path: Option<String>,
 ) -> Reply<String> {
-    let branch = branch.trim();
+    let branch = branch.trim().to_owned();
     if branch.is_empty() || branch.starts_with('-') {
         return Err("Invalid branch name".into());
     }
     let dir = state.resolve_root(window.label(), project_path.as_deref())?;
-    if create.unwrap_or(false) {
-        git_in(&dir, &["switch", "-c", branch])
-    } else {
-        git_in(&dir, &["switch", branch])
-    }
+    blocking(move || {
+        if create.unwrap_or(false) {
+            git_in(&dir, &["switch", "-c", &branch])
+        } else {
+            git_in(&dir, &["switch", &branch])
+        }
+    })
+    .await
 }
 #[tauri::command]
 async fn git_diff(
@@ -1089,33 +1228,34 @@ async fn git_diff(
     staged: bool,
     project_path: Option<String>,
 ) -> Reply<String> {
-    // Git also supports deleted files, so reject lexical escapes without requiring existence.
-    if Path::new(&path).is_absolute()
-        || Path::new(&path)
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err("Invalid relative path".into());
-    }
     let dir = state.resolve_root(window.label(), project_path.as_deref())?;
-    let mut args = vec!["diff", "--no-color", "--no-ext-diff", "--no-textconv"];
+    blocking(move || git_diff_in(&dir, &path, staged)).await
+}
+/// The raw diff of `path`, or of everything in `dir` (which may be a subfolder of the
+/// repository) for an empty path. Paths in it are relative to `dir`, like in the status list.
+fn git_diff_in(dir: &Path, path: &str, staged: bool) -> Reply<String> {
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--relative",
+    ];
     if staged {
         args.push("--cached");
     }
     if !path.is_empty() {
-        args.extend(["--", &path]);
+        // Git also supports deleted files, so reject lexical escapes without requiring existence.
+        git_diff::validate_relative(path)?;
+        args.extend(["--", path]);
     }
-    git_in(&dir, &args)
+    git_in(dir, &args)
 }
 fn discard_path(dir: &Path, path: &str) -> Reply<String> {
+    git_diff::validate_relative(path)?;
     let rel = Path::new(path);
-    if rel.is_absolute()
-        || rel
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err("Invalid relative path".into());
-    }
+    // `.` would discard every change at once.
+    let file_name = rel.file_name().ok_or("Invalid file path")?;
     let untracked = git_in(
         dir,
         &["ls-files", "--others", "--exclude-standard", "--", path],
@@ -1129,7 +1269,6 @@ fn discard_path(dir: &Path, path: &str) -> Reply<String> {
         } else {
             levity::paths::resolve(dir, parent_rel).map_err(|e| e.to_string())?
         };
-        let file_name = rel.file_name().ok_or("Invalid file path")?;
         let target = parent_abs.join(file_name);
         if let Ok(meta) = std::fs::symlink_metadata(&target)
             && (meta.is_file() || meta.file_type().is_symlink())
@@ -1153,87 +1292,122 @@ async fn git_action(
 ) -> Reply<String> {
     let dir = state.resolve_root(window.label(), project_path.as_deref())?;
     match action.as_str() {
-        "stage-all" => git_in(&dir, &["add", "-A"]),
-        "unstage-all" => {
-            if git_in(&dir, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-                git_in(&dir, &["reset", "HEAD"])
-            } else {
-                git_in(&dir, &["rm", "--cached", "-r", "--", "."])
-            }
-        }
-        "stage" | "unstage" => {
-            let path = path.ok_or("Missing path")?;
-            if Path::new(&path).is_absolute()
-                || Path::new(&path)
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return Err("Invalid relative path".into());
-            }
-            if action == "stage" {
-                git_in(&dir, &["add", "--", &path])
-            } else if git_in(&dir, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-                git_in(&dir, &["restore", "--staged", "--", &path])
-            } else {
-                git_in(&dir, &["rm", "--cached", "--", &path])
-            }
-        }
         "commit" | "amend" => {
             let message = message.ok_or("Missing commit message")?;
             if message.trim().is_empty() {
                 return Err("Enter a commit message".into());
             }
-            let is_amend = action == "amend";
-            if !is_amend {
-                // Like VS Code's smart commit: with nothing staged, commit every change.
-                let nothing_staged = Command::new("git")
-                    .args(["diff", "--cached", "--quiet"])
-                    .current_dir(&dir)
-                    .status()
-                    .map(|s| s.success())
-                    .unwrap_or(false);
-                if nothing_staged {
-                    git_in(&dir, &["add", "-A"])?;
-                }
-                git_slow_in(dir, &["commit", "-m", &message]).await
-            } else {
-                git_slow_in(dir, &["commit", "--amend", "-m", &message]).await
+            let amend = action == "amend";
+            let repo = dir.clone();
+            blocking(move || prepare_commit(&repo, amend)).await?;
+            let mut args = vec!["commit"];
+            if amend {
+                args.push("--amend");
             }
+            args.extend(["-m", &message]);
+            git_slow_in(dir, &args).await
         }
-        "discard" => {
-            let path = path.ok_or("Missing path")?;
-            discard_path(&dir, &path)
-        }
-        "init" => git_in(&dir, &["init"]),
         "push" => {
-            if git_in(
-                &dir,
-                &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-            )
-            .is_ok()
-            {
-                git_slow_in(dir, &["push"]).await
-            } else {
-                let remotes =
-                    parse_git_remotes(&git_in(&dir, &["remote", "-v"]).unwrap_or_default());
-                if remotes.iter().any(|r| r.name == "origin") {
-                    git_slow_in(dir, &["push", "-u", "origin", "HEAD"]).await
-                } else if remotes.len() == 1 {
-                    let remote = remotes[0].name.clone();
-                    git_slow_in(dir, &["push", "-u", &remote, "HEAD"]).await
-                } else if remotes.is_empty() {
-                    Err(
-                        "No remote repository configured. Use Publish repository to create one on GitHub or link a remote URL."
-                            .into(),
-                    )
-                } else {
-                    git_slow_in(dir, &["push"]).await
-                }
-            }
+            let repo = dir.clone();
+            let args = blocking(move || push_args(&repo)).await?;
+            git_slow_in(dir, &args.iter().map(String::as_str).collect::<Vec<_>>()).await
         }
         "pull" => git_slow_in(dir, &["pull", "--ff-only"]).await,
+        _ => blocking(move || git_index_action(&dir, &action, path)).await,
+    }
+}
+/// The quick, local actions. `dir` may be a subfolder of the repository: nothing outside it is
+/// touched, just as the status list shows nothing outside it.
+fn git_index_action(dir: &Path, action: &str, path: Option<String>) -> Reply<String> {
+    let has_commits = || git_in(dir, &["rev-parse", "--verify", "HEAD"]).is_ok();
+    let path = || {
+        let path = path.ok_or("Missing path")?;
+        git_diff::validate_relative(&path)?;
+        Ok::<_, String>(path)
+    };
+    match action {
+        "stage-all" => git_in(dir, &["add", "-A", "--", "."]),
+        "unstage-all" if has_commits() => git_in(dir, &["reset", "HEAD", "--", "."]),
+        "unstage-all" => git_in(dir, &["rm", "--cached", "-r", "--", "."]),
+        "stage" => git_in(dir, &["add", "--", &path()?]),
+        "unstage" if has_commits() => git_in(dir, &["restore", "--staged", "--", &path()?]),
+        "unstage" => git_in(dir, &["rm", "--cached", "--", &path()?]),
+        "discard" => discard_path(dir, &path()?),
+        "init" => git_in(dir, &["init"]),
         _ => Err("Unsupported git action".into()),
     }
+}
+/// Makes the index hold what the status list of `dir` promises to commit.
+fn prepare_commit(dir: &Path, amend: bool) -> Reply<()> {
+    let prefix = repo_prefix(dir)?;
+    // A commit takes the whole index. While merging that is what the user wants; otherwise do
+    // not slip in files that the list for this subfolder leaves out.
+    let merging = || {
+        ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD"]
+            .iter()
+            .any(|head| git_in(dir, &["rev-parse", "--verify", "--quiet", head]).is_ok())
+    };
+    if !prefix.is_empty() && !merging() {
+        let staged = git_in(
+            dir,
+            &[
+                "-c",
+                "diff.relative=false",
+                "diff",
+                "--cached",
+                "--name-only",
+                "--no-renames",
+                "-z",
+            ],
+        )?;
+        let outside: Vec<&str> = staged
+            .split_terminator('\0')
+            .filter(|path| !path.starts_with(&prefix))
+            .collect();
+        if let Some(first) = outside.first() {
+            let more = match outside.len() {
+                1 => String::new(),
+                n => format!(" and {} more", n - 1),
+            };
+            return Err(format!(
+                "Files outside this folder are staged too: {first}{more}. Open the repository's top folder to commit them, or unstage them first."
+            ));
+        }
+    }
+    if !amend {
+        // Like VS Code's smart commit: with nothing staged, commit every change.
+        let nothing_staged = git_command(dir)
+            .args(["diff", "--cached", "--quiet"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if nothing_staged {
+            git_in(dir, &["add", "-A", "--", "."])?;
+        }
+    }
+    Ok(())
+}
+/// `git push`, setting the upstream when the branch has none and the remote is clear.
+fn push_args(dir: &Path) -> Reply<Vec<String>> {
+    let upstream = ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"];
+    let mut args = vec!["push".to_owned()];
+    if git_in(dir, &upstream).is_err() {
+        let remotes = parse_git_remotes(&git_in(dir, &["remote", "-v"]).unwrap_or_default());
+        let remote = match remotes.as_slice() {
+            [] => {
+                return Err(
+                    "No remote repository configured. Use Publish repository to create one on GitHub or link a remote URL."
+                        .into(),
+                );
+            }
+            [only] => Some(only),
+            several => several.iter().find(|r| r.name == "origin"),
+        };
+        if let Some(remote) = remote {
+            args.extend(["-u".into(), remote.name.clone(), "HEAD".into()]);
+        }
+    }
+    Ok(args)
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1359,7 +1533,7 @@ async fn git_remote_info(
     project_path: Option<String>,
 ) -> Reply<GitRemoteInfo> {
     let dir = state.resolve_root(window.label(), project_path.as_deref())?;
-    tauri::async_runtime::spawn_blocking(move || {
+    blocking(move || {
         let raw = git_in(&dir, &["remote", "-v"])?;
         let remotes = parse_git_remotes(&raw);
         let has_commits = git_in(&dir, &["rev-parse", "--verify", "HEAD"]).is_ok();
@@ -1375,7 +1549,6 @@ async fn git_remote_info(
         })
     })
     .await
-    .map_err(|e| e.to_string())?
 }
 #[tauri::command]
 async fn gh_status() -> GhStatus {
@@ -1391,8 +1564,7 @@ async fn gh_status() -> GhStatus {
         .stdin(std::process::Stdio::null())
         .env("PATH", augmented_path())
         .kill_on_drop(true);
-    let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(10), cmd.output()).await
-    else {
+    let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await else {
         return GhStatus {
             installed: true,
             authenticated: false,
@@ -1425,7 +1597,6 @@ async fn git_publish_github(
     description: Option<String>,
     push: Option<bool>,
 ) -> Reply<String> {
-    let label = window.label();
     let repo_name = validate_repo_name(&name)?;
     let vis_flag = match visibility.as_str() {
         "private" => "--private",
@@ -1436,16 +1607,21 @@ async fn git_publish_github(
         "GitHub CLI (gh) was not found. Install it (`brew install gh`) and run `gh auth login`, or link a remote URL instead."
             .to_owned()
     })?;
-    let dir = root(&state, label)?;
-    if git(&state, label, &["rev-parse", "--git-dir"]).is_err() {
-        git(&state, label, &["init"])?;
-    }
-    if git(&state, label, &["remote", "get-url", "origin"]).is_ok() {
-        return Err(
-            "Remote 'origin' already exists. Push directly or update it in Link remote URL.".into(),
-        );
-    }
-    let has_commits = git(&state, label, &["rev-parse", "--verify", "HEAD"]).is_ok();
+    let dir = root(&state, window.label())?;
+    let repo = dir.clone();
+    let has_commits = blocking(move || {
+        if git_in(&repo, &["rev-parse", "--git-dir"]).is_err() {
+            git_in(&repo, &["init"])?;
+        }
+        if git_in(&repo, &["remote", "get-url", "origin"]).is_ok() {
+            return Err(
+                "Remote 'origin' already exists. Push directly or update it in Link remote URL."
+                    .into(),
+            );
+        }
+        Ok(git_in(&repo, &["rev-parse", "--verify", "HEAD"]).is_ok())
+    })
+    .await?;
     let should_push = push.unwrap_or(true) && has_commits;
     let mut args: Vec<String> = vec![
         "repo".into(),
@@ -1486,7 +1662,7 @@ async fn git_publish_github(
             Ok(())
         });
     }
-    let out = tokio::time::timeout(std::time::Duration::from_secs(120), command.output())
+    let out = tokio::time::timeout(Duration::from_secs(120), command.output())
         .await
         .map_err(|_| "gh repo create timed out after 2 minutes".to_owned())?
         .map_err(|e| format!("Failed to run gh: {e}"))?;
@@ -1507,14 +1683,17 @@ async fn git_publish_github(
         .lines()
         .map(str::trim)
         .find(|l| l.starts_with("https://") || l.starts_with("http://"))
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            git(&state, label, &["remote", "get-url", "origin"])
-                .unwrap_or_default()
-                .trim()
-                .to_owned()
-        });
-    Ok(url)
+        .map(str::to_owned);
+    match url {
+        Some(url) => Ok(url),
+        None => {
+            blocking(move || {
+                let url = git_in(&dir, &["remote", "get-url", "origin"]).unwrap_or_default();
+                Ok(url.trim().to_owned())
+            })
+            .await
+        }
+    }
 }
 #[tauri::command]
 async fn git_add_remote(
@@ -1524,23 +1703,24 @@ async fn git_add_remote(
     name: Option<String>,
     push: Option<bool>,
 ) -> Reply<String> {
-    let label = window.label();
     let remote_name = validate_remote_name(name.as_deref().unwrap_or("origin"))?;
     let remote_url = validate_remote_url(&url)?;
-    if git(&state, label, &["rev-parse", "--git-dir"]).is_err() {
-        git(&state, label, &["init"])?;
-    }
-    if git(&state, label, &["remote", "get-url", &remote_name]).is_ok() {
-        git(
-            &state,
-            label,
-            &["remote", "set-url", &remote_name, &remote_url],
-        )?;
-    } else {
-        git(&state, label, &["remote", "add", &remote_name, &remote_url])?;
-    }
-    if push.unwrap_or(false) && git(&state, label, &["rev-parse", "--verify", "HEAD"]).is_ok() {
-        git_slow(&state, label, &["push", "-u", &remote_name, "HEAD"]).await?;
+    let dir = root(&state, window.label())?;
+    let (repo, name, url) = (dir.clone(), remote_name.clone(), remote_url.clone());
+    let has_commits = blocking(move || {
+        if git_in(&repo, &["rev-parse", "--git-dir"]).is_err() {
+            git_in(&repo, &["init"])?;
+        }
+        let action = match git_in(&repo, &["remote", "get-url", &name]) {
+            Ok(_) => "set-url",
+            Err(_) => "add",
+        };
+        git_in(&repo, &["remote", action, &name, &url])?;
+        Ok(git_in(&repo, &["rev-parse", "--verify", "HEAD"]).is_ok())
+    })
+    .await?;
+    if push.unwrap_or(false) && has_commits {
+        git_slow_in(dir, &["push", "-u", &remote_name, "HEAD"]).await?;
     }
     Ok(remote_url)
 }
@@ -1582,14 +1762,119 @@ fn session_command(kind: Option<&str>, settings: &Settings) -> Reply<CommandBuil
         Some(_) => Err("Unsupported session kind".into()),
     }
 }
+/// Feeds a terminal's input from its own thread: a program that is not reading blocks the write,
+/// and that must stall neither the app nor the other terminals.
+fn spawn_writer(mut writer: Box<dyn Write + Send>) -> mpsc::Sender<Vec<u8>> {
+    let (input, queue) = mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        for data in queue {
+            if writer
+                .write_all(&data)
+                .and_then(|_| writer.flush())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    input
+}
+/// Shortest time between two `pty-data` events of a terminal, and the most bytes in one.
+const PTY_PACE: Duration = Duration::from_millis(12);
+const PTY_BATCH: usize = 64 * 1024;
+/// Reads waiting to be sent. A full queue makes the program wait, as a slow terminal would.
+const PTY_QUEUE: usize = 16;
+/// Joins bursts of output. The first chunk after a quiet moment goes out at once, so typing
+/// feels immediate; during a burst a batch is sent every `PTY_PACE` at most.
+fn send_paced(chunks: mpsc::Receiver<Vec<u8>>, mut send: impl FnMut(Vec<u8>)) {
+    let mut last: Option<Instant> = None;
+    while let Ok(mut batch) = chunks.recv() {
+        if let Some(due) = last.map(|at| at + PTY_PACE) {
+            loop {
+                let left = due.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                if batch.len() >= PTY_BATCH {
+                    std::thread::sleep(left);
+                    break;
+                }
+                match chunks.recv_timeout(left) {
+                    Ok(more) => batch.extend(more),
+                    Err(_) => break,
+                }
+            }
+        }
+        while batch.len() < PTY_BATCH
+            && let Ok(more) = chunks.try_recv()
+        {
+            batch.extend(more);
+        }
+        send(batch);
+        last = Some(Instant::now());
+    }
+}
+/// Passes a terminal's output to `send` until it ends.
+fn stream_output(mut reader: Box<dyn Read + Send>, send: impl FnMut(Vec<u8>)) {
+    let (queue, chunks) = mpsc::sync_channel(PTY_QUEUE);
+    std::thread::spawn(move || {
+        let mut buf = [0; 8192];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if queue.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    });
+    send_paced(chunks, send);
+}
+/// Payload of the `pty-data` event.
+#[derive(Clone, Serialize)]
+struct PtyData {
+    id: u32,
+    data: Vec<u8>,
+}
+/// Waits for the process of a terminal whose output ended, without holding the lock, and
+/// removes the terminal. `None` if it was closed meanwhile.
+fn await_exit(state: &Workspace, id: u32) -> Option<u32> {
+    loop {
+        {
+            let mut terminals = state.terminals.lock().unwrap_or_else(|e| e.into_inner());
+            match terminals.get_mut(&id)?.session.child.try_wait() {
+                Ok(None) => {}
+                done => {
+                    terminals.remove(&id);
+                    return done.ok().flatten().map(|status| status.exit_code());
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
 #[tauri::command]
-fn terminal_open(
+async fn terminal_open(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
-    state: State<'_, Workspace>,
     kind: Option<String>,
     cwd: Option<String>,
 ) -> Reply<u32> {
+    let label = window.label().to_owned();
+    blocking(move || open_terminal(app, label, kind.as_deref(), cwd.as_deref())).await
+}
+fn open_terminal(
+    app: tauri::AppHandle,
+    label: String,
+    kind: Option<&str>,
+    cwd: Option<&str>,
+) -> Reply<u32> {
+    let state = app.state::<Workspace>();
+    let folder = state.root_of(&label);
     let pair = portable_pty::native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -1598,10 +1883,10 @@ fn terminal_open(
             pixel_height: 0,
         })
         .map_err(|e| e.to_string())?;
-    let mut cmd = session_command(kind.as_deref(), &app.state::<ChatManager>().settings())?;
+    let mut cmd = session_command(kind, &app.state::<ChatManager>().settings())?;
     let dir = match cwd.filter(|c| !c.trim().is_empty()) {
-        Some(path) => canonical_dir(&path)?,
-        None => root(&state, window.label())?,
+        Some(path) => canonical_dir(path)?,
+        None => folder.clone().ok_or("Open a folder first")?,
     };
     cmd.cwd(dir);
     cmd.env("TERM", "xterm-256color");
@@ -1611,62 +1896,68 @@ fn terminal_open(
     }
     let child = pair.slave.spawn_command(cmd).map_err(|e| e.to_string())?;
     drop(pair.slave);
-    let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-    let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
-    let id = state.next.fetch_add(1, Ordering::Relaxed);
-    state.terminals.lock().map_err(|e| e.to_string())?.insert(
-        id,
-        Terminal {
-            window: window.label().to_owned(),
-            session: TerminalSession {
-                master: pair.master,
-                writer,
-                child,
-            },
-        },
-    );
-    let target = window.label().to_owned();
-    std::thread::spawn(move || {
-        let mut buf = [0; 8192];
-        loop {
-            match reader.read(&mut buf) {
-                Ok(0) | Err(_) => {
-                    let status = {
-                        let state = app.state::<Workspace>();
-                        let mut terminals =
-                            state.terminals.lock().unwrap_or_else(|e| e.into_inner());
-                        terminals
-                            .remove(&id)
-                            .and_then(|mut terminal| terminal.session.child.wait().ok())
-                            .map(|status| status.exit_code())
-                    };
-                    let _ = app.emit_to(
-                        target.as_str(),
-                        "pty-exit",
-                        serde_json::json!({"id":id,"code":status}),
-                    );
-                    break;
-                }
-                Ok(n) => {
-                    let _ = app.emit_to(
-                        target.as_str(),
-                        "pty-data",
-                        serde_json::json!({"id":id,"data":buf[..n].to_vec()}),
-                    );
-                }
-            }
+    let mut session = TerminalSession {
+        input: mpsc::channel().0,
+        master: pair.master,
+        child,
+    };
+    let pipes = session
+        .master
+        .try_clone_reader()
+        .and_then(|reader| Ok((reader, session.master.take_writer()?)));
+    let reader = match pipes {
+        Ok((reader, writer)) => {
+            session.input = spawn_writer(writer);
+            reader
         }
+        Err(e) => {
+            let _ = session.child.kill();
+            return Err(e.to_string());
+        }
+    };
+    let id = state.next.fetch_add(1, Ordering::Relaxed);
+    state
+        .terminals
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(
+            id,
+            Terminal {
+                window: label.clone(),
+                session,
+            },
+        );
+    let handle = app.clone();
+    let target = label.clone();
+    std::thread::spawn(move || {
+        stream_output(reader, |data| {
+            let _ = handle.emit_to(target.as_str(), "pty-data", PtyData { id, data });
+        });
+        let code = await_exit(&handle.state::<Workspace>(), id);
+        let _ = handle.emit_to(
+            target.as_str(),
+            "pty-exit",
+            serde_json::json!({"id": id, "code": code}),
+        );
     });
+    // The window may have closed while the program was starting: its folder is forgotten first,
+    // then its terminals are ended, so one of the two sides always sees this one.
+    if folder.is_some() && state.root_of(&label).is_none() {
+        close_terminal(&state, id)?;
+        return Err("The window was closed".into());
+    }
     Ok(id)
 }
+/// Stays a plain command: those run in the order they were sent, so keystrokes keep theirs.
+/// It only queues the data.
 #[tauri::command]
 fn terminal_write(state: State<'_, Workspace>, id: u32, data: String) -> Reply<()> {
-    let mut terminals = state.terminals.lock().map_err(|e| e.to_string())?;
-    let term = &mut terminals.get_mut(&id).ok_or("Terminal closed")?.session;
-    term.writer
-        .write_all(data.as_bytes())
-        .and_then(|_| term.writer.flush())
-        .map_err(|e| e.to_string())
+    let terminals = state.terminals.lock().map_err(|e| e.to_string())?;
+    let session = &terminals.get(&id).ok_or("Terminal closed")?.session;
+    session
+        .input
+        .send(data.into_bytes())
+        .map_err(|_| "Terminal closed".into())
 }
 #[tauri::command]
 fn terminal_resize(state: State<'_, Workspace>, id: u32, cols: u16, rows: u16) -> Reply<()> {
@@ -1685,21 +1976,16 @@ fn terminal_resize(state: State<'_, Workspace>, id: u32, cols: u16, rows: u16) -
         .map_err(|e| e.to_string())
 }
 #[tauri::command]
-fn terminal_close(state: State<'_, Workspace>, id: u32) -> Reply<()> {
-    if let Some(Terminal {
-        session: mut term, ..
-    }) = state
+async fn terminal_close(app: tauri::AppHandle, id: u32) -> Reply<()> {
+    blocking(move || close_terminal(&app.state::<Workspace>(), id)).await
+}
+fn close_terminal(state: &Workspace, id: u32) -> Reply<()> {
+    let terminal = state
         .terminals
         .lock()
-        .map_err(|e| e.to_string())?
-        .remove(&id)
-    {
-        if term.child.try_wait().map_err(|e| e.to_string())?.is_none() {
-            term.child.kill().map_err(|e| e.to_string())?;
-        }
-        let _ = term.child.wait();
-    }
-    Ok(())
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id);
+    terminal.map_or(Ok(()), |t| end_session(t.session))
 }
 struct TauriSink(tauri::AppHandle);
 impl EventSink for TauriSink {
@@ -1715,8 +2001,16 @@ fn settings_get(chat: State<'_, ChatManager>) -> Settings {
     chat.settings()
 }
 #[tauri::command]
-fn settings_set(chat: State<'_, ChatManager>, settings: Settings) -> Reply<()> {
-    chat.set_settings(settings)
+async fn settings_set(app: tauri::AppHandle, settings: Settings) -> Reply<()> {
+    let ticket = app.state::<Workspace>().saves.ticket();
+    blocking(move || {
+        app.state::<Workspace>()
+            .saves
+            .run("settings.json", ticket, || {
+                app.state::<ChatManager>().set_settings(settings)
+            })
+    })
+    .await
 }
 #[tauri::command]
 async fn models_list(chat: State<'_, ChatManager>, provider_id: String) -> Reply<Vec<String>> {
@@ -1741,8 +2035,8 @@ async fn cli_usage(
     chat.cli_usage(&agent, refresh.unwrap_or(false)).await
 }
 #[tauri::command]
-fn local_models(chat: State<'_, ChatManager>) -> Vec<runtime::LocalModel> {
-    chat.local_models()
+async fn local_models(app: tauri::AppHandle) -> Reply<Vec<runtime::LocalModel>> {
+    blocking(move || Ok(app.state::<ChatManager>().local_models())).await
 }
 #[tauri::command]
 fn runtime_status(chat: State<'_, ChatManager>) -> runtime::RuntimeStatus {
@@ -1767,7 +2061,10 @@ async fn runtime_stop(chat: State<'_, ChatManager>) -> Reply<()> {
     Ok(())
 }
 #[tauri::command]
-fn mcp_bridge_info(app: tauri::AppHandle) -> mcp::McpBridgeInfo {
+async fn mcp_bridge_info(app: tauri::AppHandle) -> Reply<mcp::McpBridgeInfo> {
+    blocking(move || Ok(bridge_info(&app))).await
+}
+fn bridge_info(app: &tauri::AppHandle) -> mcp::McpBridgeInfo {
     match app.try_state::<Arc<mcp::McpBridge>>() {
         Some(bridge) => bridge.info(),
         None => mcp::McpBridgeInfo {
@@ -1779,6 +2076,7 @@ fn mcp_bridge_info(app: tauri::AppHandle) -> mcp::McpBridgeInfo {
     }
 }
 fn shutdown(app: &tauri::AppHandle) {
+    app.state::<Workspace>().saves.settle();
     if let Some(bridge) = app.try_state::<Arc<mcp::McpBridge>>() {
         bridge.shutdown();
     }
@@ -1824,13 +2122,29 @@ fn chat_stop(chat: State<'_, ChatManager>, id: String) -> Reply<()> {
     chat.stop(&id)
 }
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn chat_approve(
     chat: State<'_, ChatManager>,
     id: String,
     call_id: String,
     allow: bool,
+    always: Option<bool>,
+    answers: Option<std::collections::BTreeMap<String, String>>,
+    message: Option<String>,
+    mode: Option<String>,
 ) -> Reply<()> {
-    chat.approve(&id, &call_id, allow)
+    let decision = chat::Decision {
+        allow,
+        always: always.unwrap_or(false),
+        answers,
+        message,
+        mode,
+    };
+    chat.approve(&id, &call_id, decision)
+}
+#[tauri::command]
+fn chat_stop_task(chat: State<'_, ChatManager>, id: String, task_id: String) -> Reply<()> {
+    chat.stop_task(&id, &task_id)
 }
 #[tauri::command]
 fn chat_update(chat: State<'_, ChatManager>, id: String, config: ChatConfig) -> Reply<()> {
@@ -1860,18 +2174,19 @@ fn chat_close(chat: State<'_, ChatManager>, id: String) -> Reply<()> {
     chat.close(&id)
 }
 #[tauri::command]
-fn chat_history(chat: State<'_, ChatManager>) -> Vec<ConversationSummary> {
-    chat.history()
+async fn chat_history(app: tauri::AppHandle) -> Reply<Vec<ConversationSummary>> {
+    blocking(move || Ok(app.state::<ChatManager>().history())).await
 }
 #[tauri::command]
-fn chat_load(chat: State<'_, ChatManager>, id: String) -> Reply<Conversation> {
-    chat.load(&id)
+async fn chat_load(app: tauri::AppHandle, id: String) -> Reply<Conversation> {
+    blocking(move || app.state::<ChatManager>().load(&id)).await
 }
 #[tauri::command]
-fn chat_delete(chat: State<'_, ChatManager>, id: String) -> Reply<()> {
-    chat.delete(&id)
+async fn chat_delete(app: tauri::AppHandle, id: String) -> Reply<()> {
+    blocking(move || app.state::<ChatManager>().delete(&id)).await
 }
-/// Adds File → New Window (Cmd+Shift+N) to the default menu.
+/// Adds File → New Window (Cmd+Shift+N) to the default menu, and swaps its Quit item for one
+/// that goes through `quit`.
 fn install_menu(app: &tauri::App) -> tauri::Result<()> {
     use tauri::menu::{Menu, MenuItem, MenuItemKind};
     let menu = Menu::default(app.handle())?;
@@ -1883,14 +2198,40 @@ fn install_menu(app: &tauri::App) -> tauri::Result<()> {
         Some("CmdOrCtrl+Shift+N"),
     )?;
     for entry in menu.items()? {
-        if let MenuItemKind::Submenu(sub) = entry
-            && sub.text()? == "File"
-        {
+        let MenuItemKind::Submenu(sub) = entry else {
+            continue;
+        };
+        if sub.text()? == "File" {
             sub.insert(&item, 0)?;
+        }
+        for (position, entry) in sub.items()?.into_iter().enumerate() {
+            if let MenuItemKind::Predefined(old) = entry
+                && old.text()?.trim_start_matches('&').starts_with("Quit")
+            {
+                let quit = MenuItem::with_id(app, "quit", old.text()?, true, Some("CmdOrCtrl+Q"))?;
+                sub.remove(&old)?;
+                sub.insert(&quit, position)?;
+            }
         }
     }
     app.set_menu(menu)?;
     Ok(())
+}
+/// Closes every window like its close button would, so each can ask about unsaved edits and
+/// working agents; the app exits with the last one. The system's own Quit item just ends the
+/// process.
+fn quit(app: &tauri::AppHandle) {
+    let windows = app.webview_windows();
+    if windows.is_empty() {
+        app.exit(0);
+    }
+    for window in windows.values() {
+        // A question in a minimized window would never be seen.
+        if window.is_minimized().unwrap_or(false) {
+            let _ = window.unminimize();
+        }
+        let _ = window.close();
+    }
 }
 fn main() {
     let initial = std::env::args()
@@ -1959,6 +2300,7 @@ fn main() {
             chat_send,
             chat_stop,
             chat_approve,
+            chat_stop_task,
             chat_update,
             chat_close,
             chat_compact,
@@ -2004,12 +2346,14 @@ fn main() {
             terminal_resize,
             terminal_close
         ])
-        .on_menu_event(|app, event| {
-            if event.id().as_ref() == "new-window"
-                && let Err(e) = open_window(app, None)
-            {
-                eprintln!("levity: {e}");
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "new-window" => {
+                if let Err(e) = open_window(app, None) {
+                    eprintln!("levity: {e}");
+                }
             }
+            "quit" => quit(app),
+            _ => {}
         })
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::Destroyed) {
@@ -2060,7 +2404,7 @@ mod tests {
             roots: Mutex::new(HashMap::from([("main".to_owned(), dir.path().to_owned())])),
             ..Default::default()
         };
-        let git = |state: &Workspace, args: &[&str]| git(state, "main", args);
+        let git = |state: &Workspace, args: &[&str]| git_in(&root(state, "main")?, args);
         assert!(git(&state, &["status"]).is_err());
         git(&state, &["init"]).unwrap();
         std::fs::write(dir.path().join("with spaces.txt"), "hello\n").unwrap();
@@ -2148,7 +2492,7 @@ mod tests {
             let _ = reader.read_to_string(&mut out);
             let _ = send.send(out);
         });
-        let result = receive.recv_timeout(std::time::Duration::from_secs(5));
+        let result = receive.recv_timeout(Duration::from_secs(5));
         let _ = child.kill();
         let _ = child.wait();
         assert!(result.unwrap().contains("received:levity-pty-ok"));
@@ -2215,7 +2559,10 @@ mod tests {
         git_in(d, &["add", "new.txt"]).unwrap();
         std::fs::write(d.join("new.txt"), "unstaged-new\n").unwrap();
         discard_path(d, "new.txt").unwrap();
-        assert_eq!(std::fs::read_to_string(d.join("new.txt")).unwrap(), "staged-new\n");
+        assert_eq!(
+            std::fs::read_to_string(d.join("new.txt")).unwrap(),
+            "staged-new\n"
+        );
 
         // Commit base, then stage one edit and make a second unstaged edit (MM).
         git_in(d, &["commit", "-m", "init"]).unwrap();
@@ -2226,7 +2573,10 @@ mod tests {
         assert!(before.contains("MM new.txt"), "{before:?}");
 
         discard_path(d, "new.txt").unwrap();
-        assert_eq!(std::fs::read_to_string(d.join("new.txt")).unwrap(), "staged-v2\n");
+        assert_eq!(
+            std::fs::read_to_string(d.join("new.txt")).unwrap(),
+            "staged-v2\n"
+        );
         let after = git_in(d, &["status", "--porcelain=v1"]).unwrap();
         assert!(after.contains("M  new.txt"), "staged edit lost: {after:?}");
         assert!(!after.contains("MM new.txt"), "{after:?}");
@@ -2333,16 +2683,423 @@ mod tests {
         state.register_root("main", &cb, true);
 
         assert_eq!(
-            state.resolve_root("main", Some(ca.to_str().unwrap())).unwrap(),
+            state
+                .resolve_root("main", Some(ca.to_str().unwrap()))
+                .unwrap(),
             ca
         );
         assert_eq!(
-            state.resolve_root("main", Some(cb.to_str().unwrap())).unwrap(),
+            state
+                .resolve_root("main", Some(cb.to_str().unwrap()))
+                .unwrap(),
             cb
         );
-        assert!(state.resolve_root("main", Some(cc.to_str().unwrap())).is_err());
+        assert!(
+            state
+                .resolve_root("main", Some(cc.to_str().unwrap()))
+                .is_err()
+        );
 
         state.close_root("main", &ca);
-        assert!(state.resolve_root("main", Some(ca.to_str().unwrap())).is_err());
+        assert!(
+            state
+                .resolve_root("main", Some(ca.to_str().unwrap()))
+                .is_err()
+        );
+    }
+
+    /// A repository with the same file at the top and in `my app/`, and files to rename.
+    fn nested_repo() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path();
+        let sub = top.join("my app");
+        std::fs::create_dir_all(sub.join("src")).unwrap();
+        for args in [
+            &["init", "-q", "-b", "main"][..],
+            &["config", "user.email", "test@example.com"],
+            &["config", "user.name", "Test"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            git_in(top, args).unwrap();
+        }
+        for (file, text) in [
+            ("README.md", "top\n"),
+            ("top only.txt", "moves in\nwith\nsome\nlines\n"),
+            ("my app/README.md", "sub\n"),
+            ("my app/old name.txt", "stays\ninside\nthe\nfolder\n"),
+            ("my app/leaving.txt", "moves out\nof\nthe\nfolder\n"),
+        ] {
+            std::fs::write(top.join(file), text).unwrap();
+        }
+        git_in(top, &["add", "-A"]).unwrap();
+        git_in(top, &["commit", "-q", "-m", "init"]).unwrap();
+        (dir, sub)
+    }
+    /// The status list without the branch line.
+    fn listed(dir: &Path) -> Vec<String> {
+        let raw = git_status_in(dir).unwrap();
+        assert!(raw.starts_with("## main\0"), "{raw:?}");
+        let mut list: Vec<String> = raw
+            .split_terminator('\0')
+            .skip(1)
+            .map(String::from)
+            .collect();
+        list.sort();
+        list
+    }
+    fn act(dir: &Path, action: &str, path: &str) -> Reply<String> {
+        git_index_action(dir, action, Some(path.to_owned()))
+    }
+
+    #[test]
+    fn subfolder_git_commands_never_reach_the_same_name_at_the_top() {
+        let (dir, sub) = nested_repo();
+        let top = dir.path();
+        let edit = || {
+            for (file, text) in [
+                ("README.md", "top edited\n"),
+                ("notes.txt", "top new\n"),
+                ("my app/README.md", "sub edited\n"),
+                ("my app/notes.txt", "sub new\n"),
+                ("my app/src/a b.txt", "x\n"),
+            ] {
+                std::fs::write(top.join(file), text).unwrap();
+            }
+        };
+        let read = |file: &str| std::fs::read_to_string(top.join(file)).unwrap();
+        edit();
+        assert_eq!(
+            listed(&sub),
+            [" M README.md", "?? notes.txt", "?? src/a b.txt"]
+        );
+        // The top folder still lists everything.
+        assert_eq!(listed(top).len(), 5);
+        assert!(listed(top).contains(&"?? my app/src/a b.txt".to_owned()));
+
+        // Every listed path means the same file to the other commands.
+        let diff = git_diff_in(&sub, "README.md", false).unwrap();
+        assert!(
+            diff.contains("+sub edited") && !diff.contains("top"),
+            "{diff}"
+        );
+        let all = git_diff_in(&sub, "", false).unwrap();
+        assert_eq!(all, diff);
+        assert!(all.contains("+++ b/README.md\n"), "{all}");
+        assert_eq!(editor_head_in(&sub, "README.md").unwrap(), "sub\n");
+        assert_eq!(editor_head_in(top, "README.md").unwrap(), "top\n");
+
+        act(&sub, "stage", "README.md").unwrap();
+        assert_eq!(listed(&sub)[0], "?? notes.txt");
+        assert!(listed(top).contains(&" M README.md".to_owned()));
+        assert!(listed(top).contains(&"M  my app/README.md".to_owned()));
+        act(&sub, "unstage", "README.md").unwrap();
+        assert_eq!(listed(&sub)[0], " M README.md");
+
+        // Discarding (an edit, then an untracked file) leaves the top folder's twin alone.
+        act(&sub, "discard", "README.md").unwrap();
+        act(&sub, "discard", "notes.txt").unwrap();
+        assert_eq!(read("my app/README.md"), "sub\n");
+        assert_eq!(read("README.md"), "top edited\n");
+        assert!(!sub.join("notes.txt").exists());
+        assert_eq!(read("notes.txt"), "top new\n");
+        for bad in [".", "../README.md", "", "/etc/hosts"] {
+            assert!(act(&sub, "discard", bad).is_err(), "{bad}");
+        }
+        assert_eq!(listed(&sub), ["?? src/a b.txt"]);
+
+        // Stage all / unstage all cover exactly the list.
+        edit();
+        git_in(top, &["add", "README.md"]).unwrap();
+        git_index_action(&sub, "stage-all", None).unwrap();
+        assert_eq!(
+            listed(&sub),
+            ["A  notes.txt", "A  src/a b.txt", "M  README.md"]
+        );
+        assert!(listed(top).contains(&"?? notes.txt".to_owned()));
+        git_index_action(&sub, "unstage-all", None).unwrap();
+        assert_eq!(
+            listed(&sub),
+            [" M README.md", "?? notes.txt", "?? src/a b.txt"]
+        );
+        assert!(listed(top).contains(&"M  README.md".to_owned()));
+    }
+
+    #[test]
+    fn subfolder_status_handles_renames_in_and_across_the_folder() {
+        let (dir, sub) = nested_repo();
+        let top = dir.path();
+        git_in(&sub, &["mv", "old name.txt", "src/new name.txt"]).unwrap();
+        git_in(top, &["mv", "top only.txt", "my app/came in.txt"]).unwrap();
+        git_in(top, &["mv", "my app/leaving.txt", "left.txt"]).unwrap();
+        let raw = git_status_in(&sub).unwrap();
+        assert!(
+            raw.contains("R  src/new name.txt\0old name.txt\0"),
+            "{raw:?}"
+        );
+        assert!(raw.contains("A  came in.txt\0"), "{raw:?}");
+        assert!(raw.contains("D  leaving.txt\0"), "{raw:?}");
+        assert_eq!(listed(&sub).len(), 4, "{raw:?}");
+        assert!(
+            git_status_in(top)
+                .unwrap()
+                .contains("R  my app/src/new name.txt\0my app/old name.txt\0")
+        );
+
+        assert_eq!(
+            relative_status(
+                "## main...origin/main [ahead 1]\0R  a/x\0a/y\0 M b/a/x\0?? a/ z\0",
+                "a/"
+            ),
+            "## main...origin/main [ahead 1]\0R  x\0y\0??  z\0"
+        );
+    }
+
+    #[test]
+    fn commits_from_a_subfolder_hold_what_it_lists() {
+        let (dir, sub) = nested_repo();
+        let top = dir.path();
+        let staged = || git_in(top, &["diff", "--cached", "--name-only", "--no-renames"]).unwrap();
+        std::fs::write(top.join("README.md"), "top edited\n").unwrap();
+        std::fs::write(sub.join("README.md"), "sub edited\n").unwrap();
+        // Nothing staged: everything listed goes in, and nothing else.
+        prepare_commit(&sub, false).unwrap();
+        assert_eq!(staged(), "my app/README.md\n");
+        // Something is staged: only that is committed.
+        std::fs::write(sub.join("later.txt"), "x\n").unwrap();
+        prepare_commit(&sub, false).unwrap();
+        assert_eq!(staged(), "my app/README.md\n");
+        // A staged file the list does not show stops the commit, also an amend.
+        git_in(top, &["add", "README.md"]).unwrap();
+        for amend in [false, true] {
+            let e = prepare_commit(&sub, amend).unwrap_err();
+            assert!(e.contains("README.md. Open"), "{e}");
+        }
+        prepare_commit(top, false).unwrap();
+        git_in(top, &["commit", "-q", "-m", "both"]).unwrap();
+
+        // A merge brings its files along; it must stay possible to commit it.
+        git_in(top, &["switch", "-q", "-c", "side", "HEAD~1"]).unwrap();
+        std::fs::write(top.join("side.txt"), "x\n").unwrap();
+        git_in(top, &["add", "side.txt"]).unwrap();
+        git_in(top, &["commit", "-q", "-m", "side"]).unwrap();
+        git_in(top, &["merge", "-q", "--no-commit", "--no-ff", "main"]).unwrap();
+        assert!(staged().contains("README.md"));
+        prepare_commit(&sub, false).unwrap();
+
+        // `.` also works where git has nothing to match yet.
+        let empty = tempfile::tempdir().unwrap();
+        git_in(empty.path(), &["init", "-q"]).unwrap();
+        git_index_action(empty.path(), "stage-all", None).unwrap();
+        std::fs::write(empty.path().join("a.txt"), "a\n").unwrap();
+        git_index_action(empty.path(), "stage-all", None).unwrap();
+        git_index_action(empty.path(), "unstage-all", None).unwrap();
+        assert!(git_status_in(empty.path()).unwrap().ends_with("?? a.txt\0"));
+    }
+
+    #[test]
+    fn push_sets_the_upstream_only_when_the_remote_is_clear() {
+        let (dir, _) = nested_repo();
+        let d = dir.path();
+        assert!(push_args(d).unwrap_err().contains("No remote"));
+        git_in(d, &["remote", "add", "fork", "https://example.com/f.git"]).unwrap();
+        assert_eq!(push_args(d).unwrap(), ["push", "-u", "fork", "HEAD"]);
+        git_in(d, &["remote", "add", "other", "https://example.com/o.git"]).unwrap();
+        assert_eq!(push_args(d).unwrap(), ["push"]);
+        git_in(d, &["remote", "add", "origin", "https://example.com/r.git"]).unwrap();
+        assert_eq!(push_args(d).unwrap(), ["push", "-u", "origin", "HEAD"]);
+    }
+
+    #[test]
+    fn an_overtaken_save_is_dropped() {
+        let saves = Saves::default();
+        let saved = Mutex::new(Vec::new());
+        let save = |key: &str, ticket: u64| {
+            let push = || {
+                saved.lock().unwrap().push(ticket);
+                Ok(())
+            };
+            saves.run(key, ticket, push).unwrap();
+        };
+        let (first, second, third) = (saves.ticket(), saves.ticket(), saves.ticket());
+        save("a", second);
+        save("a", first);
+        save("b", first);
+        save("a", third);
+        assert_eq!(*saved.lock().unwrap(), [second, first, third]);
+        // A failed save does not hide an older one.
+        let ticket = saves.ticket();
+        assert!(
+            saves
+                .run("c", saves.ticket(), || Err("full".into()))
+                .is_err()
+        );
+        save("c", ticket);
+        assert_eq!(saved.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn output_is_immediate_when_quiet_and_joined_in_bursts() {
+        let (queue, chunks) = mpsc::sync_channel::<Vec<u8>>(PTY_QUEUE);
+        let (sent, batches) = mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            send_paced(chunks, |batch| {
+                let _ = sent.send((Instant::now(), batch));
+            });
+        });
+        let wait = Duration::from_secs(5);
+        // Quiet: no pause before the echo of a key press (the best of a few, on a busy machine).
+        let mut fastest = wait;
+        for _ in 0..5 {
+            std::thread::sleep(PTY_PACE * 3);
+            let typed = Instant::now();
+            queue.send(b"k".to_vec()).unwrap();
+            let (at, batch) = batches.recv_timeout(wait).unwrap();
+            assert_eq!(batch, b"k");
+            fastest = fastest.min(at - typed);
+        }
+        assert!(fastest < PTY_PACE / 2, "{fastest:?}");
+        // Burst: few, bounded events that keep every byte in order.
+        let total = 2_000_000;
+        let bytes: Vec<u8> = (0..total).map(|i| (i % 251) as u8).collect();
+        let start = Instant::now();
+        for chunk in bytes.chunks(1000) {
+            queue.send(chunk.to_vec()).unwrap();
+        }
+        drop(queue);
+        sender.join().unwrap();
+        let took = start.elapsed();
+        let batches: Vec<Vec<u8>> = batches.try_iter().map(|(_, batch)| batch).collect();
+        assert!(batches.iter().all(|b| b.len() < PTY_BATCH + 1000));
+        let most = took.as_millis() / PTY_PACE.as_millis() + 2;
+        assert!(
+            batches.len() as u128 <= most,
+            "{} in {took:?}",
+            batches.len()
+        );
+        assert!(batches.concat() == bytes);
+
+        let event = serde_json::to_value(PtyData {
+            id: 7,
+            data: vec![1, 255],
+        })
+        .unwrap();
+        assert_eq!(event, serde_json::json!({"id": 7, "data": [1, 255]}));
+    }
+
+    fn open_test_terminal(
+        state: &Workspace,
+        id: u32,
+        label: &str,
+        script: &str,
+    ) -> Box<dyn Read + Send> {
+        let pair = portable_pty::native_pty_system()
+            .openpty(PtySize::default())
+            .unwrap();
+        let mut command = CommandBuilder::new("/bin/sh");
+        command.args(["-c", script]);
+        let child = pair.slave.spawn_command(command).unwrap();
+        let reader = pair.master.try_clone_reader().unwrap();
+        let session = TerminalSession {
+            input: spawn_writer(pair.master.take_writer().unwrap()),
+            master: pair.master,
+            child,
+        };
+        let window = label.to_owned();
+        state
+            .terminals
+            .lock()
+            .unwrap()
+            .insert(id, Terminal { window, session });
+        reader
+    }
+
+    #[test]
+    fn terminal_input_is_queued_in_order_and_never_blocks() {
+        let state = Workspace::default();
+        // Reads nothing at first: a direct write of this paste would hang here.
+        let script = "stty raw -echo; echo ready; sleep 1; head -c 600000 | cksum";
+        let mut reader = open_test_terminal(&state, 1, "main", script);
+        let mut ready = Vec::new();
+        while !ready.ends_with(b"ready\n") {
+            let mut byte = [0];
+            assert_eq!(reader.read(&mut byte).unwrap(), 1);
+            ready.push(byte[0]);
+        }
+        let paste: Vec<u8> = (0..600_000).map(|i| b'a' + (i / 7 % 26) as u8).collect();
+        let start = Instant::now();
+        for chunk in paste.chunks(100_000) {
+            let terminals = state.terminals.lock().unwrap();
+            terminals[&1].session.input.send(chunk.to_vec()).unwrap();
+        }
+        assert!(start.elapsed() < Duration::from_millis(500));
+        let mut out = Vec::new();
+        stream_output(reader, |data| out.extend(data));
+        assert_eq!(await_exit(&state, 1), Some(0));
+        assert!(state.terminals.lock().unwrap().is_empty());
+
+        use std::io::Write;
+        let mut sum = Command::new("cksum")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        sum.stdin.take().unwrap().write_all(&paste).unwrap();
+        let expected = sum.wait_with_output().unwrap().stdout;
+        assert_eq!(
+            String::from_utf8_lossy(&out).trim(),
+            String::from_utf8_lossy(&expected).trim()
+        );
+    }
+
+    #[test]
+    fn closing_a_window_ends_only_its_terminals() {
+        let state = Workspace::default();
+        let outputs = [
+            open_test_terminal(&state, 1, "main", "exec sleep 30"),
+            open_test_terminal(&state, 2, "main", "trap '' HUP; exec yes"),
+            open_test_terminal(&state, 3, "w2", "exec sleep 30"),
+        ]
+        .map(|reader| std::thread::spawn(|| stream_output(reader, |_| {})));
+        let start = Instant::now();
+        kill_terminals(&state, "main");
+        let left: Vec<u32> = state.terminals.lock().unwrap().keys().copied().collect();
+        assert_eq!(left, [3]);
+        assert_eq!(await_exit(&state, 1), None);
+        close_terminal(&state, 3).unwrap();
+        close_terminal(&state, 3).unwrap();
+        // The output of an ended terminal ends too, even in the middle of a flood.
+        for output in outputs {
+            output.join().unwrap();
+        }
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn rg_matches_survive_an_unreadable_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(rg) = tools::find_rg() else { return };
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "needle\n").unwrap();
+        let locked = dir.path().join("locked.txt");
+        std::fs::write(&locked, "needle\n").unwrap();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let pattern = search_pattern("needle", false).unwrap();
+        let found = search_with_rg(&rg, dir.path(), &pattern, 50, &AtomicBool::new(false)).unwrap();
+        assert_eq!(found.matches.len(), 1);
+        assert!(!found.truncated);
+    }
+
+    #[test]
+    fn new_projects_are_git_repositories_with_a_readme() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().to_string_lossy();
+        let path = create_project_in(&parent, " My App ", true, true).unwrap();
+        assert!(
+            git_status_in(Path::new(&path))
+                .unwrap()
+                .contains("?? README.md\0")
+        );
+        assert!(create_project_in(&parent, "My App", false, false).is_err());
+        assert!(create_project_in(&parent, "a/b", false, false).is_err());
     }
 }
