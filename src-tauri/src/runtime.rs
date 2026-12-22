@@ -1141,6 +1141,7 @@ pub(crate) mod tests {
             r#"#!{python}
 import sys, time, json
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from socketserver import TCPServer
 argv = sys.argv[1:]
 model = argv[argv.index("-m") + 1]
 port = int(argv[argv.index("--port") + 1])
@@ -1172,7 +1173,12 @@ class H(BaseHTTPRequestHandler):
             self.wfile.flush()
         self.wfile.write(b'data: {{"choices":[],"usage":{{"prompt_tokens":3,"completion_tokens":4}}}}\n\n')
         self.wfile.write(b"data: [DONE]\n\n")
-ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+class Server(ThreadingHTTPServer):
+    # HTTPServer looks up the host name between bind and listen. A slow lookup would keep this
+    # server from answering before the load timeout.
+    def server_bind(self):
+        TCPServer.server_bind(self)
+Server(("127.0.0.1", port), H).serve_forever()
 "#,
             python = python()
         );
