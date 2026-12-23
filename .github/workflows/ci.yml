@@ -71,6 +71,9 @@ jobs:
           node-version: 22
           cache: npm
 
+      - name: Test the release rules
+        run: node --test scripts/release-plan.test.mjs
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
 
