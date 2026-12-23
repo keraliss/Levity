@@ -89,6 +89,14 @@ jobs:
             --bundles dmg \
             --config "{\"version\":\"${{ needs.prepare.outputs.version }}\"}"
 
+      # macOS calls a downloaded app with a broken signature damaged and refuses to open it.
+      - name: Check the signature of the app
+        run: |
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/dmg" \
+            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+          codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/dmg/Levity.app"
+          hdiutil detach "$RUNNER_TEMP/dmg"
+
       - name: Upload DMG artifact
         uses: actions/upload-artifact@v4
         with:
@@ -190,7 +198,7 @@ jobs:
           - **Apple Silicon (M1/M2/M3/M4):** \`Levity_${VERSION}_aarch64.dmg\`
           - **Intel Mac:** \`Levity_${VERSION}_x64.dmg\`
 
-          > **First launch note:** Builds are currently unsigned/ad-hoc signed. If macOS Gatekeeper blocks the first launch, right-click **Levity.app → Open**, or run \`xattr -cr /Applications/Levity.app\`.
+          > **First launch:** Levity is not notarized by Apple, so macOS blocks it the first time. Try to open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**. Or run \`xattr -cr /Applications/Levity.app\`.
 
           ### Downloads (Linux)
           - **Any distribution:** \`Levity_${VERSION}_amd64.AppImage\`, or \`Levity_${VERSION}_aarch64.AppImage\` for ARM. Make it executable and start it.
