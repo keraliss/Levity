@@ -167,6 +167,13 @@ jobs:
           path: release-assets
           merge-multiple: true
 
+      # The Linux artifacts hold their files in appimage/ and deb/.
+      - name: Collect the files in one folder
+        working-directory: release-assets
+        run: |
+          find . -mindepth 2 -type f -exec mv {} . \;
+          find . -mindepth 1 -type d -empty -delete
+
       - name: Generate SHA-256 checksums
         working-directory: release-assets
         run: sha256sum *.dmg *.AppImage *.deb > SHA256SUMS.txt
