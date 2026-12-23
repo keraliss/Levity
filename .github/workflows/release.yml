@@ -1,5 +1,6 @@
 name: Release
 
+# Runs after every merge, but scripts/release-plan.mjs decides whether it becomes a release.
 on:
   push:
     branches: [main]
@@ -7,6 +8,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -14,24 +16,36 @@ concurrency:
 
 jobs:
   prepare:
-    name: Prepare release version
+    name: Decide on a release
     runs-on: ubuntu-latest
     outputs:
+      release: ${{ steps.meta.outputs.release }}
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       short_sha: ${{ steps.meta.outputs.short_sha }}
     steps:
-      - name: Compute release metadata
+      - name: Checkout with history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Decide on a release
         id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          version="0.1.${GITHUB_RUN_NUMBER}"
-          echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
           echo "short_sha=${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+          node scripts/release-plan.mjs
 
   build:
     name: Build macOS (${{ matrix.label }})
     needs: prepare
+    if: needs.prepare.outputs.release == 'true'
     # Builds both architectures: GitHub is often out of Apple Silicon Macs.
     runs-on: macos-15-intel
     strategy:
@@ -86,6 +100,7 @@ jobs:
   build-linux:
     name: Build Linux (${{ matrix.arch }})
     needs: prepare
+    if: needs.prepare.outputs.release == 'true'
     # The oldest supported Ubuntu: the app runs on systems with the same or a newer glibc.
     runs-on: ${{ matrix.runner }}
     strategy:
@@ -151,6 +166,13 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+
+      # The Linux artifacts hold their files in appimage/ and deb/.
+      - name: Collect the files in one folder
+        working-directory: release-assets
+        run: |
+          find . -mindepth 2 -type f -exec mv {} . \;
+          find . -mindepth 1 -type d -empty -delete
 
       - name: Generate SHA-256 checksums
         working-directory: release-assets

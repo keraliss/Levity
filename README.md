@@ -76,6 +76,15 @@ Shortcuts use Ctrl instead of ⌘. In a focused terminal Ctrl with a letter goes
 
 Switch on **Open PRs automatically** below the commit box and every agent in that project (Claude, Codex, Antigravity/Gemini and Local) opens a pull request when it finishes a whole piece of work: Levity makes the branch, commits only the files of that work, pushes, and gives you the link. Merge it on GitHub, or tell the agent to merge it. It is off by default and set per project; while it is off, these tools refuse to commit, push or merge anything. Needs the GitHub CLI (`gh auth login`).
 
+### Releases
+
+Merging to `main` does not always make a release. A new version goes out when 5 merged pull requests have changed the app since the last one; documentation, tests and build files do not count. Two ways to release sooner, with everything that is waiting:
+
+- Put the `release` label on a pull request before merging it.
+- Start the **Release** workflow by hand on GitHub's Actions page.
+
+The summary of each Release run shows how many changes are waiting. `node scripts/release-plan.mjs` shows the same locally, without looking at labels.
+
 ### Go to Definition
 
 In a source file, hold ⌘ or Ctrl and click a symbol, or put the cursor on it and press F12 (Fn+F12 on some Mac keyboards). The toolbar also has a **Go to definition** button. When several declarations match, choose one by file and line. Use the back arrow or Ctrl+Minus on macOS to return to the reference. On other platforms use Alt+Left.
