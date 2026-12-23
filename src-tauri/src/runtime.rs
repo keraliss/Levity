@@ -1,6 +1,7 @@
 //! Managed local runtime: discovers GGUF files and runs at most one `llama-server` child
 //! (see "Managed local runtime" in docs/LOCAL_AGENT.md).
 
+use crate::platform::HostEnv;
 use crate::settings::{KV_CACHE_TYPES, Settings, expand_tilde};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, Shared};
@@ -300,6 +301,7 @@ pub fn memory_bytes(pid: u32) -> Option<u64> {
 /// Resident memory of a process, via `ps` (works for any pid we own on macOS/Linux).
 pub fn rss_bytes(pid: u32) -> Option<u64> {
     let out = std::process::Command::new("ps")
+        .host_env()
         .args(["-o", "rss=", "-p", &pid.to_string()])
         .output()
         .ok()?;
@@ -656,6 +658,7 @@ impl Inner {
         let port = free_port()?;
         let mut command = tokio::process::Command::new(&binary);
         command
+            .host_env()
             .args(config.args(model, port, find_mmproj(Path::new(model)).as_deref()))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1141,6 +1144,7 @@ pub(crate) mod tests {
             r#"#!{python}
 import sys, time, json
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from socketserver import TCPServer
 argv = sys.argv[1:]
 model = argv[argv.index("-m") + 1]
 port = int(argv[argv.index("--port") + 1])
@@ -1172,7 +1176,12 @@ class H(BaseHTTPRequestHandler):
             self.wfile.flush()
         self.wfile.write(b'data: {{"choices":[],"usage":{{"prompt_tokens":3,"completion_tokens":4}}}}\n\n')
         self.wfile.write(b"data: [DONE]\n\n")
-ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+class Server(ThreadingHTTPServer):
+    # HTTPServer looks up the host name between bind and listen. A slow lookup would keep this
+    # server from answering before the load timeout.
+    def server_bind(self):
+        TCPServer.server_bind(self)
+Server(("127.0.0.1", port), H).serve_forever()
 "#,
             python = python()
         );

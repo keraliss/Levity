@@ -1,0 +1,185 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare release version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - name: Compute release metadata
+        id: meta
+        run: |
+          version="0.1.${GITHUB_RUN_NUMBER}"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${version}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build macOS (${{ matrix.label }})
+    needs: prepare
+    # Builds both architectures: GitHub is often out of Apple Silicon Macs.
+    runs-on: macos-15-intel
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            arch: aarch64
+            label: Apple Silicon
+          - target: x86_64-apple-darwin
+            arch: x64
+            label: Intel
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> src-tauri/target
+          key: release-${{ matrix.target }}
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build Tauri macOS DMG
+        run: |
+          npx tauri build \
+            --target "${{ matrix.target }}" \
+            --bundles dmg \
+            --config "{\"version\":\"${{ needs.prepare.outputs.version }}\"}"
+
+      - name: Upload DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: levity-${{ matrix.arch }}-dmg
+          path: src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+          if-no-files-found: error
+          retention-days: 7
+
+  build-linux:
+    name: Build Linux (${{ matrix.arch }})
+    needs: prepare
+    # The oldest supported Ubuntu: the app runs on systems with the same or a newer glibc.
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install desktop libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libssl-dev patchelf xdg-utils file
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> src-tauri/target
+          key: release-linux-${{ matrix.arch }}
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build AppImage and deb
+        env:
+          # The bundling tools are AppImages themselves, and the runner has no FUSE.
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          npx tauri build \
+            --config "{\"version\":\"${{ needs.prepare.outputs.version }}\"}"
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: levity-linux-${{ matrix.arch }}
+          path: |
+            src-tauri/target/release/bundle/appimage/*.AppImage
+            src-tauri/target/release/bundle/deb/*.deb
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish GitHub Release
+    needs: [prepare, build, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: sha256sum *.dmg *.AppImage *.deb > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
+        run: |
+          NOTES=$(cat <<EOF
+          ### Downloads (macOS)
+          - **Apple Silicon (M1/M2/M3/M4):** \`Levity_${VERSION}_aarch64.dmg\`
+          - **Intel Mac:** \`Levity_${VERSION}_x64.dmg\`
+
+          > **First launch note:** Builds are currently unsigned/ad-hoc signed. If macOS Gatekeeper blocks the first launch, right-click **Levity.app → Open**, or run \`xattr -cr /Applications/Levity.app\`.
+
+          ### Downloads (Linux)
+          - **Any distribution:** \`Levity_${VERSION}_amd64.AppImage\`, or \`Levity_${VERSION}_aarch64.AppImage\` for ARM. Make it executable and start it.
+          - **Debian and Ubuntu:** \`Levity_${VERSION}_amd64.deb\`, or \`Levity_${VERSION}_arm64.deb\` for ARM.
+          EOF
+          )
+
+          gh release create "${TAG}" release-assets/* \
+            --repo "${GITHUB_REPOSITORY}" \
+            --target "${GITHUB_SHA}" \
+            --title "Levity ${TAG} (${SHORT_SHA})" \
+            --notes "${NOTES}" \
+            --generate-notes \
+            --latest

@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import {
   ArrowUpRight,
   Bot,
@@ -45,7 +45,12 @@ export function diffText(diff: FileDiff) {
 const sign = (l: DiffLine) =>
   l.kind === "add" ? "+" : l.kind === "del" ? "−" : " ";
 
-function Unified({ hunk, hl, lang }: { hunk: DiffHunk } & Hl) {
+// Memoised: highlighting a hunk is the expensive part of showing a diff.
+const Unified = memo(function Unified({
+  hunk,
+  hl,
+  lang,
+}: { hunk: DiffHunk } & Hl) {
   const words = useMemo(() => hunkWordRanges(hunk.lines), [hunk]);
   return (
     <>
@@ -76,9 +81,9 @@ function Unified({ hunk, hl, lang }: { hunk: DiffHunk } & Hl) {
       })}
     </>
   );
-}
+});
 
-function Split({ hunk, hl, lang }: { hunk: DiffHunk } & Hl) {
+const Split = memo(function Split({ hunk, hl, lang }: { hunk: DiffHunk } & Hl) {
   const words = useMemo(() => hunkWordRanges(hunk.lines), [hunk]);
   const rows = useMemo(() => {
     const out: {
@@ -156,9 +161,9 @@ function Split({ hunk, hl, lang }: { hunk: DiffHunk } & Hl) {
       ))}
     </div>
   );
-}
+});
 
-export function DiffView({
+export const DiffView = memo(function DiffView({
   path,
   staged,
   diff,
@@ -186,9 +191,13 @@ export function DiffView({
   const [split, setSplit] = useState(false);
   const hl = useHighlighter();
   const lang = languageOf(path);
-  const lines = diff?.hunks.flatMap((h) => h.lines) ?? [];
-  const added = lines.filter((l) => l.kind === "add").length;
-  const removed = lines.filter((l) => l.kind === "del").length;
+  const [added, removed] = useMemo(() => {
+    const lines = diff?.hunks.flatMap((h) => h.lines) ?? [];
+    return [
+      lines.filter((l) => l.kind === "add").length,
+      lines.filter((l) => l.kind === "del").length,
+    ];
+  }, [diff]);
   const status = diff?.status ?? "modified";
   return (
     <div className="viewer diff-viewer">
@@ -294,4 +303,4 @@ export function DiffView({
       </div>
     </div>
   );
-}
+});

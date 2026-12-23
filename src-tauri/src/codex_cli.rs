@@ -9,7 +9,11 @@
 //! takes several values.
 
 use crate::chat::{Level, ToolStatus};
-use crate::cli::{CliModel, CliOut, one_line, rel};
+use crate::platform::HostEnv;
+use crate::cli::{
+    AgentUsage, CliModel, CliOut, CliProcess, QuotaWindow, format_reset_value, now_ms, one_line,
+    rel,
+};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -26,6 +30,46 @@ pub struct ExecOptions<'a> {
     /// Reasoning effort (`model_reasoning_effort`); `""` = the CLI default.
     pub effort: &'a str,
     pub images: &'a [PathBuf],
+    /// Optional Levity Streamable HTTP MCP bridge URL.
+    pub mcp_url: Option<&'a str>,
+    /// Optional HTTP headers for the Levity MCP bridge.
+    pub mcp_headers: &'a [(String, String)],
+    /// Levity's guidelines for the agent.
+    pub guidelines: Option<&'a str>,
+}
+
+/// Levity's guidelines as `codex` options.
+pub fn guideline_args(text: &str) -> [String; 2] {
+    [
+        "-c".into(),
+        format!("developer_instructions={}", toml_string(text)),
+    ]
+}
+
+/// Options that connect `codex` to the Levity MCP bridge.
+pub fn bridge_args(url: &str, headers: &[(String, String)], sandbox: &str) -> Vec<String> {
+    let mut options = vec![
+        format!("url={}", toml_string(url.trim())),
+        // Codex must not give up before the bridge's own longest delegate timeout does.
+        format!("tool_timeout_sec={}", crate::mcp::MAX_TIMEOUT_SECS + 60),
+    ];
+    // `codex exec` cannot ask, so it refuses every tool that is not approved up front.
+    if sandbox != "read-only" {
+        for tool in [crate::pull_request::OPEN_PR, crate::pull_request::MERGE_PR] {
+            options.push(format!("tools.{tool}.approval_mode=\"approve\""));
+        }
+    }
+    if !headers.is_empty() {
+        let pairs: Vec<String> = headers
+            .iter()
+            .map(|(k, v)| format!("{}={}", toml_string(k), toml_string(v)))
+            .collect();
+        options.push(format!("http_headers={{{}}}", pairs.join(",")));
+    }
+    options
+        .into_iter()
+        .flat_map(|o| ["-c".into(), format!("mcp_servers.levity.{o}")])
+        .collect()
 }
 
 /// Arguments for one `codex exec` turn; the prompt is written to stdin.
@@ -62,6 +106,12 @@ pub fn args(o: &ExecOptions) -> Vec<String> {
             "-c".into(),
             format!("model_reasoning_effort={}", toml_string(o.effort.trim())),
         ]);
+    }
+    if let Some(url) = o.mcp_url.filter(|u| !u.trim().is_empty()) {
+        args.extend(bridge_args(url, o.mcp_headers, sandbox));
+    }
+    if let Some(text) = o.guidelines {
+        args.extend(guideline_args(text));
     }
     for image in o.images {
         args.extend(["-i".into(), image.to_string_lossy().into_owned()]);
@@ -199,14 +249,21 @@ impl CodexMapper {
             "thread.started" => out.push(CliOut::Session(s(v, "thread_id").to_owned())),
             "turn.completed" => {
                 let usage = &v["usage"];
+                let prompt = usage["input_tokens"].as_u64();
+                let context = usage
+                    .get("last_input_tokens")
+                    .and_then(Value::as_u64)
+                    .or(prompt);
+                let context_limit = usage
+                    .get("model_context_window")
+                    .or_else(|| usage.get("context_window"))
+                    .and_then(Value::as_u64);
                 out.push(CliOut::Usage {
-                    prompt: usage["input_tokens"].as_u64(),
+                    prompt,
                     completion: usage["output_tokens"].as_u64(),
                     cost_usd: None,
-                    // `input_tokens` sums every model call of the turn, so it says nothing
-                    // about how full the context window is.
-                    context: None,
-                    context_limit: None,
+                    context,
+                    context_limit,
                 });
                 out.push(CliOut::EndMessage);
                 self.completed = true;
@@ -291,32 +348,105 @@ pub async fn models(binary: Option<PathBuf>) -> Vec<String> {
         .collect()
 }
 
-/// `{ value: "", label: "Default" }` followed by the listed models of `codex debug models`.
+/// Reads top-level `model = "..."` from `~/.codex/config.toml` if present.
+pub fn parse_config_default_model(toml_text: &str) -> Option<String> {
+    for raw_line in toml_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        // Stop at the first `[section]` header; top-level keys come before sections.
+        if line.starts_with('[') {
+            break;
+        }
+        let Some((key, val)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim() != "model" {
+            continue;
+        }
+        let val = val.split('#').next().unwrap_or(val).trim();
+        let unquoted = val
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .unwrap_or(val)
+            .trim();
+        if !unquoted.is_empty() {
+            return Some(unquoted.to_owned());
+        }
+    }
+    None
+}
+
+fn configured_default_model() -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let text = std::fs::read_to_string(home.join(".codex/config.toml")).ok()?;
+    parse_config_default_model(&text)
+}
+
+/// `{ value: "", label: "Default (...)" }` followed by the listed models of `codex debug models`.
 pub async fn cli_models(binary: Option<PathBuf>) -> Vec<CliModel> {
+    let listed = if let Some(binary) = binary {
+        let mut command = tokio::process::Command::new(binary);
+        command
+            .host_env()
+            .args(["debug", "models"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        for key in crate::cli::scrubbed_variables() {
+            command.env_remove(key);
+        }
+        match tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await {
+            Ok(Ok(output)) => parse_models(&String::from_utf8_lossy(&output.stdout)),
+            _ => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    let configured = configured_default_model();
+    let matched = configured
+        .as_deref()
+        .and_then(|slug| listed.iter().find(|m| m.value == slug))
+        .or_else(|| listed.first());
+    let resolved_slug = configured
+        .clone()
+        .or_else(|| matched.map(|m| m.value.clone()));
+    let default_label = match (matched, resolved_slug.as_deref()) {
+        (Some(m), _) => format!("Default ({})", m.label),
+        (None, Some(slug)) => format!("Default ({slug})"),
+        (None, None) => "Default (CLI default)".into(),
+    };
+    let default_desc = match resolved_slug.as_deref() {
+        Some(slug) => Some(format!("Codex CLI default ({slug})")),
+        None => Some("Codex CLI default model".into()),
+    };
+
     let mut out = vec![CliModel {
         value: String::new(),
-        label: "Default".into(),
-        description: None,
-        efforts: Vec::new(),
-        default_effort: None,
+        label: default_label,
+        description: default_desc,
+        efforts: matched.map(|m| m.efforts.clone()).unwrap_or_default(),
+        default_effort: matched.and_then(|m| m.default_effort.clone()),
+        context_window: matched.and_then(|m| m.context_window),
+        resolved_model: resolved_slug,
     }];
-    let Some(binary) = binary else { return out };
-    let mut command = tokio::process::Command::new(binary);
-    command
-        .args(["debug", "models"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true);
-    for key in crate::cli::scrubbed_variables() {
-        command.env_remove(key);
-    }
-    let Ok(Ok(output)) =
-        tokio::time::timeout(std::time::Duration::from_secs(5), command.output()).await
-    else {
-        return out;
-    };
-    out.extend(parse_models(&String::from_utf8_lossy(&output.stdout)));
+    out.extend(listed);
     out
+}
+
+/// Known fallback context window for Codex models when not reported by the CLI.
+pub fn fallback_context_window(model: &str) -> u64 {
+    let lower = model.to_lowercase();
+    if lower.contains("gpt-5") || lower.contains("codex") {
+        272_000
+    } else if lower.contains("o3") || lower.contains("o4") {
+        200_000
+    } else {
+        200_000
+    }
 }
 
 fn parse_models(text: &str) -> Vec<CliModel> {
@@ -341,6 +471,11 @@ fn parse_models(text: &str) -> Vec<CliModel> {
             if slug.is_empty() {
                 return None;
             }
+            let context_window = m
+                .get("context_window")
+                .or_else(|| m.get("contextWindow"))
+                .or_else(|| m.get("max_context_tokens"))
+                .and_then(Value::as_u64);
             Some(CliModel {
                 value: slug.to_owned(),
                 label: match s(m, "display_name").trim() {
@@ -359,9 +494,208 @@ fn parse_models(text: &str) -> Vec<CliModel> {
                     .get("default_reasoning_level")
                     .and_then(text_of)
                     .filter(|e| !e.is_empty()),
+                context_window,
+                resolved_model: None,
             })
         })
         .collect()
+}
+
+/// Parses Codex rate-limit payload (from `app-server` `account/rateLimits/read` or session JSONL).
+pub fn parse_rate_limits(v: &Value) -> (Vec<QuotaWindow>, Option<String>) {
+    let root = v
+        .get("rateLimits")
+        .or_else(|| v.get("rate_limits"))
+        .unwrap_or(v);
+    let plan = root
+        .get("planType")
+        .or_else(|| root.get("plan_type"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let window_label = |w: &Value, fallback: &str| -> String {
+        let mins = w
+            .get("windowDurationMins")
+            .or_else(|| w.get("window_minutes"))
+            .and_then(Value::as_u64);
+        match mins {
+            Some(m) if m >= 1440 && m % 1440 == 0 => format!("{}d", m / 1440),
+            Some(m) if m >= 60 && m % 60 == 0 => format!("{}h", m / 60),
+            Some(m) if m > 0 => format!("{m}m"),
+            _ => fallback.to_owned(),
+        }
+    };
+
+    let parse_window = |w: &Value, fallback: &str| -> Option<QuotaWindow> {
+        if !w.is_object() {
+            return None;
+        }
+        let used = w
+            .get("usedPercent")
+            .or_else(|| w.get("used_percent"))
+            .and_then(Value::as_f64)?;
+        let used_percent = used.clamp(0.0, 100.0);
+        let resets_at = w
+            .get("resetsAt")
+            .or_else(|| w.get("resets_at"))
+            .and_then(format_reset_value);
+        Some(QuotaWindow {
+            label: window_label(w, fallback),
+            used_percent,
+            status: Some(if used_percent >= 100.0 {
+                "rejected".into()
+            } else if used_percent >= 80.0 {
+                "allowed_warning".into()
+            } else {
+                "allowed".into()
+            }),
+            resets_at,
+        })
+    };
+
+    let mut windows = Vec::new();
+    if let Some(p) = root.get("primary").and_then(|w| parse_window(w, "5h")) {
+        windows.push(p);
+    }
+    if let Some(sec) = root.get("secondary").and_then(|w| parse_window(w, "7d")) {
+        windows.push(sec);
+    }
+    (windows, plan)
+}
+
+/// Reads the most recent `rate_limits` snapshot from `~/.codex/sessions/**/*.jsonl`.
+fn read_session_rate_limits() -> Option<(Vec<QuotaWindow>, Option<String>)> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let root = home.join(".codex/sessions");
+    if !root.is_dir() {
+        return None;
+    }
+    let mut files: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                && let Ok(meta) = entry.metadata()
+                && let Ok(modified) = meta.modified()
+            {
+                files.push((modified, path));
+            }
+        }
+    }
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in files.into_iter().take(5) {
+        let Ok(content) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in content.lines().rev() {
+            if !line.contains("rate_limits") && !line.contains("rateLimits") {
+                continue;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let candidate = v
+                .get("payload")
+                .and_then(|p| p.get("rate_limits").or_else(|| p.get("rateLimits")))
+                .or_else(|| v.get("rate_limits"))
+                .or_else(|| v.get("rateLimits"));
+            if let Some(rl) = candidate {
+                let (windows, plan) = parse_rate_limits(rl);
+                if !windows.is_empty() {
+                    return Some((windows, plan));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Queries Codex subscription rate limits via `codex app-server` (`account/rateLimits/read`),
+/// falling back to the latest Codex session rollout JSONL.
+pub async fn cli_usage(binary: Option<PathBuf>) -> AgentUsage {
+    if let Some(binary) = binary {
+        let cwd = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let args: Vec<String> = ["app-server", "--listen", "stdio://"]
+            .map(String::from)
+            .to_vec();
+        if let Ok(mut proc) = CliProcess::spawn(&binary, &args, &cwd) {
+            let query = async {
+                proc.write_line(&json!({
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": {"name": "levity", "title": "Levity", "version": env!("CARGO_PKG_VERSION")},
+                        "capabilities": {"experimentalApi": false}
+                    }
+                }))
+                .await
+                .ok()?;
+                let mut sent_read = false;
+                while let Some(line) = proc.lines.recv().await {
+                    let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+                        continue;
+                    };
+                    if v.get("id").and_then(Value::as_u64) == Some(1) && !sent_read {
+                        sent_read = true;
+                        let _ = proc
+                            .write_line(&json!({"id": 2, "method": "account/rateLimits/read", "params": {}}))
+                            .await;
+                    } else if v.get("id").and_then(Value::as_u64) == Some(2) {
+                        if let Some(result) = v.get("result") {
+                            let (windows, plan) = parse_rate_limits(result);
+                            if !windows.is_empty() {
+                                return Some((windows, plan));
+                            }
+                        }
+                        return None;
+                    }
+                }
+                None
+            };
+            let res = tokio::time::timeout(std::time::Duration::from_secs(6), query)
+                .await
+                .ok()
+                .flatten();
+            proc.kill().await;
+            if let Some((windows, plan)) = res {
+                return AgentUsage {
+                    agent: "codex".into(),
+                    windows,
+                    plan,
+                    note: None,
+                    updated_at: now_ms(),
+                };
+            }
+        }
+    }
+
+    if let Some((windows, plan)) = read_session_rate_limits() {
+        return AgentUsage {
+            agent: "codex".into(),
+            windows,
+            plan,
+            note: Some("From latest Codex session".into()),
+            updated_at: now_ms(),
+        };
+    }
+
+    AgentUsage {
+        agent: "codex".into(),
+        windows: Vec::new(),
+        plan: None,
+        note: Some("Codex usage limits unavailable (sign in to Codex CLI)".into()),
+        updated_at: now_ms(),
+    }
 }
 
 #[cfg(test)]
@@ -399,9 +733,11 @@ mod tests {
                 CliOut::SubagentText { .. } => "subagent",
                 CliOut::Session(_) => "session",
                 CliOut::Usage { .. } => "usage",
+                CliOut::RateLimit(_) => "rate_limit",
                 CliOut::Notice(..) => "notice",
                 CliOut::Status(_) => "status",
                 CliOut::TurnDone(_) => "done",
+                _ => "claude only",
             })
             .collect();
         assert_eq!(
@@ -421,7 +757,7 @@ mod tests {
             prompt: Some(36990),
             completion: Some(44),
             cost_usd: None,
-            context: None,
+            context: Some(36990),
             context_limit: None,
         }));
         // Item ids repeat across processes; prefixes keep call ids unique.
@@ -473,6 +809,9 @@ mod tests {
             model: "gpt-x",
             effort: "",
             images: &images,
+            mcp_url: None,
+            mcp_headers: &[],
+            guidelines: None,
         })
         .join(" ");
         assert_eq!(
@@ -486,12 +825,66 @@ mod tests {
             model: "",
             effort: "high",
             images: &[],
+            mcp_url: None,
+            mcp_headers: &[],
+            guidelines: None,
         })
         .join(" ");
         assert_eq!(
             resume,
             "exec resume th --json --skip-git-repo-check -c sandbox_mode=\"read-only\" -c model_reasoning_effort=\"high\" -- -"
         );
+        let headers = vec![
+            ("Authorization".into(), "Bearer secret".into()),
+            ("X-Levity-Caller".into(), "codex".into()),
+        ];
+        let with_mcp = args(&ExecOptions {
+            thread: None,
+            sandbox: "read-only",
+            approval: "",
+            model: "",
+            effort: "",
+            images: &[],
+            mcp_url: Some("http://127.0.0.1:4567/mcp"),
+            mcp_headers: &headers,
+            guidelines: None,
+        })
+        .join(" ");
+        assert!(
+            with_mcp.contains("-c mcp_servers.levity.url=\"http://127.0.0.1:4567/mcp\""),
+            "{with_mcp}"
+        );
+        assert!(
+            with_mcp.contains("-c mcp_servers.levity.tool_timeout_sec=660"),
+            "{with_mcp}"
+        );
+        assert!(
+            with_mcp.contains(
+                "-c mcp_servers.levity.http_headers={\"Authorization\"=\"Bearer secret\",\"X-Levity-Caller\"=\"codex\"}"
+            ),
+            "{with_mcp}"
+        );
+        // A read-only tab may not publish anything.
+        assert!(!with_mcp.contains("approval_mode"), "{with_mcp}");
+        let writes = args(&ExecOptions {
+            thread: None,
+            sandbox: "",
+            approval: "never",
+            model: "",
+            effort: "",
+            images: &[],
+            mcp_url: Some("http://127.0.0.1:4567/mcp"),
+            mcp_headers: &[],
+            guidelines: Some("Line \"one\"\ntwo"),
+        })
+        .join(" ");
+        for part in [
+            "-c mcp_servers.levity.tools.open_pr.approval_mode=\"approve\"",
+            "-c mcp_servers.levity.tools.merge_pr.approval_mode=\"approve\"",
+            r#"-c developer_instructions="Line \"one\"\ntwo""#,
+        ] {
+            assert!(writes.contains(part), "{writes}");
+        }
     }
 
     #[test]
@@ -533,6 +926,8 @@ mod tests {
                     description: Some("Fast.".into()),
                     efforts: vec!["low".into(), "medium".into(), "high".into()],
                     default_effort: Some("medium".into()),
+                    context_window: None,
+                    resolved_model: None,
                 },
                 CliModel {
                     value: "gpt-c".into(),
@@ -540,6 +935,8 @@ mod tests {
                     description: None,
                     efforts: vec!["minimal".into()],
                     default_effort: None,
+                    context_window: None,
+                    resolved_model: None,
                 },
             ]
         );
@@ -547,5 +944,24 @@ mod tests {
             serde_json::to_value(&models[0]).unwrap()["defaultEffort"],
             "medium"
         );
+    }
+
+    #[test]
+    fn parses_codex_config_default_and_rate_limits() {
+        let toml = "# comment\nmodel = \"gpt-5.4\" # inline\n[profiles.fast]\nmodel = \"other\"\n";
+        assert_eq!(parse_config_default_model(toml).as_deref(), Some("gpt-5.4"));
+        let (windows, plan) = parse_rate_limits(&json!({
+            "rateLimits": {
+                "planType": "plus",
+                "primary": {"usedPercent": 34.5, "windowDurationMins": 300, "resetsAt": 1770000000},
+                "secondary": {"usedPercent": 12.0, "windowDurationMins": 10080, "resetsAt": 1770500000}
+            }
+        }));
+        assert_eq!(plan.as_deref(), Some("plus"));
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].label, "5h");
+        assert!((windows[0].used_percent - 34.5).abs() < 0.01);
+        assert_eq!(windows[0].resets_at.as_deref(), Some("epoch:1770000000"));
+        assert_eq!(windows[1].label, "7d");
     }
 }

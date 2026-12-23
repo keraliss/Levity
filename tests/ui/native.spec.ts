@@ -335,7 +335,4 @@ test("the diff marks only the changed words within a line", async ({
   await expect(add).toHaveCount(2);
   await expect(add.first()).toHaveText("archive");
   await expect(add.nth(1)).toHaveText(/^\/?tor-package-archive\/?$/);
-  await page.screenshot({
-    path: "/private/tmp/claude-501/-Users-keraliss-projects-side-projects-levity/b56852ab-2395-418a-8c13-65b7e448adb1/scratchpad/v6-diff.png",
-  });
 });

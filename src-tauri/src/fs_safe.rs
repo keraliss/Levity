@@ -12,8 +12,8 @@
 //! - **Permissions:** Temporary files are created exclusively (`O_CREAT | O_EXCL`) with
 //!   `0o600` permissions. Existing files keep their original mode (`fchmod` before rename).
 //!   Newly created workspace files receive `0o644` before being linked into place.
-//! - **Hard links:** Files with `nlink == 1` are replaced atomically via temp file + `fchmod`
-//!   + `renameat`. Files with `nlink > 1` are written in-place (truncate + write) after
+//! - **Hard links:** Files with `nlink == 1` are replaced atomically via temp file, `fchmod`
+//!   and `renameat`. Files with `nlink > 1` are written in-place (truncate + write) after
 //!   verifying `(dev, ino)` so existing hard links stay linked to the same inode and preserve
 //!   permissions.
 
@@ -56,7 +56,12 @@ fn last_io_err() -> std::io::Error {
 
 fn open_dir_root(root: &Path) -> Result<OwnedFd, String> {
     let c = to_cstring(root.as_os_str())?;
-    let fd = unsafe { libc::open(c.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) };
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
     if fd < 0 {
         return Err(format!("Cannot open workspace root: {}", last_io_err()));
     }
@@ -84,11 +89,7 @@ fn mkdirat_mode(dir: &OwnedFd, name: &OsStr) -> Result<(), std::io::Error> {
     let c = CString::new(name.as_bytes())
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in path"))?;
     let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o755) };
-    if rc < 0 {
-        Err(last_io_err())
-    } else {
-        Ok(())
-    }
+    if rc < 0 { Err(last_io_err()) } else { Ok(()) }
 }
 
 fn fstatat_nofollow(dir: &OwnedFd, name: &OsStr) -> Result<libc::stat, std::io::Error> {
@@ -139,9 +140,7 @@ fn readlinkat_os(dir: &OwnedFd, name: &OsStr) -> Result<PathBuf, std::io::Error>
         let n = n as usize;
         if n < buf.len() {
             buf.truncate(n);
-            return Ok(PathBuf::from(OsString::from(
-                OsStr::from_bytes(&buf).to_os_string(),
-            )));
+            return Ok(PathBuf::from(OsStr::from_bytes(&buf)));
         }
         buf.resize(buf.len() * 2, 0);
     }
@@ -306,7 +305,10 @@ fn replace_in_dir(
     match fstatat_nofollow(dir, leaf) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if !allow_create {
-                return Err(format!("File does not exist: {}", Path::new(leaf).display()));
+                return Err(format!(
+                    "File does not exist: {}",
+                    Path::new(leaf).display()
+                ));
             }
             if expected_sha256.is_some() {
                 return Err(format!(
@@ -349,8 +351,8 @@ fn replace_in_dir(
             }
 
             // Open existing regular file with O_NOFOLLOW so we verify its identity and contents safely.
-            let read_fd = openat_file_nofollow(dir, leaf, libc::O_RDONLY, 0)
-                .map_err(|e| e.to_string())?;
+            let read_fd =
+                openat_file_nofollow(dir, leaf, libc::O_RDONLY, 0).map_err(|e| e.to_string())?;
             let orig_st = fstat_fd(&read_fd).map_err(|e| e.to_string())?;
             if (orig_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
                 return Err("Cannot write to a non-regular file".to_owned());
@@ -454,7 +456,8 @@ pub fn write_workspace_file(
                         return Err("Too many levels of symbolic links".to_owned());
                     }
                     let target = readlinkat_os(&cur_fd, comp).map_err(|er| er.to_string())?;
-                    let mut resolved = resolve_confined_symlink(&canonical_root, &cur_rel, &target)?;
+                    let mut resolved =
+                        resolve_confined_symlink(&canonical_root, &cur_rel, &target)?;
                     resolved.extend_from_slice(&pending[idx + 1..]);
                     pending = resolved;
                     continue 'restart;
@@ -581,15 +584,27 @@ mod tests {
         let err = write_workspace_file(root.path(), Path::new("out_link.txt"), b"pwned", None)
             .unwrap_err();
         assert!(err.contains("outside"), "unexpected error: {err}");
-        assert!(escaping_link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(
+            escaping_link
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "original");
 
         let broken_link = root.path().join("broken.txt");
         std::os::unix::fs::symlink("missing_target.txt", &broken_link).unwrap();
-        let err = write_workspace_file(root.path(), Path::new("broken.txt"), b"x", None)
-            .unwrap_err();
+        let err =
+            write_workspace_file(root.path(), Path::new("broken.txt"), b"x", None).unwrap_err();
         assert!(err.contains("broken symlink"), "unexpected error: {err}");
-        assert!(broken_link.symlink_metadata().unwrap().file_type().is_symlink());
+        assert!(
+            broken_link
+                .symlink_metadata()
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
         assert!(!root.path().join("missing_target.txt").exists());
     }
 
@@ -603,11 +618,19 @@ mod tests {
         let link = root.path().join("alias.sh");
         std::os::unix::fs::symlink("script.sh", &link).unwrap();
 
-        write_workspace_file(root.path(), Path::new("alias.sh"), b"#!/bin/sh\necho new\n", None)
-            .unwrap();
+        write_workspace_file(
+            root.path(),
+            Path::new("alias.sh"),
+            b"#!/bin/sh\necho new\n",
+            None,
+        )
+        .unwrap();
 
         assert!(link.symlink_metadata().unwrap().file_type().is_symlink());
-        assert_eq!(std::fs::read_to_string(&real).unwrap(), "#!/bin/sh\necho new\n");
+        assert_eq!(
+            std::fs::read_to_string(&real).unwrap(),
+            "#!/bin/sh\necho new\n"
+        );
         let mode = real.metadata().unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o755);
     }
@@ -621,7 +644,10 @@ mod tests {
 
         write_workspace_file(root.path(), Path::new("secret.key"), b"v2", None).unwrap();
         assert_eq!(std::fs::read_to_string(&secret).unwrap(), "v2");
-        assert_eq!(secret.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            secret.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
 
         let a = root.path().join("a.txt");
         let b = root.path().join("b.txt");
@@ -688,6 +714,9 @@ mod tests {
             std::fs::read_to_string(&target).unwrap(),
             "#!/bin/sh\necho 2\n"
         );
-        assert_eq!(target.metadata().unwrap().permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            target.metadata().unwrap().permissions().mode() & 0o777,
+            0o755
+        );
     }
 }

@@ -1,5 +1,12 @@
 import { createRoot } from "react-dom/client";
-import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ComponentProps,
+  type RefCallback,
+} from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   ArrowDown,
@@ -12,11 +19,13 @@ import {
   Circle,
   ChevronUp,
   Code2,
-  File,
   Files,
+  Maximize2,
+  Minimize2,
   Folder as FolderIcon,
   FolderOpen,
   GitBranch,
+  GitPullRequest,
   GitCommitHorizontal,
   GitPullRequestArrow,
   Globe,
@@ -29,6 +38,7 @@ import {
   PanelRightClose,
   Plus,
   RefreshCw,
+  Search,
   Settings2,
   Sparkles,
   TerminalSquare,
@@ -42,7 +52,7 @@ import { useConfirmation } from "./useConfirmation";
 import { ChatPanel, type ChatHandle } from "./chat/ChatPanel";
 import { HistoryModal } from "./chat/HistoryModal";
 import { ModelSettings } from "./ModelSettings";
-import { hasModifier, isMac } from "./keys";
+import { hasModifier, isMac, shortcut } from "./keys";
 import {
   formatGb,
   ghStatus,
@@ -62,16 +72,23 @@ import {
   workspaceStateSet,
   type ChatState,
   type ConversationSummary,
+  type DiffHunk,
   type FileDiff,
   type GhStatus,
   type GitRemoteInfo,
   type RecentFolder,
 } from "./chatApi";
 import { DiffView } from "./DiffView";
-import { CodeEditor } from "./CodeEditor";
-import { CommandPalette, type PaletteAction } from "./CommandPalette";
-import { SearchModal } from "./SearchModal";
-import { folderFiles, invalidateFiles } from "./files";
+import type { Location as DefinitionLocation } from "./definitions";
+import { FileIcon } from "./EditorNavigation";
+import { CodeEditor, type EditorMemory } from "./CodeEditor";
+import {
+  CommandPalette,
+  QuickOpen,
+  type PaletteAction,
+} from "./CommandPalette";
+import { SearchPanel } from "./SearchPanel";
+import { folderFiles, invalidateFiles, toLf, withEndings } from "./files";
 import { sha256Hex } from "./sha256";
 import { THEMES, applyTheme, loadTheme, type ThemeId } from "./themes";
 import "./styles.css";
@@ -110,7 +127,10 @@ type Viewer = {
   key: string;
   path: string;
   projectPath?: string;
+  /** Loaded text with LF line endings, which is what the editor works in. */
   text: string;
+  /** The same text exactly as on disk, so a save keeps the file's line endings. */
+  disk?: string;
   /** SHA-256 hex of the last loaded/saved disk text, for optimistic conflict checks on save. */
   baseSha256?: string;
   draft?: string;
@@ -119,7 +139,7 @@ type Viewer = {
   staged?: boolean;
   fileDiff?: FileDiff;
   error?: string;
-  jumpTo?: { line: number; seq: number };
+  jumpTo?: { line: number; column?: number; matchLength?: number; seq: number };
 };
 const viewerKey = (
   projectPath: string | undefined,
@@ -140,6 +160,84 @@ const kindOf = (agent?: string): Tab["kind"] =>
       : agent === "agy"
         ? "Antigravity"
         : "Local";
+// These take plain strings: chat panels may report states newer than ChatState.
+const isWorkingState = (state?: string) =>
+  state === "working" || state === "waiting";
+/** The main turn is idle, but agents it started are still running. */
+const isBackgroundState = (state?: string) => state === "background";
+/** What closing these tabs would interrupt, worded for a confirmation. */
+function runningWork(
+  tabs: Tab[],
+  chatStates: Record<number, string>,
+  sessionStates: Record<number, SessionStatus>,
+): { reason: string; them: "it" | "them" } | null {
+  const chats = tabs.filter((t) => !t.terminal);
+  const terminals = tabs.filter(
+    (t) =>
+      t.terminal && ["starting", "running"].includes(sessionStates[t.id] ?? ""),
+  ).length;
+  const background = chats.some((t) => isBackgroundState(chatStates[t.id]));
+  const reasons = [
+    chats.some((t) => isWorkingState(chatStates[t.id])) &&
+      "an agent is still working",
+    background && "background agents are still running",
+    terminals === 1 && "an agent terminal is still running",
+    terminals > 1 && `${terminals} agent terminals are still running`,
+  ].filter((r): r is string => Boolean(r));
+  if (!reasons.length) return null;
+  const text = reasons.join(" and ");
+  return {
+    reason: text[0].toUpperCase() + text.slice(1),
+    them: reasons.length > 1 || background || terminals > 1 ? "them" : "it",
+  };
+}
+type ChatCallbacks = Pick<
+  ComponentProps<typeof ChatPanel>,
+  | "onConversation"
+  | "onWrites"
+  | "onTouched"
+  | "onHandoff"
+  | "onOpenTerminal"
+  | "onHistory"
+  | "onOpenSettings"
+  | "onTitle"
+  | "onState"
+> & { handleRef: RefCallback<ChatHandle> };
+/** Wrappers whose identity never changes but which always run the latest version. */
+function useStableCallbacks<
+  T extends Record<string, (...args: never[]) => unknown>,
+>(latest: T): T {
+  const ref = useRef(latest);
+  ref.current = latest;
+  const [stable] = useState(
+    () =>
+      Object.fromEntries(
+        Object.keys(latest).map((key) => [
+          key,
+          (...args: never[]) => ref.current[key](...args),
+        ]),
+      ) as T,
+  );
+  return stable;
+}
+/** Where a hunk the user is looking at sits in a freshly loaded diff, or -1. */
+function findHunk(shown: DiffHunk, fresh: DiffHunk[]) {
+  const matches = fresh
+    .map((hunk, index) => ({ hunk, index }))
+    .filter(
+      ({ hunk }) =>
+        hunk.lines.length === shown.lines.length &&
+        hunk.lines.every(
+          (l, i) =>
+            l.kind === shown.lines[i].kind && l.text === shown.lines[i].text,
+        ),
+    );
+  const exact = matches.find(({ hunk }) => hunk.header === shown.header);
+  // Edits elsewhere only move the hunk; two equal candidates are ambiguous.
+  return (
+    (exact ?? (matches.length === 1 ? matches[0] : undefined))?.index ?? -1
+  );
+}
 type Layout = {
   files: boolean;
   changes: boolean;
@@ -263,7 +361,7 @@ function FileTree({
               {entry.directory ? (
                 <FolderIcon size={14} className="folder-icon" />
               ) : (
-                <File size={14} />
+                <FileIcon path={entry.path} />
               )}
               <span>{entry.name}</span>
               {!entry.directory &&
@@ -352,6 +450,88 @@ function RuntimeFooter({ onError }: { onError: (e: string) => void }) {
   );
 }
 
+/** Message box, amend toggle and commit button; typing re-renders only this. */
+function CommitForm({
+  draft,
+  changes,
+  staged,
+  amend,
+  busy,
+  onAmend,
+  onCommit,
+}: {
+  /** Keeps the message while the panel is hidden or moved. */
+  draft: { current: string };
+  changes: number;
+  staged: number;
+  amend: boolean;
+  busy: boolean;
+  onAmend: (checked: boolean) => void;
+  onCommit: () => Promise<boolean>;
+}) {
+  const [message, setMessage] = useState(draft.current);
+  const canSubmit = (changes > 0 || amend) && Boolean(message.trim()) && !busy;
+  const submit = () => {
+    if (!canSubmit) return;
+    void onCommit().then((ok) => {
+      if (ok) setMessage("");
+    });
+  };
+  return (
+    <>
+      <textarea
+        id="commit"
+        placeholder="What changed?"
+        value={message}
+        onChange={(e) => {
+          draft.current = e.target.value;
+          setMessage(e.target.value);
+        }}
+        onKeyDown={(e) => {
+          if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+            e.preventDefault();
+            submit();
+          }
+        }}
+      />
+      <label className="amend-check">
+        <input
+          type="checkbox"
+          checked={amend}
+          onChange={(e) => onAmend(e.target.checked)}
+        />
+        <span>Amend last commit</span>
+      </label>
+      <button
+        className="commit"
+        disabled={!canSubmit}
+        title={
+          !changes && !amend
+            ? "No changes to commit"
+            : !message.trim()
+              ? "Write a commit message first"
+              : amend
+                ? "Amend the last commit with this message and staged changes"
+                : staged
+                  ? "Commit the staged changes"
+                  : "Nothing is staged: stage and commit every change"
+        }
+        onClick={submit}
+      >
+        <GitCommitHorizontal size={15} />
+        {busy
+          ? "Working…"
+          : amend
+            ? "Amend commit"
+            : staged || !changes
+              ? "Commit changes"
+              : "Commit all changes"}
+        <kbd>{shortcut("⌘ ↵")}</kbd>
+      </button>
+    </>
+  );
+}
+
 interface WindowInfo {
   label: string;
   name: string;
@@ -390,7 +570,14 @@ function App() {
   useEffect(() => {
     applyTheme(theme);
   }, [theme]);
-  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [searchFocus, setSearchFocus] = useState(0);
+  const searchingFiles = !!folder && searchFocus !== 0;
+  useEffect(() => {
+    setSearchFocus(0);
+    setSearchQuery("");
+  }, [folder?.path]);
+  const searchShortcut = shortcut("⌘ ⇧ F");
   const [activityOpen, setActivityOpen] = useState(false);
   const [amendByProject, setAmendByProject] = useState<Record<string, boolean>>(
     {},
@@ -412,6 +599,7 @@ function App() {
   const [history, setHistory] = useState(false);
   const [chatStates, setChatStates] = useState<Record<number, ChatState>>({});
   const chatHandles = useRef(new Map<number, ChatHandle>());
+  const chatCallbacks = useRef(new Map<number, ChatCallbacks>());
   const pendingChat = useRef(
     new Map<number, { text: string; mode: "insert" | "send" | "focus" }>(),
   );
@@ -443,9 +631,15 @@ function App() {
     text: string;
     url?: string;
   } | null>(null);
-  const [message, setMessage] = useState("");
+  const commitDraft = useRef("");
+  /** Bumped to start over with an empty commit message. */
+  const [commitForm, setCommitForm] = useState(0);
   const [busy, setBusy] = useState(false);
   const [viewers, setViewers] = useState<Viewer[]>([]);
+  const historyByProject = useRef(new Map<string, DefinitionLocation[]>());
+  const editorMemory = useRef(new Map<string, EditorMemory>());
+  const [focusMode, setFocusMode] = useState(false);
+  const tabStrip = useRef<HTMLDivElement>(null);
   const [activeView, setActiveView] = useState<string | null>(null);
   const projectTabs = tabs.filter(
     (t) => !t.projectPath || t.projectPath === folder?.path,
@@ -454,6 +648,18 @@ function App() {
     (v) => !v.projectPath || v.projectPath === folder?.path,
   );
   const viewer = projectViewers.find((item) => item.key === activeView) ?? null;
+  useEffect(() => {
+    tabStrip.current
+      ?.querySelector(".selected")
+      ?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [
+    activeView,
+    active,
+    folder?.path,
+    projectViewers.length,
+    projectTabs.length,
+    focusMode,
+  ]);
   const setViewer = (value: Viewer | null) => {
     if (!value) {
       setActiveView(null);
@@ -477,6 +683,7 @@ function App() {
       });
       return;
     }
+    editorMemory.current.delete(key);
     setViewers((items) => items.filter((item) => item.key !== key));
     if (activeView === key) setActiveView(null);
   };
@@ -487,7 +694,6 @@ function App() {
   const [activeTerminal, setActiveTerminal] = useState(1);
   const nextTerminal = useRef(2);
   const [quick, setQuick] = useState(false);
-  const [query, setQuery] = useState("");
   const [allFiles, setAllFiles] = useState<Entry[]>([]);
   const [fsChange, setFsChange] = useState<FsChange>({ n: 0, dirs: [] });
   const [recents, setRecents] = useState<RecentFolder[]>([]);
@@ -503,6 +709,8 @@ function App() {
   activeViewRef.current = activeView;
   const chatStatesRef = useRef(chatStates);
   chatStatesRef.current = chatStates;
+  const sessionStatesRef = useRef(sessionStates);
+  sessionStatesRef.current = sessionStates;
   const tabsRef = useRef(tabs);
   tabsRef.current = tabs;
   const viewersRef = useRef(viewers);
@@ -513,6 +721,9 @@ function App() {
   /** Monotonic generation for git_status + git_remote_info responses. */
   const gitStatusGen = useRef(0);
   /** Files each chat tab wrote to (workspace-relative). */
+  const [writes, setWrites] = useState<
+    Record<number, Record<string, string[]>>
+  >({});
   const [touched, setTouched] = useState<Record<number, string[]>>({});
   /** Projects whose saved workspace has been restored; saving waits per project. */
   const restoredProjects = useRef(new Set<string>());
@@ -563,7 +774,10 @@ function App() {
     [],
   );
   const flushWorkspaceState = useCallback(
-    (projectPath: string, sel?: { active: number; activeView: string | null }) => {
+    (
+      projectPath: string,
+      sel?: { active: number; activeView: string | null },
+    ) => {
       if (!desktop || !restoredProjects.current.has(projectPath)) return;
       const state = buildSavedWorkspace(projectPath, sel);
       void workspaceStateSet(projectPath, state).catch(() => {});
@@ -602,10 +816,12 @@ function App() {
     () => localStorage.setItem("levity.layout", JSON.stringify(layout)),
     [layout],
   );
+  /** Projects with a status run in flight; true when it must run once more. */
+  const statusRuns = useRef(new Map<string, boolean>());
   const loadStatus = useCallback(() => {
-    const reqGen = ++gitStatusGen.current;
     const targetPath = folder?.path;
     if (!targetPath) {
+      gitStatusGen.current++;
       setBranch("");
       setAheadBehind({ ahead: 0, behind: 0 });
       setChanges([]);
@@ -613,67 +829,121 @@ function App() {
       setRemoteInfo(null);
       return;
     }
-    void call<string>("git_status", { projectPath: targetPath })
-      .then((raw) => {
-        if (
-          gitStatusGen.current !== reqGen ||
-          folderRef.current?.path !== targetPath
-        )
-          return;
-        const s = parseStatus(raw);
-        setBranch(s.branch);
-        setAheadBehind({ ahead: s.ahead, behind: s.behind });
-        setChanges(s.changes);
-        setGitError("");
-        void gitRemoteInfo(targetPath)
-          .then((info) => {
-            if (
-              gitStatusGen.current !== reqGen ||
-              folderRef.current?.path !== targetPath
-            )
-              return;
-            setRemoteInfo(info);
-          })
-          .catch(() => {
-            if (
-              gitStatusGen.current !== reqGen ||
-              folderRef.current?.path !== targetPath
-            )
-              return;
-            setRemoteInfo(null);
-          });
-      })
-      .catch((e) => {
-        if (
-          gitStatusGen.current !== reqGen ||
-          folderRef.current?.path !== targetPath
-        )
-          return;
-        setGitError(String(e));
-        setBranch("");
-        setAheadBehind({ ahead: 0, behind: 0 });
-        setChanges([]);
-        setRemoteInfo(null);
-      });
+    const runs = statusRuns.current;
+    if (runs.has(targetPath)) {
+      runs.set(targetPath, true);
+      return;
+    }
+    const run = async () => {
+      runs.set(targetPath, false);
+      const reqGen = ++gitStatusGen.current;
+      const current = () =>
+        gitStatusGen.current === reqGen &&
+        folderRef.current?.path === targetPath;
+      try {
+        const s = parseStatus(
+          await call<string>("git_status", { projectPath: targetPath }),
+        );
+        if (current()) {
+          setBranch(s.branch);
+          setAheadBehind({ ahead: s.ahead, behind: s.behind });
+          setChanges(s.changes);
+          setGitError("");
+          const info = await gitRemoteInfo(targetPath).catch(() => null);
+          if (current()) setRemoteInfo(info);
+        }
+      } catch (e) {
+        if (current()) {
+          setGitError(String(e));
+          setBranch("");
+          setAheadBehind({ ahead: 0, behind: 0 });
+          setChanges([]);
+          setRemoteInfo(null);
+        }
+      }
+      const again = runs.get(targetPath);
+      runs.delete(targetPath);
+      if (again && folderRef.current?.path === targetPath) void run();
+    };
+    void run();
   }, [folder]);
+  useEffect(() => setPublishNotice(null), [folder]);
+  // Every refresh (and folder change) reloads the status exactly once.
+  useEffect(loadStatus, [loadStatus, refresh]);
+  /** Whether agents may open pull requests in the project at `path`. */
+  const [autoPr, setAutoPr] = useState<{ path: string; on: boolean } | null>(
+    null,
+  );
   useEffect(() => {
-    setPublishNotice(null);
-    loadStatus();
+    const path = folder?.path;
+    if (!path || !desktop) return;
+    let current = true;
+    call<boolean>("auto_pr_get", { projectPath: path })
+      .then((on) => current && setAutoPr({ path, on }))
+      .catch(() => current && setAutoPr(null));
+    return () => {
+      current = false;
+    };
+  }, [folder?.path, refresh]);
+  useEffect(() => {
     if (!folder) return;
     // The file watcher does the real work; this is a slow fallback.
-    const timer = setInterval(() => {
-      loadStatus();
-      setRefresh((value) => value + 1);
-    }, 15000);
-    return () => clearInterval(timer);
-  }, [loadStatus]);
+    const poll = () => {
+      if (!document.hidden) setRefresh((value) => value + 1);
+    };
+    const timer = setInterval(poll, 15000);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+    };
+  }, [folder]);
+  /** Bring open diffs up to date in place, without selecting or reordering them. */
+  const reloadDiffs = useCallback(
+    (projectPath: string, touched: (path: string) => boolean) => {
+      for (const v of viewersRef.current) {
+        if (!v.diff || v.projectPath !== projectPath || !touched(v.path))
+          continue;
+        const reqId = (viewerReqGen.current.get(v.key) ?? 0) + 1;
+        viewerReqGen.current.set(v.key, reqId);
+        const update = (next: (item: Viewer) => Viewer) => {
+          if (viewerReqGen.current.get(v.key) !== reqId) return;
+          setViewers((items) =>
+            items.map((item) => (item.key === v.key ? next(item) : item)),
+          );
+        };
+        gitFileDiff(v.path, Boolean(v.staged), projectPath).then(
+          (fileDiff) =>
+            update((item) =>
+              !item.error &&
+              JSON.stringify(item.fileDiff) === JSON.stringify(fileDiff)
+                ? item
+                : { ...item, fileDiff, error: undefined },
+            ),
+          (e) =>
+            update((item) =>
+              item.fileDiff
+                ? item
+                : {
+                    ...item,
+                    error: String(e instanceof Error ? e.message : e),
+                  },
+            ),
+        );
+      }
+    },
+    [],
+  );
   useEffect(() => {
     if (!folder || !desktop) return;
     let disposed = false;
     let unlisten: (() => void) | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const watchProject = folder.path;
-    void onFsChanged(({ paths }) => {
+    const changedPaths = new Set<string>();
+    let gitChanged = false;
+    void onFsChanged(({ paths, git }) => {
+      if (git) gitChanged = true;
       if (paths.length) {
         const dirs = new Set<string>();
         for (const raw of paths) {
@@ -688,6 +958,7 @@ function App() {
         const touchedSet = new Set(
           paths.map((r) => r.replace(/^\.\//, "").replace(/\/+$/, "")),
         );
+        touchedSet.forEach((path) => changedPaths.add(path));
         for (const v of viewersRef.current) {
           if (
             !v.diff &&
@@ -704,6 +975,7 @@ function App() {
               .then((fresh) => {
                 if (viewerReqGen.current.get(v.key) !== reqId) return;
                 const freshSha = sha256Hex(fresh);
+                const text = toLf(fresh);
                 setViewers((items) =>
                   items.map((item) =>
                     item.key === v.key &&
@@ -711,7 +983,8 @@ function App() {
                     !item.dirty
                       ? {
                           ...item,
-                          text: fresh,
+                          text,
+                          disk: fresh,
                           baseSha256: freshSha,
                           error: undefined,
                         }
@@ -724,7 +997,15 @@ function App() {
         }
       }
       clearTimeout(timer);
-      timer = setTimeout(loadStatus, 120);
+      timer = setTimeout(() => {
+        loadStatus();
+        const touched = new Set(changedPaths);
+        // The index or HEAD moved: any diff may differ now.
+        const all = gitChanged;
+        changedPaths.clear();
+        gitChanged = false;
+        reloadDiffs(watchProject, (path) => all || touched.has(path));
+      }, 120);
     })
       .then((fn) => {
         if (disposed) fn();
@@ -736,10 +1017,7 @@ function App() {
       clearTimeout(timer);
       unlisten?.();
     };
-  }, [folder, loadStatus]);
-  useEffect(() => {
-    loadStatus();
-  }, [refresh]);
+  }, [folder, loadStatus, reloadDiffs]);
   const loadWindows = () =>
     void call<WindowInfo[]>("windows_list")
       .then((list) => setWindows(Array.isArray(list) ? list : []))
@@ -788,10 +1066,10 @@ function App() {
     try {
       void getCurrentWindow()
         .onCloseRequested(async (event) => {
-          const working = Object.entries(chatStatesRef.current).some(
-            ([id, state]) =>
-              (state === "working" || state === "waiting") &&
-              !tabsRef.current.find((t) => t.id === Number(id))?.terminal,
+          const working = runningWork(
+            tabsRef.current,
+            chatStatesRef.current,
+            sessionStatesRef.current,
           );
           const hasDirty = viewersRef.current.some((v) => v.dirty);
           if (
@@ -799,9 +1077,9 @@ function App() {
             !(await confirmRef.current(
               "Close window?",
               working && hasDirty
-                ? "An agent is still working and you have unsaved file edits. Close the window anyway?"
+                ? `${working.reason}, and you have unsaved file edits. Close the window anyway?`
                 : working
-                  ? "An agent is still working in this window. Stop it and close the window? Conversations stay in history."
+                  ? `${working.reason} in this window. Stop ${working.them} and close the window? Conversations stay in history.`
                   : "You have unsaved file edits in this window. Close without saving?",
               "Close window",
             ))
@@ -865,6 +1143,22 @@ function App() {
       report(String(e));
     }
   };
+  /** Drop everything kept per tab. Every way of closing a tab goes through here. */
+  const forgetTab = (id: number) => {
+    const without = <T,>(all: Record<number, T>) => {
+      if (!(id in all)) return all;
+      const next = { ...all };
+      delete next[id];
+      return next;
+    };
+    setWrites(without);
+    setTouched(without);
+    setSessionStates(without);
+    setChatStates(without);
+    chatHandles.current.delete(id);
+    pendingChat.current.delete(id);
+    chatCallbacks.current.delete(id);
+  };
   const openPath = async (path: string) => {
     setFolderMenu(false);
     try {
@@ -898,10 +1192,13 @@ function App() {
         gitStatusGen.current++;
         setFolder(f);
         setProjects([f]);
+        historyByProject.current.clear();
+        editorMemory.current.clear();
         setViewers([]);
         setActiveView(null);
         setAmendByProject({});
-        setMessage("");
+        commitDraft.current = "";
+        setCommitForm((n) => n + 1);
         setBranch("");
         setAheadBehind({ ahead: 0, behind: 0 });
         setChanges([]);
@@ -909,10 +1206,8 @@ function App() {
         setRemoteInfo(null);
         const firstTab = nextTab.current++;
         setActive(firstTab);
+        tabsRef.current.forEach((t) => forgetTab(t.id));
         setTabs([{ id: firstTab, kind: "Claude", projectPath: f.path }]);
-        setSessionStates({});
-        setChatStates({});
-        setTouched({});
         const firstTerm = nextTerminal.current++;
         setTerminals([firstTerm]);
         setTerminalProjects({ [firstTerm]: f.path });
@@ -958,7 +1253,11 @@ function App() {
       );
       setActive(saved?.active ?? targetTabs[0]?.id ?? 0);
       setActiveView(saved?.activeView ?? null);
-      setActiveTerminal(saved?.activeTerminal ?? targetTerms[0] ?? 0);
+      setActiveTerminal(
+        targetTerms.find((id) => id === saved?.activeTerminal) ??
+          targetTerms[0] ??
+          0,
+      );
       setAllFiles([]);
       setRefresh((v) => v + 1);
     } catch (e) {
@@ -1023,11 +1322,10 @@ function App() {
   /** Close one project tab in this window, confirming if an agent is mid-turn or buffers are dirty. */
   const closeProjectTab = async (path: string) => {
     const pTabs = tabsRef.current.filter((t) => t.projectPath === path);
-    const working = pTabs.some(
-      (t) =>
-        !t.terminal &&
-        (chatStatesRef.current[t.id] === "working" ||
-          chatStatesRef.current[t.id] === "waiting"),
+    const working = runningWork(
+      pTabs,
+      chatStatesRef.current,
+      sessionStatesRef.current,
     );
     const dirtyFiles = viewersRef.current.filter(
       (v) => v.projectPath === path && v.dirty,
@@ -1041,10 +1339,10 @@ function App() {
         dirtyFiles.length > 3 ? ` and ${dirtyFiles.length - 3} more` : "";
       const body =
         working && dirtyFiles.length > 0
-          ? `An agent is still working and you have unsaved edits in ${dirtySummary}${extraCount}. Stop the agent, discard unsaved edits, and close this project tab?`
+          ? `${working.reason}, and you have unsaved edits in ${dirtySummary}${extraCount}. Stop ${working.them}, discard unsaved edits, and close this project tab?`
           : dirtyFiles.length > 0
             ? `You have unsaved edits in ${dirtySummary}${extraCount}. Close this project tab without saving?`
-            : "An agent is still working in this project. Stop it and close the tab?";
+            : `${working?.reason} in this project. Stop ${working?.them} and close the tab?`;
       if (
         !(await confirm(
           "Close project tab?",
@@ -1062,7 +1360,13 @@ function App() {
       terminals.filter((id) => terminalProjects[id] === path),
     );
     setProjects(remaining);
+    tabsRef.current
+      .filter((t) => t.projectPath === path)
+      .forEach((t) => forgetTab(t.id));
     setTabs((list) => list.filter((t) => t.projectPath !== path));
+    historyByProject.current.delete(path);
+    for (const v of viewers)
+      if (v.projectPath === path) editorMemory.current.delete(v.key);
     setViewers((list) => list.filter((v) => v.projectPath !== path));
     setAmendByProject((m) => {
       const next = { ...m };
@@ -1125,6 +1429,9 @@ function App() {
           }));
         if (restored.length) {
           const restoredActive = (restored[saved.active] ?? restored[0]).id;
+          tabsRef.current
+            .filter((t) => opts.replace || t.projectPath === f.path)
+            .forEach((t) => forgetTab(t.id));
           if (opts.replace) {
             setTabs(restored);
           } else {
@@ -1155,7 +1462,12 @@ function App() {
       if (views.length) {
         const target = views[saved!.activeViewer];
         const targetKey = target
-          ? viewerKey(f.path, target.path, Boolean(target.diff), Boolean(target.staged))
+          ? viewerKey(
+              f.path,
+              target.path,
+              Boolean(target.diff),
+              Boolean(target.staged),
+            )
           : null;
         if (folderRef.current?.path === f.path) {
           setActiveView(targetKey);
@@ -1174,21 +1486,27 @@ function App() {
     restoredProjects.current.add(f.path);
   };
   const closeAgent = async (id: number) => {
-    const tab = tabs.find((t) => t.id === id);
-    const chatState = chatStates[id];
+    // Refs, not this render's values: shortcuts can fire before a re-render.
+    const tab = tabsRef.current.find((t) => t.id === id);
+    if (!tab) return;
+    const working =
+      !tab.terminal && runningWork([tab], chatStatesRef.current, {});
     if (
-      !tab?.terminal &&
-      (chatState === "working" || chatState === "waiting") &&
+      working &&
       !(await confirm(
-        `Close ${tab?.kind ?? "agent"} chat?`,
-        "The agent is still working. Stop it and close this tab? The conversation stays in history.",
+        `Close ${tab.kind} chat?`,
+        `${
+          isBackgroundState(chatStatesRef.current[id])
+            ? working.reason
+            : "The agent is still working"
+        }. Stop ${working.them} and close this tab? The conversation stays in history.`,
         "Close tab",
       ))
     )
       return;
     if (
-      tab?.terminal &&
-      tab?.started &&
+      tab.terminal &&
+      tab.started &&
       !(await confirm(
         "Close agent session?",
         `Stop this ${tab.kind} process and close its tab?`,
@@ -1197,22 +1515,13 @@ function App() {
     )
       return;
     setTabs((items) => items.filter((item) => item.id !== id));
-    setTouched((all) => {
-      const next = { ...all };
-      delete next[id];
-      return next;
-    });
-    setSessionStates((states) => {
-      const next = { ...states };
-      delete next[id];
-      return next;
-    });
-    setChatStates((states) => {
-      const next = { ...states };
-      delete next[id];
-      return next;
-    });
-    chatHandles.current.delete(id);
+    forgetTab(id);
+  };
+  const newTerminal = () => {
+    const id = nextTerminal.current++;
+    setTerminals((t) => [...t, id]);
+    if (folder) setTerminalProjects((m) => ({ ...m, [id]: folder.path }));
+    setActiveTerminal(id);
   };
   const closeTerminal = async (id: number) => {
     if (
@@ -1225,8 +1534,13 @@ function App() {
     )
       return;
     setTerminals((items) => items.filter((item) => item !== id));
-    if (activeTerminal === id)
-      setActiveTerminal(terminals.find((item) => item !== id) ?? 0);
+    setTerminalProjects((m) => {
+      const next = { ...m };
+      delete next[id];
+      return next;
+    });
+    const next = projectTerminals.find((item) => item !== id) ?? 0;
+    setActiveTerminal((current) => (current === id ? next : current));
   };
   const startAgent = () => {
     if (!folder) {
@@ -1237,9 +1551,19 @@ function App() {
       items.map((tab) => (tab.id === active ? { ...tab, started: true } : tab)),
     );
   };
+  const historyKey = viewer?.projectPath ?? folder?.path ?? "";
+  const definitionHistory = historyByProject.current.get(historyKey) ?? [];
+  const goToLocation = (target: DefinitionLocation) =>
+    void openFile(target.path, { ...target, projectPath: historyKey });
   const openFile = async (
     path: string,
-    opts?: { line?: number; projectPath?: string; forceReload?: boolean },
+    opts?: {
+      line?: number;
+      column?: number;
+      matchLength?: number;
+      projectPath?: string;
+      forceReload?: boolean;
+    },
   ) => {
     // Folders are expanded in the tree, never opened as files.
     if (!path || path.endsWith("/")) return;
@@ -1248,12 +1572,17 @@ function App() {
     const key = viewerKey(targetProject, path, false);
     const jump =
       opts?.line && opts.line > 0
-        ? { line: opts.line, seq: jumpSeq.current++ }
+        ? {
+            line: opts.line,
+            column: opts.column,
+            matchLength: opts.matchLength,
+            seq: jumpSeq.current++,
+          }
         : undefined;
 
     if (!opts?.forceReload) {
       const existing = viewersRef.current.find((v) => v.key === key);
-      if (existing?.dirty) {
+      if (existing?.dirty || (existing && jump && !existing.error)) {
         if (jump) {
           setViewers((items) =>
             items.map((item) =>
@@ -1301,7 +1630,8 @@ function App() {
         key,
         path,
         projectPath: targetProject,
-        text,
+        text: toLf(text),
+        disk: text,
         baseSha256: sha256Hex(text),
         diff: false,
         jumpTo: jump,
@@ -1442,6 +1772,19 @@ function App() {
       setPublishBusy(false);
     }
   };
+  const toggleAutoPr = async () => {
+    const path = folderRef.current?.path;
+    if (!path || autoPr?.path !== path) return;
+    try {
+      const on = await call<boolean>("auto_pr_set", {
+        projectPath: path,
+        on: !autoPr.on,
+      });
+      setAutoPr({ path, on });
+    } catch (e) {
+      report(String(e));
+    }
+  };
   const action = async (act: string, path?: string): Promise<boolean> => {
     if (busy) return false;
     if (act === "push" && remoteInfo && remoteInfo.remotes.length === 0) {
@@ -1454,11 +1797,11 @@ function App() {
       await call("git_action", {
         action: act,
         path,
-        message,
+        message: commitDraft.current,
         ...(targetProject ? { projectPath: targetProject } : {}),
       });
       if (act === "commit" || act === "amend") {
-        setMessage("");
+        commitDraft.current = "";
         if (targetProject) {
           setAmendByProject((m) => ({ ...m, [targetProject]: false }));
         }
@@ -1471,12 +1814,6 @@ function App() {
     } finally {
       setBusy(false);
     }
-  };
-  const canSubmitCommit =
-    (changes.length > 0 || amendCommit) && Boolean(message.trim()) && !busy;
-  const submitCommit = () => {
-    if (!canSubmitCommit) return;
-    void action(amendCommit ? "amend" : "commit");
   };
   const addTab = (kind: Tab["kind"], extra: Partial<Tab> = {}) => {
     const id = nextTab.current++;
@@ -1497,7 +1834,8 @@ function App() {
   };
   /** Tabs that show the native chat UI. */
   const isChatTab = (t: Tab) =>
-    !t.terminal && (t.kind === "Local" || Boolean((t.projectPath || folder) && desktop));
+    !t.terminal &&
+    (t.kind === "Local" || Boolean((t.projectPath || folder) && desktop));
   /** Route text to the active (or newest) chat tab in the target project, or a specific agent kind. */
   const toChat = (
     text: string,
@@ -1507,7 +1845,8 @@ function App() {
   ) => {
     const targetProject = targetProjectPath ?? folderRef.current?.path;
     const scopedTabs = tabs.filter(
-      (t) => !targetProject || !t.projectPath || t.projectPath === targetProject,
+      (t) =>
+        !targetProject || !t.projectPath || t.projectPath === targetProject,
     );
     const target = preferredKind
       ? (scopedTabs.find(
@@ -1549,6 +1888,69 @@ function App() {
       else handle.focus();
     }
   };
+  const stable = useStableCallbacks({ toChat, addTab, registerChat });
+  /** One set of ChatPanel callbacks per tab, so a memoised panel can skip renders. */
+  const callbacksFor = (id: number, kind: Tab["kind"]) => {
+    const known = chatCallbacks.current.get(id);
+    if (known) return known;
+    const isOpen = () => tabsRef.current.some((t) => t.id === id);
+    const updateTab = (change: (tab: Tab) => Tab) =>
+      setTabs((items) => items.map((t) => (t.id === id ? change(t) : t)));
+    const created: ChatCallbacks = {
+      onConversation: (conversation) =>
+        updateTab((t) =>
+          conversation
+            ? { ...t, conversation }
+            : {
+                ...t,
+                conversation: undefined,
+                resume: undefined,
+                title: undefined,
+              },
+        ),
+      onWrites: (data) => {
+        if (isOpen()) setWrites((prev) => ({ ...prev, [id]: data }));
+      },
+      onTouched: (paths) => {
+        if (isOpen())
+          setTouched((all) =>
+            (all[id] ?? []).join("\n") === paths.join("\n")
+              ? all
+              : { ...all, [id]: paths },
+          );
+      },
+      onHandoff: (target, prompt, mode) =>
+        stable.toChat(
+          prompt,
+          mode,
+          kindOf(target),
+          tabsRef.current.find((t) => t.id === id)?.projectPath,
+        ),
+      onOpenTerminal:
+        kind === "Local"
+          ? undefined
+          : () => void stable.addTab(kind, { terminal: true }),
+      onHistory: () => setHistory(true),
+      onOpenSettings: () => {
+        setSettingsTab("models");
+        setSettings(true);
+      },
+      onTitle: (title) =>
+        updateTab((t) => (t.title ? t : { ...t, title: title.slice(0, 24) })),
+      onState: (state) => {
+        if (isOpen())
+          setChatStates((states) =>
+            states[id] === state ? states : { ...states, [id]: state },
+          );
+      },
+      handleRef: (handle) => {
+        stable.registerChat(id, handle);
+        return () => stable.registerChat(id, null);
+      },
+    };
+    chatCallbacks.current.set(id, created);
+    return created;
+  };
   const reopenChat = (conversation: ConversationSummary) => {
     setHistory(false);
     const existing = tabs.find(
@@ -1564,34 +1966,47 @@ function App() {
       title: conversation.title.slice(0, 24) || "Chat",
     });
   };
+  const openSearch = (initial?: string) => {
+    setFocusMode(false);
+    setQuick(false);
+    if (initial !== undefined) setSearchQuery(initial);
+    setLayout((l) => ({ ...l, files: true }));
+    setSearchFocus((n) => n + 1);
+  };
   const openQuick = async () => {
-    setQuick(true);
-    setQuery("");
     if (!folder) {
-      setQuick(false);
       void openFolder();
       return;
     }
     setAllFiles([]);
+    setQuick(true);
     try {
       setAllFiles(await folderFiles(folder.path));
     } catch (e) {
       report(String(e));
     }
   };
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
+  const { onShortcut } = useStableCallbacks({
+    onShortcut: (e: KeyboardEvent) => {
+      if (e.defaultPrevented) return;
+      if (hasModifier(e) && e.shiftKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        setFocusMode((v) => !v);
+        return;
+      }
       if (e.key === "Escape") {
-        if (e.defaultPrevented) return;
+        if (focusMode && !settings && !quick && !palette && !menu) {
+          setFocusMode(false);
+          return;
+        }
         const inEditor =
           e.target instanceof Element &&
           Boolean(e.target.closest(".cm-editor"));
-        if (viewer && !inEditor) closeViewer(viewer.key);
+        if (viewer && !inEditor && !quick) closeViewer(viewer.key);
         setQuick(false);
         setSettings(false);
         setHistory(false);
         setMenu(false);
-        setSearchOpen(false);
         setActivityOpen(false);
         if (!publishBusy) setPublishModal(false);
       }
@@ -1603,7 +2018,7 @@ function App() {
       }
       if (key === "f" && e.shiftKey) {
         e.preventDefault();
-        if (folder) setSearchOpen(true);
+        if (folder) openSearch();
         return;
       }
       if (key === "a" && e.shiftKey) {
@@ -1647,16 +2062,18 @@ function App() {
         }
       }
       if (/^[1-9]$/.test(e.key)) {
-        const tab = tabs[Number(e.key) - 1];
+        const tab = projectTabs[Number(e.key) - 1];
         if (tab) {
           setActive(tab.id);
           setActiveView(null);
         }
       }
-    };
-    window.addEventListener("keydown", handler);
-    return () => window.removeEventListener("keydown", handler);
-  }, [tabs, active, folder, activeView, viewers, publishBusy]);
+    },
+  });
+  useEffect(() => {
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
+  }, [onShortcut]);
   const drag = (
     e: React.PointerEvent,
     which: "leftWidth" | "rightWidth" | "terminalHeight",
@@ -1699,6 +2116,64 @@ function App() {
     );
     return () => clearTimeout(timer);
   }, [folder, tabs, active, viewers, activeView, buildSavedWorkspace]);
+  // For the diff on screen; stable, so DiffView only renders when its data changes.
+  const diffActions = useStableCallbacks({
+    onStage: () => {
+      if (!viewer) return;
+      const { key, path, projectPath } = viewer;
+      const staged = Boolean(viewer.staged);
+      void action(staged ? "unstage" : "stage", path).then((ok) => {
+        if (!ok) return;
+        closeViewer(key);
+        void openDiff(path, !staged, projectPath);
+      });
+    },
+    onStageHunk: (hunkIndex: number) => {
+      const shown = viewer?.fileDiff?.hunks[hunkIndex];
+      if (!viewer || !shown) return;
+      const { path, projectPath } = viewer;
+      const staged = Boolean(viewer.staged);
+      setBusy(true);
+      void (async () => {
+        // The backend only takes an index into the diff as it is right now.
+        const fresh = await gitFileDiff(path, staged, projectPath);
+        const index = findHunk(shown, fresh.hunks);
+        if (index >= 0) {
+          await gitStageHunk(path, index, staged, projectPath);
+          setRefresh((v) => v + 1);
+        } else
+          report(
+            `"${path}" changed since this diff was loaded, so nothing was ${staged ? "unstaged" : "staged"}. The diff is up to date now: check the hunk and try again.`,
+          );
+        await openDiff(path, staged, projectPath);
+      })()
+        .catch((e) => report(String(e)))
+        .finally(() => setBusy(false));
+    },
+    onReview: (text: string) => {
+      if (viewer)
+        toChat(
+          `Please review this diff for \`${viewer.path}\`. Point out bugs, risky changes and anything unclear.\n\n\`\`\`diff\n${text}\n\`\`\``,
+          "send",
+          undefined,
+          viewer.projectPath,
+        );
+    },
+    onRefresh: () => {
+      if (viewer)
+        void openDiff(viewer.path, Boolean(viewer.staged), viewer.projectPath);
+    },
+    onEditor: () => {
+      if (viewer)
+        void call("open_in_editor", {
+          path: viewer.path,
+          ...(viewer.projectPath ? { projectPath: viewer.projectPath } : {}),
+        }).catch((e) => report(String(e)));
+    },
+    onClose: () => {
+      if (viewer) closeViewer(viewer.key);
+    },
+  });
   /** "Claude 2", or the conversation title. */
   const tabLabel = (tab: Tab) =>
     tab.title ??
@@ -1715,14 +2190,37 @@ function App() {
   const filesPanel = (
     <section className="panel files-panel">
       <div className="panel-heading">
-        <span>FILES</span>
-        <div>
+        <div role="tablist" aria-label="Project explorer">
           <button
-            title="Refresh files"
-            onClick={() => setRefresh((v) => v + 1)}
+            role="tab"
+            aria-label="Files"
+            aria-selected={!searchingFiles}
+            onClick={() => setSearchFocus(0)}
           >
-            <RefreshCw size={13} />
+            FILES
           </button>
+          {folder && (
+            <button
+              role="tab"
+              aria-label="Search"
+              aria-selected={searchingFiles}
+              title={`Search in files (${searchShortcut})`}
+              onClick={() => openSearch()}
+            >
+              <Search size={12} />
+              SEARCH
+            </button>
+          )}
+        </div>
+        <div>
+          {!searchingFiles && (
+            <button
+              title="Refresh files"
+              onClick={() => setRefresh((v) => v + 1)}
+            >
+              <RefreshCw size={13} />
+            </button>
+          )}
           <button
             title="Hide Files"
             onClick={() => setLayout((l) => ({ ...l, files: false }))}
@@ -1731,39 +2229,56 @@ function App() {
           </button>
         </div>
       </div>
-      {folder ? (
-        <>
-          <div className="folder-label">
-            <ChevronDown size={13} />
-            <FolderOpen size={14} />
-            {folder.name}
-            <span className="muted">/</span>
-          </div>
-          <div className="tree">
-            <FileTree
-              key={folder.path}
-              projectPath={folder.path}
-              refresh={refresh}
-              fsChange={fsChange}
-              touchedBy={touchedBy}
-              onOpen={openFile}
-              onMention={(path) => toChat(`@${path}`, "insert")}
-              onError={report}
-            />
-          </div>
-          <button className="quick-open" onClick={() => void openQuick()}>
-            <Files size={13} /> Quick open <kbd>⌘ P</kbd>
-          </button>
-        </>
-      ) : (
-        <div className="panel-empty">
-          <FolderOpen size={24} />
-          <p>Your project lives here.</p>
-          <button className="secondary" onClick={() => void openFolder()}>
-            Open a folder
-          </button>
-        </div>
+      {folder && (
+        <SearchPanel
+          key={folder.path}
+          query={searchQuery}
+          setQuery={setSearchQuery}
+          focus={searchFocus}
+          projectPath={folder.path}
+          onClose={() => setSearchFocus(0)}
+          onOpenFile={(p, line, proj, column, matchLength) =>
+            void openFile(p, { line, column, matchLength, projectPath: proj })
+          }
+          onAskAi={(prompt, proj) => toChat(prompt, "insert", undefined, proj)}
+        />
       )}
+      <div className="file-browser" hidden={searchingFiles}>
+        {" "}
+        {folder ? (
+          <>
+            <div className="folder-label">
+              <ChevronDown size={13} />
+              <FolderOpen size={14} />
+              {folder.name}
+              <span className="muted">/</span>
+            </div>
+            <div className="tree">
+              <FileTree
+                key={folder.path}
+                projectPath={folder.path}
+                refresh={refresh}
+                fsChange={fsChange}
+                touchedBy={touchedBy}
+                onOpen={openFile}
+                onMention={(path) => toChat(`@${path}`, "insert")}
+                onError={report}
+              />
+            </div>
+            <button className="quick-open" onClick={() => void openQuick()}>
+              <Files size={13} /> Quick open <kbd>{shortcut("⌘ P")}</kbd>
+            </button>
+          </>
+        ) : (
+          <div className="panel-empty">
+            <FolderOpen size={24} />
+            <p>Your project lives here.</p>
+            <button className="secondary" onClick={() => void openFolder()}>
+              Open a folder
+            </button>
+          </div>
+        )}
+      </div>
     </section>
   );
   const openBranchMenu = async () => {
@@ -1837,7 +2352,7 @@ function App() {
     items.map((c) => (
       <div className="change-row" key={c.path}>
         <button onClick={() => void openDiff(c.path, isStaged)}>
-          <File size={13} />
+          <FileIcon path={c.path} size={13} />
           <span title={c.path}>{c.path}</span>
           {(() => {
             const agents = touchedBy(c.path);
@@ -2175,52 +2690,16 @@ function App() {
             </button>
           </div>
         </div>
-        <textarea
-          id="commit"
-          placeholder="What changed?"
-          value={message}
-          onChange={(e) => setMessage(e.target.value)}
-          onKeyDown={(e) => {
-            if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-              e.preventDefault();
-              submitCommit();
-            }
-          }}
+        <CommitForm
+          key={commitForm}
+          draft={commitDraft}
+          changes={changes.length}
+          staged={staged.length}
+          amend={amendCommit}
+          busy={busy}
+          onAmend={setAmendCommit}
+          onCommit={() => action(amendCommit ? "amend" : "commit")}
         />
-        <label className="amend-check">
-          <input
-            type="checkbox"
-            checked={amendCommit}
-            onChange={(e) => setAmendCommit(e.target.checked)}
-          />
-          <span>Amend last commit</span>
-        </label>
-        <button
-          className="commit"
-          disabled={!canSubmitCommit}
-          title={
-            !changes.length && !amendCommit
-              ? "No changes to commit"
-              : !message.trim()
-                ? "Write a commit message first"
-                : amendCommit
-                  ? "Amend the last commit with this message and staged changes"
-                  : staged.length
-                    ? "Commit the staged changes"
-                    : "Nothing is staged: stage and commit every change"
-          }
-          onClick={submitCommit}
-        >
-          <GitCommitHorizontal size={15} />
-          {busy
-            ? "Working…"
-            : amendCommit
-              ? "Amend commit"
-              : staged.length || !changes.length
-                ? "Commit changes"
-                : "Commit all changes"}
-          <kbd>⌘ ↵</kbd>
-        </button>
         {branch && remoteInfo && remoteInfo.remotes.length === 0 ? (
           <div className="sync-actions">
             <button
@@ -2258,12 +2737,32 @@ function App() {
             </button>
           </div>
         )}
+        {branch && autoPr?.path === folder?.path && (
+          <button
+            type="button"
+            role="switch"
+            className="auto-pr"
+            aria-checked={autoPr?.on ?? false}
+            title={
+              autoPr?.on
+                ? "Agents open a pull request when they finish substantial work in this project. Click to turn off."
+                : "Agents leave their work uncommitted in this project. Click to let them open pull requests."
+            }
+            onClick={() => void toggleAutoPr()}
+          >
+            <GitPullRequest size={13} />
+            Open PRs automatically
+            <span className="auto-pr-state">{autoPr?.on ? "On" : "Off"}</span>
+          </button>
+        )}
       </div>
     </section>
   );
   const sidebar = (side: "left" | "right") => {
     const panels = [
-      layout.files && layout.fileSide === side ? filesPanel : null,
+      layout.files && (searchingFiles ? "left" : layout.fileSide) === side
+        ? filesPanel
+        : null,
       layout.changes && layout.changeSide === side ? changesPanel : null,
     ].filter(Boolean);
     return panels.length ? (
@@ -2292,7 +2791,7 @@ function App() {
   const rail = (side: "left" | "right") => {
     const hidden = [
       !layout.files &&
-        layout.fileSide === side && {
+        (searchingFiles ? "left" : layout.fileSide) === side && {
           key: "files" as const,
           label: "Files",
           icon: <Files size={14} />,
@@ -2400,9 +2899,7 @@ function App() {
                 <button role="menuitem" onClick={() => void newWindow()}>
                   <Plus size={13} />
                   New window
-                  <span className="recent-path">
-                    {isMac ? "⌘⇧N" : "Ctrl+Shift+N"}
-                  </span>
+                  <span className="recent-path">{shortcut("⌘⇧N")}</span>
                 </button>
                 <button
                   role="menuitem"
@@ -2419,7 +2916,7 @@ function App() {
                   <>
                     <div className="dropdown-sep" />
                     <div className="dropdown-label">
-                      RECENT · {isMac ? "⌘" : "Ctrl"}-click for a new window
+                      RECENT · {shortcut("⌘")}-click for a new window
                     </div>
                     {recents
                       .filter((r) => r.path !== folder?.path)
@@ -2453,13 +2950,11 @@ function App() {
           >
             {projects.map((p) => {
               const isCurrent = p.path === folder?.path;
-              const isWorking = tabs.some(
-                (t) =>
-                  t.projectPath === p.path &&
-                  !t.terminal &&
-                  (chatStates[t.id] === "working" ||
-                    chatStates[t.id] === "waiting"),
-              );
+              const states = tabs
+                .filter((t) => t.projectPath === p.path && !t.terminal)
+                .map((t) => chatStates[t.id]);
+              const isWorking = states.some(isWorkingState);
+              const isBackground = !isWorking && states.some(isBackgroundState);
               return (
                 <div
                   key={p.path}
@@ -2471,7 +2966,11 @@ function App() {
                     title={p.path}
                     onClick={() => void switchProjectTab(p)}
                   >
-                    {isWorking && <span className="project-working-dot" />}
+                    {(isWorking || isBackground) && (
+                      <span
+                        className={`project-working-dot ${isBackground ? "state-background" : ""}`}
+                      />
+                    )}
                     <span>{p.name}</span>
                   </button>
                   {projects.length > 1 && (
@@ -2544,13 +3043,20 @@ function App() {
           </div>
           <button
             className="palette-trigger"
-            title="Command palette (⌘K)"
+            title={`Command palette (${shortcut("⌘K")})`}
             onClick={() => setPalette(true)}
           >
-            Commands <kbd>⌘ K</kbd>
+            Commands <kbd>{shortcut("⌘ K")}</kbd>
           </button>
           <span className="local-dot" />
           Local workspace
+          <button
+            title={`Focus mode (${shortcut("⌘⇧M")})`}
+            aria-pressed={focusMode}
+            onClick={() => setFocusMode((v) => !v)}
+          >
+            {focusMode ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
+          </button>
           <button
             title="Layout settings"
             onClick={() => setSettings((s) => !s)}
@@ -2559,11 +3065,11 @@ function App() {
           </button>
         </div>
       </header>
-      <div className="workspace">
+      <div className={focusMode ? "workspace focus-mode" : "workspace"}>
         {rail("left")}
         {sidebar("left")}
         <main className="center">
-          <div className="agent-tabs">
+          <div className="agent-tabs" ref={tabStrip}>
             {projectTabs.map((tab) => (
               <div
                 className={`agent-tab ${active === tab.id && !viewer ? "selected" : ""}`}
@@ -2608,7 +3114,11 @@ function App() {
                   title={item.path}
                   onClick={() => setActiveView(item.key)}
                 >
-                  {item.diff ? <GitBranch size={12} /> : <File size={12} />}
+                  {item.diff ? (
+                    <GitBranch size={12} />
+                  ) : (
+                    <FileIcon path={item.path} size={12} />
+                  )}
                   <span>
                     {item.path.split("/").pop()}
                     {item.diff ? " · diff" : ""}
@@ -2643,7 +3153,7 @@ function App() {
                   </button>
                   <button onClick={() => addTab("Local")}>
                     <span className="agent-dot local" />
-                    New Local<kbd>⌘ N</kbd>
+                    New Local<kbd>{shortcut("⌘ N")}</kbd>
                   </button>
                   <div className="dropdown-sep" />
                   <button onClick={() => addTab("Claude", { terminal: true })}>
@@ -2743,63 +3253,11 @@ function App() {
                   <ChatPanel
                     agent={agentOf(tab.kind)}
                     tabTitle={tabLabel(tab)}
-                    onConversation={(id) =>
-                      setTabs((items) =>
-                        items.map((t) =>
-                          t.id !== tab.id
-                            ? t
-                            : id
-                              ? { ...t, conversation: id }
-                              : {
-                                  ...t,
-                                  conversation: undefined,
-                                  resume: undefined,
-                                  title: undefined,
-                                },
-                        ),
-                      )
-                    }
-                    onTouched={(paths) =>
-                      setTouched((all) =>
-                        (all[tab.id] ?? []).join("\n") === paths.join("\n")
-                          ? all
-                          : { ...all, [tab.id]: paths },
-                      )
-                    }
-                    onOpenTerminal={
-                      tab.kind === "Local"
-                        ? undefined
-                        : () => addTab(tab.kind, { terminal: true })
-                    }
                     visible={tabVisible}
                     folder={tabFolder}
                     resume={tab.resume}
                     onError={report}
-                    onHistory={() => setHistory(true)}
-                    onOpenSettings={() => {
-                      setSettingsTab("models");
-                      setSettings(true);
-                    }}
-                    onTitle={(title) =>
-                      setTabs((items) =>
-                        items.map((t) =>
-                          t.id === tab.id && !t.title
-                            ? { ...t, title: title.slice(0, 24) }
-                            : t,
-                        ),
-                      )
-                    }
-                    onState={(state) =>
-                      setChatStates((states) =>
-                        states[tab.id] === state
-                          ? states
-                          : { ...states, [tab.id]: state },
-                      )
-                    }
-                    handleRef={(h) => {
-                      registerChat(tab.id, h);
-                      return () => registerChat(tab.id, null);
-                    }}
+                    {...callbacksFor(tab.id, tab.kind)}
                   />
                 </div>
               );
@@ -2813,58 +3271,57 @@ function App() {
                 diff={viewer.fileDiff}
                 error={viewer.error}
                 busy={busy}
-                onStage={() => {
-                  const path = viewer.path;
-                  const staged = Boolean(viewer.staged);
-                  const proj = viewer.projectPath;
-                  void action(staged ? "unstage" : "stage", path).then((ok) => {
-                    if (!ok) return;
-                    closeViewer(viewer.key);
-                    void openDiff(path, !staged, proj);
-                  });
-                }}
-                onStageHunk={(hunkIndex) => {
-                  const path = viewer.path;
-                  const staged = Boolean(viewer.staged);
-                  const proj = viewer.projectPath;
-                  setBusy(true);
-                  void gitStageHunk(path, hunkIndex, staged, proj)
-                    .then(() => {
-                      setRefresh((v) => v + 1);
-                      return openDiff(path, staged, proj);
-                    })
-                    .catch((e) => report(String(e)))
-                    .finally(() => setBusy(false));
-                }}
-                onReview={(text) =>
-                  toChat(
-                    `Please review this diff for \`${viewer.path}\`. Point out bugs, risky changes and anything unclear.\n\n\`\`\`diff\n${text}\n\`\`\``,
-                    "send",
-                    undefined,
-                    viewer.projectPath,
-                  )
-                }
-                onRefresh={() =>
-                  void openDiff(
-                    viewer.path,
-                    Boolean(viewer.staged),
-                    viewer.projectPath,
-                  )
-                }
-                onEditor={() =>
-                  void call("open_in_editor", {
-                    path: viewer.path,
-                    ...(viewer.projectPath
-                      ? { projectPath: viewer.projectPath }
-                      : {}),
-                  }).catch((e) => report(String(e)))
-                }
-                onClose={() => closeViewer(viewer.key)}
+                {...diffActions}
               />
             ) : viewer ? (
               <CodeEditor
                 key={viewer.key}
                 path={viewer.path}
+                projectPath={viewer.projectPath}
+                memory={editorMemory.current}
+                memoryKey={viewer.key}
+                navigation={{
+                  drafts: () =>
+                    new Map(
+                      projectViewers
+                        .filter((v) => !v.diff && !v.error && v.dirty)
+                        .map((v) => [v.path, v.draft ?? v.text]),
+                    ),
+                  jump: (origin, target) => {
+                    if (
+                      origin.path !== target.path ||
+                      origin.line !== target.line ||
+                      origin.column !== target.column
+                    ) {
+                      historyByProject.current.set(historyKey, [
+                        ...definitionHistory.slice(-99),
+                        origin,
+                      ]);
+                    }
+                    goToLocation(target);
+                  },
+                  back: definitionHistory.length
+                    ? () => {
+                        const prev = definitionHistory.at(-1)!;
+                        historyByProject.current.set(
+                          historyKey,
+                          definitionHistory.slice(0, -1),
+                        );
+                        goToLocation(prev);
+                      }
+                    : undefined,
+                }}
+                gitVersion={refresh}
+                newFile={changes.some(
+                  (c) => c.path === viewer.path && (c.x === "?" || c.x === "A"),
+                )}
+                agents={touchedBy(viewer.path).map(tabLabel)}
+                snippets={touchedBy(viewer.path).flatMap(
+                  (t) => writes[t.id]?.[viewer.path] ?? [],
+                )}
+                onOpen={(path) =>
+                  void openFile(path, { projectPath: viewer.projectPath })
+                }
                 text={viewer.draft ?? viewer.text}
                 error={viewer.error}
                 dirty={Boolean(viewer.dirty)}
@@ -2883,8 +3340,9 @@ function App() {
                   const targetPath = viewer.path;
                   const targetProject = viewer.projectPath;
                   const baseSha = viewer.baseSha256;
+                  const disk = withEndings(content, viewer.disk ?? "");
                   const commitSuccess = () => {
-                    const nextSha = sha256Hex(content);
+                    const nextSha = sha256Hex(disk);
                     setViewers((items) =>
                       items.map((item) => {
                         if (item.key !== targetKey) return item;
@@ -2893,6 +3351,7 @@ function App() {
                         return {
                           ...item,
                           text: content,
+                          disk,
                           baseSha256: nextSha,
                           draft: stillMatches ? undefined : item.draft,
                           dirty: !stillMatches,
@@ -2904,7 +3363,7 @@ function App() {
                   try {
                     await call("write_file", {
                       path: targetPath,
-                      content,
+                      content: disk,
                       ...(targetProject ? { projectPath: targetProject } : {}),
                       ...(baseSha !== undefined
                         ? { expectedSha256: baseSha }
@@ -2924,7 +3383,7 @@ function App() {
                       try {
                         await call("write_file", {
                           path: targetPath,
-                          content,
+                          content: disk,
                           ...(targetProject
                             ? { projectPath: targetProject }
                             : {}),
@@ -2943,10 +3402,19 @@ function App() {
                 onAskAi={(prompt) =>
                   toChat(prompt, "insert", undefined, viewer.projectPath)
                 }
-                onRefresh={() => {
+                onRefresh={async () => {
                   const targetKey = viewer.key;
                   const targetPath = viewer.path;
                   const targetProject = viewer.projectPath;
+                  if (
+                    viewer.dirty &&
+                    !(await confirm(
+                      "Discard unsaved edits?",
+                      `"${targetPath}" has unsaved edits. Reload it from disk and lose them?`,
+                      "Discard & reload",
+                    ))
+                  )
+                    return;
                   setViewers((items) =>
                     items.map((item) =>
                       item.key === targetKey
@@ -3133,7 +3601,7 @@ function App() {
                       key={id}
                     >
                       <button onClick={() => setActiveTerminal(id)}>
-                        zsh {i + 1}
+                        {isMac ? "zsh" : "Shell"} {i + 1}
                       </button>
                       <button
                         title="Close terminal"
@@ -3143,19 +3611,7 @@ function App() {
                       </button>
                     </div>
                   ))}
-                  <button
-                    title="New terminal"
-                    onClick={() => {
-                      const id = nextTerminal.current++;
-                      setTerminals((t) => [...t, id]);
-                      if (folder)
-                        setTerminalProjects((m) => ({
-                          ...m,
-                          [id]: folder.path,
-                        }));
-                      setActiveTerminal(id);
-                    }}
-                  >
+                  <button title="New terminal" onClick={newTerminal}>
                     <Plus size={14} />
                   </button>
                   <button
@@ -3171,24 +3627,22 @@ function App() {
                 <div className="terminal-body">
                   {projectTerminals.length === 0 ? (
                     <div className="terminal-placeholder">
-                      <button
-                        className="secondary"
-                        onClick={() => {
-                          const id = nextTerminal.current++;
-                          setTerminals((t) => [...t, id]);
-                          if (folder)
-                            setTerminalProjects((m) => ({
-                              ...m,
-                              [id]: folder.path,
-                            }));
-                          setActiveTerminal(id);
-                        }}
-                      >
+                      <button className="secondary" onClick={newTerminal}>
                         New terminal
                       </button>
                       <span>No terminal sessions open.</span>
                     </div>
-                  ) : folder && desktop ? (
+                  ) : (
+                    !(folder && desktop) && (
+                      <div className="terminal-placeholder">
+                        <span>~</span> Open a local folder to start your shell.
+                        <span className="block-cursor" />
+                      </div>
+                    )
+                  )}
+                  {/* All projects' terminals stay mounted: unmounting one kills its shell. */}
+                  {folder &&
+                    desktop &&
                     terminals.map((id) => {
                       const termPath = terminalProjects[id] ?? folder.path;
                       const termVisible =
@@ -3213,13 +3667,7 @@ function App() {
                           />
                         </div>
                       );
-                    })
-                  ) : (
-                    <div className="terminal-placeholder">
-                      <span>~</span> Open a local folder to start your shell.
-                      <span className="block-cursor" />
-                    </div>
-                  )}
+                    })}
                 </div>
               </section>
             </div>
@@ -3233,7 +3681,7 @@ function App() {
               <TerminalSquare size={12} />
               TERMINAL
               <ChevronUp size={13} />
-              <span className="terminal-bar-hint">⌘ J</span>
+              <span className="terminal-bar-hint">{shortcut("⌘ J")}</span>
             </button>
           )}
         </main>
@@ -3266,11 +3714,15 @@ function App() {
           )}
           <RuntimeFooter onError={report} />
           {(() => {
-            const workingCount = Object.values(chatStates).filter(
-              (s) => s === "working" || s === "waiting",
+            const chats = tabs.filter((tab) => !tab.terminal);
+            const workingCount = chats.filter((tab) =>
+              isWorkingState(chatStates[tab.id]),
+            ).length;
+            const backgroundCount = chats.filter((tab) =>
+              isBackgroundState(chatStates[tab.id]),
             ).length;
             const totalOpen =
-              tabs.filter((tab) => !tab.terminal).length +
+              chats.length +
               Object.values(sessionStates).filter(
                 (status) => status === "running",
               ).length;
@@ -3278,16 +3730,21 @@ function App() {
               <button
                 type="button"
                 className="footer-agents"
-                title="View all active agents across projects (⌘⇧A)"
+                title={`View all active agents across projects (${shortcut("⌘⇧A")})`}
                 onClick={() => setActivityOpen((v) => !v)}
               >
                 <span
-                  className={`local-dot ${workingCount > 0 ? "working" : ""}`}
+                  className={`local-dot ${workingCount > 0 ? "working" : backgroundCount > 0 ? "state-background" : ""}`}
                 />
                 {workingCount > 0 && (
                   <strong className="working-count">
                     {workingCount} working ·{" "}
                   </strong>
+                )}
+                {backgroundCount > 0 && (
+                  <span className="background-count">
+                    {backgroundCount} in background ·{" "}
+                  </span>
                 )}
                 {totalOpen} agent sessions open
               </button>
@@ -3320,16 +3777,6 @@ function App() {
         </div>
       </footer>
       {dialog}
-      {searchOpen && folder && (
-        <SearchModal
-          projectPath={folder.path}
-          onClose={() => setSearchOpen(false)}
-          onOpenFile={(p, line, proj) =>
-            void openFile(p, { line, projectPath: proj })
-          }
-          onAskAi={(prompt, proj) => toChat(prompt, "insert", undefined, proj)}
-        />
-      )}
       {activityOpen && (
         <div className="modal-backdrop" onClick={() => setActivityOpen(false)}>
           <section
@@ -3372,7 +3819,7 @@ function App() {
                     }}
                   >
                     <span
-                      className={`agent-dot ${agentOf(t.kind)} ${st === "working" || st === "waiting" ? `state-${st}` : ""}`}
+                      className={`agent-dot ${agentOf(t.kind)} ${isWorkingState(st) || isBackgroundState(st) ? `state-${st}` : ""}`}
                     />
                     <span className="activity-info">
                       <b>{tabLabel(t)}</b>
@@ -3503,7 +3950,7 @@ function App() {
                 id: "new-local",
                 category: "Agent",
                 label: "New Local agent tab",
-                shortcut: "⌘ N",
+                shortcut: shortcut("⌘ N"),
                 run: () => addTab("Local"),
               },
               {
@@ -3534,23 +3981,23 @@ function App() {
                 id: "search-files",
                 category: "Editor",
                 label: "Search in files…",
-                shortcut: "⌘ ⇧ F",
+                shortcut: searchShortcut,
                 run: () => {
-                  if (folder) setSearchOpen(true);
+                  if (folder) openSearch();
                 },
               },
               {
                 id: "agent-overview",
                 category: "Agent",
                 label: "Agent activity overview",
-                shortcut: "⌘ ⇧ A",
+                shortcut: shortcut("⌘ ⇧ A"),
                 run: () => setActivityOpen(true),
               },
               {
                 id: "quick-open",
                 category: "Editor",
                 label: "Quick open file…",
-                shortcut: "⌘ P",
+                shortcut: shortcut("⌘ P"),
                 run: () => void openQuick(),
               },
               {
@@ -3581,7 +4028,7 @@ function App() {
                 id: "new-window",
                 category: "Workspace",
                 label: "New window",
-                shortcut: "⌘ ⇧ N",
+                shortcut: shortcut("⌘ ⇧ N"),
                 run: () => void newWindow(),
               },
               {
@@ -3660,21 +4107,21 @@ function App() {
                 id: "toggle-files",
                 category: "View",
                 label: "Toggle Files panel",
-                shortcut: "⌘ B",
+                shortcut: shortcut("⌘ B"),
                 run: () => setLayout((l) => ({ ...l, files: !l.files })),
               },
               {
                 id: "toggle-changes",
                 category: "View",
                 label: "Toggle Changes panel",
-                shortcut: "⌘ ⇧ B",
+                shortcut: shortcut("⌘ ⇧ B"),
                 run: () => setLayout((l) => ({ ...l, changes: !l.changes })),
               },
               {
                 id: "toggle-terminal",
                 category: "View",
                 label: "Toggle Terminal panel",
-                shortcut: "⌘ J",
+                shortcut: shortcut("⌘ J"),
                 run: () => setLayout((l) => ({ ...l, terminal: !l.terminal })),
               },
               ...THEMES.map((t): PaletteAction => ({
@@ -3786,7 +4233,7 @@ function App() {
                     />
                     Terminal
                   </label>
-                  <kbd>⌘ J</kbd>
+                  <kbd>{shortcut("⌘ J")}</kbd>
                 </div>
                 <div className="theme-note">
                   Dark theme · System WebView · Rust core
@@ -4076,34 +4523,13 @@ function App() {
         </div>
       )}
       {quick && (
-        <div className="modal-backdrop" onClick={() => setQuick(false)}>
-          <section
-            className="modal quick-modal"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <input
-              autoFocus
-              placeholder="Find a file…"
-              aria-label="Find a file"
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-            />
-            <div>
-              {allFiles
-                .filter((f) =>
-                  f.path.toLowerCase().includes(query.toLowerCase()),
-                )
-                .slice(0, 80)
-                .map((f) => (
-                  <button key={f.path} onClick={() => void openFile(f.path)}>
-                    <File size={14} />
-                    {f.path}
-                  </button>
-                ))}
-              {!folder && <p>Open a folder first.</p>}
-            </div>
-          </section>
-        </div>
+        <QuickOpen
+          files={allFiles}
+          searchShortcut={searchShortcut}
+          onOpen={(path) => void openFile(path)}
+          onSearch={openSearch}
+          onClose={() => setQuick(false)}
+        />
       )}
     </div>
   );

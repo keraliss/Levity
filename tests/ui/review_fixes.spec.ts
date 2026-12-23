@@ -202,6 +202,7 @@ test("runtime listener survives mounting a second subscriber before listener res
     };
   });
   await page.goto("/");
+  await expect(page.locator(".folder-label")).toContainText("sample");
 
   // Open a Local chat tab so both RuntimeFooter and ChatPanel subscribe to useRuntime() concurrently.
   await page.keyboard.press("Meta+n");
@@ -239,10 +240,11 @@ test("search disables stale actions, jumps to match line, and routes Ask AI to c
     };
   });
   await page.goto("/");
+  await expect(page.locator(".folder-label")).toContainText("sample");
 
-  // Open search modal and run first query.
+  // Open search sidebar and run first query.
   await page.keyboard.press("Meta+Shift+f");
-  const modal = page.getByRole("dialog", { name: "Search in files" });
+  const modal = page.getByRole("region", { name: "Search in files" });
   const input = modal.locator("input");
   await input.fill("first");
   const askBtn = modal.getByRole("button", { name: /Ask AI/ });
@@ -282,7 +284,7 @@ test("search disables stale actions, jumps to match line, and routes Ask AI to c
 
   // Search in project B and click Ask AI -> must create/use a chat in project B, NOT jump to project A.
   await page.keyboard.press("Meta+Shift+f");
-  const modalB = page.getByRole("dialog", { name: "Search in files" });
+  const modalB = page.getByRole("region", { name: "Search in files" });
   await modalB.locator("input").fill("first");
   const askBtnB = modalB.getByRole("button", { name: /Ask AI/ });
   await expect(askBtnB).toBeEnabled();

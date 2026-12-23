@@ -68,12 +68,18 @@ pub struct Settings {
     pub context_length: u32,
     pub system_prompt: String,
     pub claude_permission_mode: String,
+    /// Default model for new Claude Code tabs; `""` = the CLI's default.
+    pub claude_default_model: String,
     pub codex_approval: String,
     pub codex_sandbox: String,
+    /// Default model for new Codex tabs; `""` = the CLI's default.
+    pub codex_default_model: String,
     /// `""` = auto-discover `agy`.
     pub agy_path: String,
     /// Pass `--dangerously-skip-permissions` to `agy -p` so tools can run headlessly.
     pub agy_auto_approve: bool,
+    /// Default model for new Antigravity tabs; `""` = the CLI's default.
+    pub agy_default_model: String,
     /// Folders searched recursively for GGUF files (`~` allowed).
     pub model_dirs: Vec<String>,
     /// `""` = auto-discover `llama-server`.
@@ -146,10 +152,13 @@ impl Default for Settings {
             context_length: 32768,
             system_prompt: String::new(),
             claude_permission_mode: "auto".into(),
+            claude_default_model: String::new(),
             codex_approval: "never".into(),
             codex_sandbox: "workspace-write".into(),
+            codex_default_model: String::new(),
             agy_path: String::new(),
             agy_auto_approve: true,
+            agy_default_model: String::new(),
             model_dirs: [
                 "~/models",
                 "~/.cache/huggingface/hub",
@@ -213,17 +222,74 @@ impl Settings {
     }
 
     pub fn load(path: &Path) -> Settings {
-        std::fs::read(path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<Settings>(&bytes).ok())
-            .unwrap_or_default()
+        let bytes = std::fs::read(path).unwrap_or_default();
+        if bytes.trim_ascii().is_empty() {
+            return Settings::default().normalized();
+        }
+        serde_json::from_slice::<Settings>(&bytes)
+            .unwrap_or_else(|e| {
+                // The next save replaces the file, so keep what the user had.
+                eprintln!(
+                    "levity: {} is damaged at line {}, column {}",
+                    path.display(),
+                    e.line(),
+                    e.column()
+                );
+                if let Err(e) = keep_backup(path, &bytes) {
+                    eprintln!("levity: could not back up the settings: {e}");
+                }
+                Settings::salvage(&bytes)
+            })
             .normalized()
+    }
+
+    /// The fields of a damaged file that are fine on their own; defaults for the rest.
+    fn salvage(bytes: &[u8]) -> Settings {
+        use serde_json::{Map, Value};
+        let Ok(fields) = serde_json::from_slice::<Map<String, Value>>(bytes) else {
+            return Settings::default();
+        };
+        let mut good = Map::new();
+        for (key, mut value) in fields {
+            // One bad provider must not cost the others (and their API keys).
+            if key == "providers"
+                && let Value::Array(list) = &mut value
+            {
+                list.retain(|p| serde_json::from_value::<Provider>(p.clone()).is_ok());
+            }
+            let alone = Value::Object(Map::from_iter([(key.clone(), value.clone())]));
+            if serde_json::from_value::<Settings>(alone).is_ok() {
+                good.insert(key, value);
+            }
+        }
+        serde_json::from_value(Value::Object(good)).unwrap_or_default()
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
         let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
         crate::chat::write_atomic(path, &json)
     }
+}
+
+/// Copies unreadable settings to `<path>.bak`, or `.bak.2`, `.bak.3`… when an earlier backup
+/// holds something else.
+fn keep_backup(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    for n in 1..100 {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".bak");
+        if n > 1 {
+            name.push(format!(".{n}"));
+        }
+        let backup = PathBuf::from(name);
+        match std::fs::read(&backup) {
+            Ok(existing) if existing == bytes => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return crate::chat::write_atomic(&backup, bytes);
+            }
+            _ => {}
+        }
+    }
+    Err("too many backups".into())
 }
 
 #[cfg(test)]
@@ -300,5 +366,46 @@ mod tests {
             s.model_dirs_expanded(),
             vec![home.join("a"), PathBuf::from("/b")]
         );
+    }
+
+    #[test]
+    fn damaged_files_are_backed_up_and_salvaged() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let damaged = r#"{"approval":"sometimes","contextLength":8192,"idleMinutes":-1,
+            "defaultProvider":"mine","providers":[{"id":"bad","kind":"nope"},
+            {"id":"mine","name":"Mine","kind":"openai","baseUrl":"http://x","apiKey":"k"}]}"#;
+        std::fs::write(&path, damaged).unwrap();
+        let s = Settings::load(&path);
+        assert_eq!(s.context_length, 8192);
+        assert_eq!(s.approval, Approval::Auto);
+        assert_eq!(s.idle_minutes, 10);
+        assert_eq!(s.default_provider, "mine");
+        assert_eq!(s.provider("mine").unwrap().api_key(), Some("k"));
+        assert!(s.provider("bad").is_none());
+        // Saving replaces the file; the backup still has everything, readable only by the user.
+        s.save(&path).unwrap();
+        let backup = dir.path().join("settings.json.bak");
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), damaged);
+        assert_eq!(
+            backup.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(Settings::load(&path), s);
+
+        // Broken JSON: defaults, and the first backup stays as it is.
+        std::fs::write(&path, "{\"approval\":").unwrap();
+        for _ in 0..2 {
+            assert_eq!(Settings::load(&path), Settings::default());
+        }
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), damaged);
+        let second = dir.path().join("settings.json.bak.2");
+        assert_eq!(std::fs::read_to_string(second).unwrap(), "{\"approval\":");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+        // Missing and empty files are not worth a backup.
+        std::fs::write(&path, " \n").unwrap();
+        assert_eq!(Settings::load(&path), Settings::default());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
     }
 }

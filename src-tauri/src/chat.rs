@@ -2,20 +2,22 @@
 
 use crate::agy_cli::{self, AgyMapper};
 use crate::claude_cli::{self, ClaudeMapper};
-use crate::cli::{CliModel, CliOut, CliProcess};
+use crate::cli::{AgentUsage, CliModel, CliOut, CliProcess, TaskInfo, TaskStatus};
 use crate::codex_cli::{self, CodexMapper};
+use crate::platform::HostEnv;
 use crate::providers::{self, Chunk, Image, Message, RequestOptions, ThinkSplitter, ToolCall};
+use crate::pull_request;
 use crate::runtime::{self, LlamaRuntime, RuntimeConfig};
 use crate::settings::{Approval, Provider, ProviderKind, Settings};
 use crate::tools::{self, ToolContext};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -129,6 +131,9 @@ pub enum ChatItem {
     Notice {
         level: Level,
         text: String,
+        /// The agent started a turn by itself here (e.g. a background agent finished).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        wake: bool,
     },
 }
 
@@ -176,6 +181,9 @@ pub enum ChatEvent {
         summary: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         parent: Option<String>,
+        /// What "always allow" would allow for this session, when the agent offers it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        always: Option<String>,
     },
     ToolResult {
         call_id: String,
@@ -193,9 +201,25 @@ pub enum ChatEvent {
         level: Level,
         text: String,
     },
+    /// The agent started a turn by itself; `text` says why. Stored as a notice.
+    Wake {
+        text: String,
+    },
+    /// All subagents and background tasks of this session, after a change (not stored).
+    Tasks {
+        tasks: Vec<TaskInfo>,
+    },
+    /// The agent changed its own permission mode (e.g. after an approved plan).
+    Mode {
+        mode: String,
+    },
     /// Transient one-line progress of the running turn (e.g. an API retry); not stored.
     Status {
         text: String,
+    },
+    /// Subscription / account quota update for the agent (not stored).
+    UsageLimit {
+        usage: AgentUsage,
     },
     TurnEnd {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -213,6 +237,39 @@ pub enum ChatEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         context_limit: Option<u64>,
     },
+}
+
+/// The user's answer to a permission prompt, question or plan.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Decision {
+    pub allow: bool,
+    /// Also apply the agent's "always allow" suggestion for this session.
+    pub always: bool,
+    /// Question text → answer (Claude's `AskUserQuestion`).
+    pub answers: Option<BTreeMap<String, String>>,
+    /// Why it was refused, for the agent to act on.
+    pub message: Option<String>,
+    /// Permission mode to continue in (an approved plan).
+    pub mode: Option<String>,
+}
+
+impl From<bool> for Decision {
+    fn from(allow: bool) -> Self {
+        Decision {
+            allow,
+            ..Default::default()
+        }
+    }
+}
+
+impl Decision {
+    /// What the agent is told when the call is refused.
+    pub fn denial(&self) -> String {
+        match self.message.as_deref().map(str::trim) {
+            Some(why) if !why.is_empty() => format!("{DENIED}: {why}"),
+            _ => DENIED.to_owned(),
+        }
+    }
 }
 
 /// Receives `chat-event` payloads; Tauri emits them, tests collect them.
@@ -241,6 +298,9 @@ pub struct StoredConversation {
     /// Antigravity CLI conversation id, for `agy --conversation`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_conversation: Option<String>,
+    /// The state of the project's pull request switch that the agent was last told.
+    #[serde(default)]
+    pub auto_pr: Option<bool>,
     /// Prompt tokens of the last model call (local agents), for auto-compaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
@@ -248,6 +308,18 @@ pub struct StoredConversation {
     pub created_at: u64,
     #[serde(default)]
     pub updated_at: u64,
+}
+
+/// The part of a [`StoredConversation`] the history list shows.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredHeader {
+    id: String,
+    #[serde(default)]
+    title: String,
+    config: ChatConfig,
+    #[serde(default)]
+    updated_at: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -351,7 +423,7 @@ struct Session {
     id: String,
     data: Mutex<StoredConversation>,
     turn: Mutex<Option<CancellationToken>>,
-    approvals: Mutex<HashMap<String, oneshot::Sender<bool>>>,
+    approvals: Mutex<HashMap<String, oneshot::Sender<Decision>>>,
     /// The long-lived `claude -p` process of a Claude chat (killed when dropped).
     claude: tokio::sync::Mutex<Option<ClaudeProcess>>,
     /// Signalled by `ChatManager::update`, so a running Claude turn applies the new
@@ -359,6 +431,61 @@ struct Session {
     config_changed: tokio::sync::Notify,
     /// The "can't reach the network" notice was shown (once per session).
     network_warned: AtomicBool,
+    /// Cancelled to make the between-turns loop ([`watch_claude`]) hand over the process.
+    idle: Mutex<CancellationToken>,
+    /// Requests for whichever loop owns the Claude process right now.
+    commands: Mutex<Option<mpsc::UnboundedSender<ClaudeCommand>>>,
+    /// Subagents and background tasks, as last reported.
+    tasks: Mutex<Vec<TaskInfo>>,
+    /// Process group of the running agent CLI (0 = none), to end it synchronously at exit.
+    cli_pid: Arc<AtomicU32>,
+    /// The tab was closed: nothing may keep the process alive.
+    closed: AtomicBool,
+    /// The conversation was deleted: a turn winding down must not write it back.
+    deleted: AtomicBool,
+}
+
+impl Session {
+    /// Ends the CLI's process group now, without waiting for the task that owns it.
+    fn kill_cli(&self) {
+        let pid = self.cli_pid.swap(0, Ordering::SeqCst);
+        if pid != 0 {
+            crate::cli::signal_group(pid, libc::SIGKILL);
+        }
+    }
+    fn has_running_tasks(&self) -> bool {
+        lock(&self.tasks).iter().any(TaskInfo::running)
+    }
+}
+
+/// Marks a CLI process as gone when it is dropped, so its pid is never signalled later.
+struct PidGuard(Arc<AtomicU32>);
+
+impl PidGuard {
+    fn new(slot: &Arc<AtomicU32>, pid: u32) -> Self {
+        slot.store(pid, Ordering::SeqCst);
+        PidGuard(slot.clone())
+    }
+}
+
+impl Drop for PidGuard {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::SeqCst);
+    }
+}
+
+enum ClaudeCommand {
+    StopTask(String),
+}
+
+/// A permission prompt or question the user has not answered yet.
+struct Asked {
+    request_id: String,
+    name: String,
+    args: Value,
+    summary: String,
+    parent: Option<String>,
+    suggestions: Vec<Value>,
 }
 
 struct ClaudeProcess {
@@ -368,8 +495,20 @@ struct ClaudeProcess {
     /// Binary, cwd and effort; a change restarts the process with `--resume`. Permission mode
     /// and model are switched on the live process instead (see [`LiveOptions`]).
     key: Vec<String>,
-    resumed: bool,
+    /// Started with `--resume`, and no turn has begun yet.
+    resuming: bool,
     live: LiveOptions,
+    /// Lines read but not handled yet.
+    backlog: VecDeque<String>,
+    /// Tool calls held back briefly in case a permission prompt follows.
+    held: Vec<(tokio::time::Instant, CliOut)>,
+    /// Open prompts by call id. They outlive the turn: a background subagent may ask later.
+    asked: HashMap<String, Asked>,
+    decide: mpsc::UnboundedSender<(String, String, Decision)>,
+    decisions: mpsc::UnboundedReceiver<(String, String, Decision)>,
+    commands: mpsc::UnboundedReceiver<ClaudeCommand>,
+    requests: u64,
+    _pid: PidGuard,
 }
 
 /// Permission mode and model a Claude process currently runs with.
@@ -377,6 +516,8 @@ struct LiveOptions {
     mode: String,
     model: String,
     requests: u64,
+    /// Mode changes the CLI has not confirmed yet; its own reports are stale until then.
+    pending_modes: u32,
 }
 
 impl LiveOptions {
@@ -384,9 +525,10 @@ impl LiveOptions {
     async fn sync(&mut self, proc: &mut CliProcess, mode: &str, model: &str) -> Result<(), String> {
         if self.mode != mode {
             self.requests += 1;
-            let id = format!("levity-set-mode-{}", self.requests);
+            let id = format!("{}{}", claude_cli::SET_MODE, self.requests);
             proc.write_line(&claude_cli::set_permission_mode(&id, mode))
                 .await?;
+            self.pending_modes += 1;
             self.mode = mode.to_owned();
         }
         if self.model != model {
@@ -476,9 +618,89 @@ struct Turn {
     cli_overrides: HashMap<String, PathBuf>,
     /// Test hook: host probed by the network check, per agent name.
     net_overrides: HashMap<String, String>,
+    /// Optional built-in Levity MCP bridge for agent-to-agent delegation.
+    mcp: Option<Arc<crate::mcp::McpBridge>>,
+    /// Shared per-agent quota cache (updated by stream events like Claude `rate_limit_event`).
+    usage_cache: Arc<Mutex<HashMap<String, AgentUsage>>>,
+    /// Snapshot of known context windows by `(agent, model)` from `model_cache`.
+    model_windows: HashMap<(String, String), u64>,
 }
 
 impl Turn {
+    /// The same context for another turn of this session.
+    fn renew(&self) -> Turn {
+        Turn {
+            session: self.session.clone(),
+            sink: self.sink.clone(),
+            settings: self.settings.clone(),
+            cwd: self.cwd.clone(),
+            has_folder: self.has_folder,
+            client: self.client.clone(),
+            runtime: self.runtime.clone(),
+            progress: Mutex::new(TurnProgress::default()),
+            cli_overrides: self.cli_overrides.clone(),
+            net_overrides: self.net_overrides.clone(),
+            mcp: self.mcp.clone(),
+            usage_cache: self.usage_cache.clone(),
+            model_windows: self.model_windows.clone(),
+        }
+    }
+    fn set_tasks(&self, tasks: Vec<TaskInfo>) {
+        *lock(&self.session.tasks) = tasks.clone();
+        self.emit(ChatEvent::Tasks { tasks });
+    }
+    /// The CLI process is gone, and every subagent with it.
+    fn lose_tasks(&self) {
+        let mut tasks = lock(&self.session.tasks).clone();
+        if !tasks.iter().any(TaskInfo::running) {
+            return;
+        }
+        for task in tasks.iter_mut().filter(|t| t.running()) {
+            task.status = TaskStatus::Stopped;
+            task.activity = None;
+            task.ended_at = Some(now_ms());
+        }
+        self.set_tasks(tasks);
+    }
+    /// Closes tool rows that will never get a result: all of them, except running background
+    /// subagents and what happens inside those.
+    fn settle_tools(&self, new_status: ToolStatus, text: &str) {
+        let mut live: HashSet<String> = lock(&self.session.tasks)
+            .iter()
+            .filter(|t| t.running() && t.background)
+            .filter_map(|t| t.call_id.clone())
+            .collect();
+        let mut settled = Vec::new();
+        for item in self.data().items.iter_mut() {
+            let ChatItem::Tool {
+                call_id,
+                status,
+                output,
+                parent,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            if live.contains(call_id) || parent.as_ref().is_some_and(|p| live.contains(p)) {
+                live.insert(call_id.clone());
+                continue;
+            }
+            if matches!(status, ToolStatus::Pending | ToolStatus::Running) {
+                *status = new_status;
+                *output = Some(text.to_owned());
+                settled.push((call_id.clone(), parent.clone()));
+            }
+        }
+        for (call_id, parent) in settled {
+            self.emit(ChatEvent::ToolResult {
+                call_id,
+                output: text.to_owned(),
+                status: new_status,
+                parent,
+            });
+        }
+    }
     fn emit(&self, event: ChatEvent) {
         self.sink.emit(&self.session.id, event);
     }
@@ -503,10 +725,54 @@ impl Turn {
             }
         }
     }
+    fn set_tool_args(&self, call_id: &str, new_args: &Value) {
+        for item in self.data().items.iter_mut().rev() {
+            if let ChatItem::Tool {
+                call_id: id, args, ..
+            } = item
+                && id == call_id
+            {
+                *args = new_args.clone();
+                return;
+            }
+        }
+    }
+    /// Levity's rules for the agent, where they apply: a git project, with the bridge running.
+    fn guidelines(&self) -> Option<&'static str> {
+        if !self.has_folder || self.mcp.is_none() {
+            return None;
+        }
+        pull_request::guidelines(&self.cwd)
+    }
+
+    /// `text` for a CLI agent, with the rules in front if the conversation does not know them:
+    /// it is older than they are, the user flipped the project's switch, or the CLI takes no
+    /// system prompt (`agy`). A slash command must stay first in its message, so it goes as it is.
+    fn with_rules(&self, text: &str, new_conversation: bool) -> String {
+        let Some(rules) = self.guidelines() else {
+            return text.to_owned();
+        };
+        if text.trim_start().starts_with('/') {
+            return text.to_owned();
+        }
+        let on = rules == pull_request::GUIDELINES;
+        let (known, agent) = {
+            let mut data = self.data();
+            (data.auto_pr.replace(on) == Some(on), data.config.agent)
+        };
+        if known || (new_conversation && agent != Agent::Agy) {
+            return text.to_owned();
+        }
+        format!(
+            "<levity_guidelines>\n{rules}\n\nThese replace earlier Levity guidelines. Project folder (`cwd`): {}\n</levity_guidelines>\n\n{text}",
+            self.cwd.display()
+        )
+    }
     fn notice(&self, level: Level, text: String) {
         self.data().items.push(ChatItem::Notice {
             level,
             text: text.clone(),
+            wake: false,
         });
         self.emit(ChatEvent::Notice { level, text });
     }
@@ -735,6 +1001,7 @@ impl Turn {
                 args,
                 summary,
                 parent,
+                suggestions,
                 ..
             } => {
                 if parent.is_none() {
@@ -754,6 +1021,7 @@ impl Turn {
                     args,
                     summary,
                     parent,
+                    always: claude_cli::suggestion_label(&suggestions),
                 });
                 self.emit(ChatEvent::State {
                     state: SessionState::Waiting,
@@ -792,6 +1060,34 @@ impl Turn {
                     progress.context_limit = context_limit;
                 }
             }
+            CliOut::RateLimit(window) => {
+                let agent_key = match self.data().config.agent {
+                    Agent::Claude => "claude",
+                    Agent::Codex => "codex",
+                    Agent::Agy => "agy",
+                    Agent::Local => "local",
+                };
+                let snapshot = {
+                    let mut cache = lock(&self.usage_cache);
+                    let entry = cache
+                        .entry(agent_key.to_owned())
+                        .or_insert_with(|| AgentUsage {
+                            agent: agent_key.to_owned(),
+                            ..Default::default()
+                        });
+                    if let Some(existing) =
+                        entry.windows.iter_mut().find(|w| w.label == window.label)
+                    {
+                        *existing = window;
+                    } else {
+                        entry.windows.push(window);
+                    }
+                    entry.note = None;
+                    entry.updated_at = now_ms();
+                    entry.clone()
+                };
+                self.emit(ChatEvent::UsageLimit { usage: snapshot });
+            }
             CliOut::Notice(level, text) => {
                 if !text.trim().is_empty() {
                     self.notice(level, text);
@@ -802,6 +1098,9 @@ impl Turn {
                     self.emit(ChatEvent::Status { text });
                 }
             }
+            CliOut::Tasks(tasks) => self.set_tasks(tasks),
+            // Answered by the loop that owns the process.
+            CliOut::Withdrawn { .. } | CliOut::Mode(_) | CliOut::Control { .. } => {}
             CliOut::TurnDone(_) => self.end_assistant(),
         }
     }
@@ -820,6 +1119,10 @@ pub struct ChatManager {
     net_overrides: Mutex<HashMap<String, String>>,
     /// `cli_models` results per agent, kept for the app's lifetime.
     model_cache: tokio::sync::Mutex<HashMap<String, Vec<CliModel>>>,
+    /// Cached subscription / account quota per agent.
+    usage_cache: Arc<Mutex<HashMap<String, AgentUsage>>>,
+    /// Optional built-in Levity MCP bridge shared across agent turns.
+    mcp: Mutex<Option<Arc<crate::mcp::McpBridge>>>,
 }
 
 impl ChatManager {
@@ -838,7 +1141,13 @@ impl ChatManager {
             cli_overrides: Mutex::new(HashMap::new()),
             net_overrides: Mutex::new(HashMap::new()),
             model_cache: tokio::sync::Mutex::new(HashMap::new()),
+            usage_cache: Arc::new(Mutex::new(HashMap::new())),
+            mcp: Mutex::new(None),
         }
+    }
+
+    pub fn set_mcp_bridge(&self, bridge: Arc<crate::mcp::McpBridge>) {
+        *lock(&self.mcp) = Some(bridge);
     }
 
     #[cfg(test)]
@@ -905,6 +1214,49 @@ impl ChatManager {
         })
     }
 
+    /// Subscription / account quota usage for `claude` / `codex` / `agy`.
+    /// Cached for 60s unless `refresh` is true.
+    pub async fn cli_usage(&self, agent: &str, refresh: bool) -> Result<AgentUsage, String> {
+        if !matches!(agent, "claude" | "codex" | "agy") {
+            return Err(format!("Unknown agent `{agent}`"));
+        }
+        let now = now_ms();
+        {
+            let cache = lock(&self.usage_cache);
+            if let Some(cached) = cache.get(agent) {
+                if agent == "claude" {
+                    return Ok(cached.clone());
+                }
+                if !refresh
+                    && !cached.windows.is_empty()
+                    && now.saturating_sub(cached.updated_at) < 60_000
+                {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+        let fresh = match agent {
+            "claude" => AgentUsage {
+                agent: "claude".into(),
+                windows: Vec::new(),
+                plan: None,
+                note: Some("Updates automatically during Claude turns".into()),
+                updated_at: now,
+            },
+            "codex" => codex_cli::cli_usage(self.find_cli("codex").ok()).await,
+            "agy" => agy_cli::cli_usage(self.find_cli("agy").ok()).await,
+            _ => unreachable!(),
+        };
+        if !fresh.windows.is_empty() {
+            lock(&self.usage_cache).insert(agent.to_owned(), fresh.clone());
+        } else if let Some(prev) = lock(&self.usage_cache).get(agent).cloned()
+            && !prev.windows.is_empty()
+        {
+            return Ok(prev);
+        }
+        Ok(fresh)
+    }
+
     /// The managed `llama-server` runtime used by the `local` provider.
     pub fn runtime(&self) -> &LlamaRuntime {
         &self.runtime
@@ -960,6 +1312,13 @@ impl ChatManager {
     }
 
     fn read_stored(&self, id: &str) -> Result<StoredConversation, String> {
+        self.read_file(id).map(|mut stored| {
+            close_unfinished(&mut stored.items);
+            stored
+        })
+    }
+
+    fn read_file(&self, id: &str) -> Result<StoredConversation, String> {
         valid_id(id)?;
         let bytes =
             std::fs::read(self.path(id)).map_err(|_| format!("Conversation {id} not found"))?;
@@ -990,6 +1349,7 @@ impl ChatManager {
                     claude_session: None,
                     codex_thread: None,
                     agy_conversation: None,
+                    auto_pr: None,
                     context_tokens: None,
                     created_at: now,
                     updated_at: now,
@@ -1007,6 +1367,12 @@ impl ChatManager {
                 claude: tokio::sync::Mutex::new(None),
                 config_changed: tokio::sync::Notify::new(),
                 network_warned: AtomicBool::new(false),
+                idle: Mutex::new(CancellationToken::new()),
+                commands: Mutex::new(None),
+                tasks: Mutex::new(Vec::new()),
+                cli_pid: Arc::new(AtomicU32::new(0)),
+                closed: AtomicBool::new(false),
+                deleted: AtomicBool::new(false),
             }),
         );
         Ok(id)
@@ -1050,6 +1416,10 @@ impl ChatManager {
             begin_turn(&turn, &text, &images, &path);
             let agent = turn.data().config.agent;
             probe_network(&turn, agent);
+            let before = match turn.guidelines() {
+                Some(_) => pull_request::snapshot(turn.cwd.clone()).await,
+                None => None,
+            };
             let outcome = match agent {
                 Agent::Local => tokio::select! {
                     result = run_turn(&turn, &path) => result.map_err(Some),
@@ -1060,7 +1430,20 @@ impl ChatManager {
                 Agent::Codex => codex_turn(&turn, &text, &images, &cancel).await,
                 Agent::Agy => agy_turn(&turn, &text, &images, &cancel).await,
             };
+            if let (Ok(()), Some(before)) = (&outcome, before)
+                && let Some(after) = pull_request::snapshot(turn.cwd.clone()).await
+                && let Some(text) =
+                    pull_request::reminder(&before, &after, pull_request::enabled(&turn.cwd))
+            {
+                turn.notice(Level::Info, text);
+            }
+            // Set before the turn is released, so the next message can always cancel it.
+            let idle = CancellationToken::new();
+            *lock(&turn.session.idle) = idle.clone();
             finish_turn(&turn, outcome, started, &path);
+            if agent == Agent::Claude {
+                watch_claude(&turn, &path, &idle).await;
+            }
         });
         Ok(())
     }
@@ -1075,6 +1458,22 @@ impl ChatManager {
         let cwd = folder
             .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from("/"));
+        let model_windows = self
+            .model_cache
+            .try_lock()
+            .ok()
+            .map(|cache| {
+                let mut map = HashMap::new();
+                for (agent_name, models) in cache.iter() {
+                    for m in models {
+                        if let Some(w) = m.context_window {
+                            map.insert((agent_name.clone(), m.value.clone()), w);
+                        }
+                    }
+                }
+                map
+            })
+            .unwrap_or_default();
         Arc::new(Turn {
             session,
             sink,
@@ -1086,6 +1485,9 @@ impl ChatManager {
             progress: Mutex::new(TurnProgress::default()),
             cli_overrides: lock(&self.cli_overrides).clone(),
             net_overrides: lock(&self.net_overrides).clone(),
+            mcp: lock(&self.mcp).clone(),
+            usage_cache: self.usage_cache.clone(),
+            model_windows,
         })
     }
 
@@ -1154,16 +1556,37 @@ impl ChatManager {
         Ok(())
     }
 
+    /// Stops the running turn. Between turns, refuses whatever a background agent is asking.
     pub fn stop(&self, id: &str) -> Result<(), String> {
-        if let Some(cancel) = lock(&self.session(id)?.turn).as_ref() {
-            cancel.cancel();
+        let session = self.session(id)?;
+        match lock(&session.turn).as_ref() {
+            Some(cancel) => cancel.cancel(),
+            None => lock(&session.approvals).clear(),
         }
         Ok(())
     }
 
-    pub fn approve(&self, id: &str, call_id: &str, allow: bool) -> Result<(), String> {
+    /// Stops one subagent or background task of a Claude chat.
+    pub fn stop_task(&self, id: &str, task_id: &str) -> Result<(), String> {
+        let session = self.session(id)?;
+        let sent = lock(&session.commands)
+            .as_ref()
+            .is_some_and(|tx| tx.send(ClaudeCommand::StopTask(task_id.to_owned())).is_ok());
+        if sent {
+            Ok(())
+        } else {
+            Err("The agent is not running any more".into())
+        }
+    }
+
+    pub fn approve(
+        &self,
+        id: &str,
+        call_id: &str,
+        decision: impl Into<Decision>,
+    ) -> Result<(), String> {
         if let Some(tx) = lock(&self.session(id)?.approvals).remove(call_id) {
-            let _ = tx.send(allow);
+            let _ = tx.send(decision.into());
         }
         Ok(())
     }
@@ -1208,7 +1631,13 @@ impl ChatManager {
         let Some(session) = lock(&self.sessions).remove(id) else {
             return Ok(());
         };
+        session.closed.store(true, Ordering::SeqCst);
+        lock(&session.idle).cancel();
         let running = lock(&session.turn).clone();
+        if running.is_none() {
+            // Between turns nothing is left to wait for, but background agents may be running.
+            session.kill_cli();
+        }
         match running {
             // The cancelled task persists the conversation itself when it winds down.
             Some(cancel) => cancel.cancel(),
@@ -1218,9 +1647,19 @@ impl ChatManager {
     }
 
     pub fn close_all(&self) {
-        let ids: Vec<String> = lock(&self.sessions).keys().cloned().collect();
-        for id in ids {
-            let _ = self.close(&id);
+        let sessions: Vec<Arc<Session>> = lock(&self.sessions).drain().map(|(_, s)| s).collect();
+        for session in sessions {
+            session.closed.store(true, Ordering::SeqCst);
+            lock(&session.idle).cancel();
+            if let Some(cancel) = lock(&session.turn).as_ref() {
+                cancel.cancel();
+            }
+            // The app is exiting: running turns get no time to wind down, so save what is
+            // there and end the CLIs, which would otherwise go on without a window.
+            if !session.deleted.load(Ordering::SeqCst) {
+                let _ = persist(&lock(&session.data), &self.path(&session.id));
+            }
+            session.kill_cli();
         }
     }
 
@@ -1231,7 +1670,8 @@ impl ChatManager {
             .flatten()
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
             .filter_map(|e| {
-                let c: StoredConversation =
+                // Only the header: transcripts can hold megabytes of images and tool output.
+                let c: StoredHeader =
                     serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
                 let model = match (c.config.agent, c.config.model.is_empty()) {
                     (Agent::Claude, true) => "claude".to_owned(),
@@ -1261,14 +1701,31 @@ impl ChatManager {
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
         valid_id(id)?;
-        if let Some(session) = lock(&self.sessions).remove(id)
-            && let Some(cancel) = lock(&session.turn).as_ref()
-        {
-            cancel.cancel();
+        if let Some(session) = lock(&self.sessions).remove(id) {
+            session.deleted.store(true, Ordering::SeqCst);
+            session.closed.store(true, Ordering::SeqCst);
+            lock(&session.idle).cancel();
+            match lock(&session.turn).as_ref() {
+                Some(cancel) => cancel.cancel(),
+                None => session.kill_cli(),
+            }
         }
         match std::fs::remove_file(self.path(id)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
             _ => Ok(()),
+        }
+    }
+}
+
+/// Saved tool rows still open belong to a process that is gone: they will never finish.
+fn close_unfinished(items: &mut [ChatItem]) {
+    for item in items {
+        if let ChatItem::Tool { status, output, .. } = item
+            && (matches!(status, ToolStatus::Pending | ToolStatus::Running)
+                || output.as_deref() == Some(claude_cli::BACKGROUND))
+        {
+            *status = ToolStatus::Error;
+            *output = Some("Interrupted: the chat was closed before this finished".into());
         }
     }
 }
@@ -1282,6 +1739,9 @@ fn persist(data: &StoredConversation, path: &Path) -> Result<(), String> {
 }
 
 fn save(turn: &Turn, path: &Path) {
+    if turn.session.deleted.load(Ordering::SeqCst) {
+        return;
+    }
     let mut data = turn.data();
     data.updated_at = now_ms();
     if let Err(e) = persist(&data, path) {
@@ -1327,8 +1787,7 @@ fn finish_turn(turn: &Turn, outcome: Result<(), Option<String>>, started: Instan
     if let Some(id) = &progress.open_assistant {
         turn.emit(ChatEvent::AssistantEnd { id: id.clone() });
     }
-    let mut unfinished = Vec::new();
-    {
+    let agent = {
         let mut data = turn.data();
         let partial = progress.partial.trim_end();
         if !partial.is_empty() {
@@ -1339,34 +1798,23 @@ fn finish_turn(turn: &Turn, outcome: Result<(), Option<String>>, started: Instan
         }
         if outcome.is_err() {
             repair_history(&mut data.messages);
-            for item in data.items.iter_mut() {
-                if let ChatItem::Tool {
-                    call_id,
-                    status,
-                    output,
-                    parent,
-                    ..
-                } = item
-                    && matches!(status, ToolStatus::Pending | ToolStatus::Running)
-                {
-                    *status = ToolStatus::Error;
-                    *output = Some("Stopped".into());
-                    unfinished.push((call_id.clone(), parent.clone()));
-                }
-            }
         }
         if data.config.agent == Agent::Local && progress.context_tokens.is_some() {
             data.context_tokens = progress.context_tokens;
         }
+        data.config.agent
+    };
+    // A prompt of a background subagent stays open after a turn that ended well.
+    if outcome.is_err() || agent != Agent::Claude {
+        lock(&turn.session.approvals).clear();
     }
-    lock(&turn.session.approvals).clear();
-    for (call_id, parent) in unfinished {
-        turn.emit(ChatEvent::ToolResult {
-            call_id,
-            output: "Stopped".into(),
-            status: ToolStatus::Error,
-            parent,
-        });
+    match &outcome {
+        Err(_) => turn.settle_tools(ToolStatus::Error, "Stopped"),
+        // The agent finished without reporting these; nothing is running any more.
+        Ok(()) if agent != Agent::Claude => {
+            turn.settle_tools(ToolStatus::Error, "The agent never reported a result")
+        }
+        Ok(()) => {}
     }
     let state = match &outcome {
         Ok(()) => SessionState::Idle,
@@ -1382,13 +1830,35 @@ fn finish_turn(turn: &Turn, outcome: Result<(), Option<String>>, started: Instan
     };
     save(turn, path);
     *lock(&turn.session.turn) = None;
+    let context_limit = progress.context_limit.or_else(|| {
+        progress.context_tokens?;
+        let data = turn.data();
+        let agent_key = match data.config.agent {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+            Agent::Agy => "agy",
+            Agent::Local => return None,
+        };
+        if let Some(&w) = turn
+            .model_windows
+            .get(&(agent_key.to_owned(), data.config.model.clone()))
+        {
+            return Some(w);
+        }
+        match data.config.agent {
+            Agent::Codex => Some(codex_cli::fallback_context_window(&data.config.model)),
+            Agent::Agy => Some(agy_cli::fallback_context_window(&data.config.model)),
+            Agent::Claude => Some(200_000),
+            Agent::Local => None,
+        }
+    });
     turn.emit(ChatEvent::TurnEnd {
         prompt_tokens: progress.prompt_tokens,
         completion_tokens: progress.completion_tokens,
         ms: started.elapsed().as_millis() as u64,
         cost_usd: progress.cost_usd,
         context_tokens: progress.context_tokens,
-        context_limit: progress.context_limit,
+        context_limit,
     });
     turn.emit(ChatEvent::State { state });
 }
@@ -1557,15 +2027,21 @@ async fn run_turn(turn: &Turn, path: &Path) -> Result<(), String> {
                 model
             }
         };
-        let system = system_prompt(
+        let mut system = system_prompt(
             config.tools,
             &turn.cwd,
             turn.has_folder,
             &turn.settings.system_prompt,
             &model,
         );
+        if config.tools
+            && let Some(rules) = turn.guidelines()
+        {
+            system.push_str("\n\n");
+            system.push_str(rules);
+        }
         let specs = if config.tools {
-            tools::specs()
+            tools::specs_with_bridge(turn.mcp.is_some())
         } else {
             Vec::new()
         };
@@ -2046,7 +2522,7 @@ async fn run_tool(turn: &Turn, config: &ChatConfig, call: ToolCall) {
     let ask = config.tools
         && match approval {
             Approval::Auto => false,
-            Approval::AskWrites => tools::is_write(&call.name),
+            Approval::AskWrites => tools::is_write_call(&call.name, &call.arguments),
             Approval::AskAll => true,
         };
     turn.data().items.push(ChatItem::Tool {
@@ -2063,7 +2539,7 @@ async fn run_tool(turn: &Turn, config: &ChatConfig, call: ToolCall) {
         parent: None,
         subagent_text: None,
     });
-    let allowed = if ask {
+    let decision: Decision = if ask {
         let (tx, rx) = oneshot::channel();
         lock(&turn.session.approvals).insert(call.id.clone(), tx);
         turn.emit(ChatEvent::Approval {
@@ -2072,20 +2548,21 @@ async fn run_tool(turn: &Turn, config: &ChatConfig, call: ToolCall) {
             args: call.arguments.clone(),
             summary: summary.clone(),
             parent: None,
+            always: None,
         });
         turn.emit(ChatEvent::State {
             state: SessionState::Waiting,
         });
-        let allowed = rx.await.unwrap_or(false);
+        let decision = rx.await.unwrap_or_default();
         turn.emit(ChatEvent::State {
             state: SessionState::Working,
         });
-        allowed
+        decision
     } else {
-        true
+        true.into()
     };
-    let (output, status) = if !allowed {
-        (DENIED.to_owned(), ToolStatus::Denied)
+    let (output, status) = if !decision.allow {
+        (decision.denial(), ToolStatus::Denied)
     } else {
         if ask {
             turn.set_tool(&call.id, ToolStatus::Running, None);
@@ -2101,6 +2578,7 @@ async fn run_tool(turn: &Turn, config: &ChatConfig, call: ToolCall) {
             let ctx = ToolContext {
                 cwd: turn.cwd.clone(),
                 client: turn.client.clone(),
+                delegate: turn.mcp.as_ref().map(|b| b.delegate().clone()),
             };
             let result = tools::execute(&call.name, &call.arguments, &ctx).await;
             let status = if result.ok {
@@ -2133,10 +2611,283 @@ async fn run_tool(turn: &Turn, config: &ChatConfig, call: ToolCall) {
 // ---------------------------------------------------------------------------------------------
 // Claude / Codex CLI turns
 
+/// How long the user's own turn may take to begin after a turn the CLI had started by itself.
+const OWN_TURN_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn sleep_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+impl ClaudeProcess {
+    fn new(
+        turn: &Turn,
+        proc: CliProcess,
+        key: Vec<String>,
+        resuming: bool,
+        live: LiveOptions,
+    ) -> Self {
+        let (decide, decisions) = mpsc::unbounded_channel();
+        let (command_tx, commands) = mpsc::unbounded_channel();
+        *lock(&turn.session.commands) = Some(command_tx);
+        ClaudeProcess {
+            _pid: PidGuard::new(&turn.session.cli_pid, proc.pid),
+            proc,
+            mapper: ClaudeMapper::new(&turn.cwd),
+            key,
+            resuming,
+            live,
+            backlog: VecDeque::new(),
+            held: Vec::new(),
+            asked: HashMap::new(),
+            decide,
+            decisions,
+            commands,
+            requests: 0,
+        }
+    }
+
+    fn release_held(&mut self, turn: &Turn, call_id: &str) {
+        let is =
+            |out: &CliOut| matches!(out, CliOut::ToolCall { call_id: id, .. } if id == call_id);
+        if let Some(i) = self.held.iter().position(|(_, out)| is(out)) {
+            let (_, call) = self.held.remove(i);
+            turn.apply_cli(Agent::Claude, call);
+        }
+    }
+
+    fn flush_at(&self) -> Option<tokio::time::Instant> {
+        self.held.first().map(|(at, _)| *at + APPROVAL_GRACE)
+    }
+
+    fn flush_held(&mut self, turn: &Turn) {
+        let now = tokio::time::Instant::now();
+        while self
+            .held
+            .first()
+            .is_some_and(|(at, _)| *at + APPROVAL_GRACE <= now)
+        {
+            let (_, call) = self.held.remove(0);
+            turn.apply_cli(Agent::Claude, call);
+        }
+    }
+
+    /// Applies one output line. `Some(error)` means it ended a turn. `resting` is the state to
+    /// return to when nothing is waiting for the user.
+    async fn feed(
+        &mut self,
+        turn: &Turn,
+        line: &str,
+        resting: SessionState,
+    ) -> Option<Option<String>> {
+        let mut done = None;
+        let outs = self.mapper.feed_line(line);
+        for reply in std::mem::take(&mut self.mapper.replies) {
+            let _ = self.proc.write_line(&reply).await;
+        }
+        for out in outs {
+            // A subagent's activity shows its Task/Agent call has started: release it first so
+            // the UI has the parent row.
+            if let CliOut::ToolCall {
+                parent: Some(p), ..
+            }
+            | CliOut::Approval {
+                parent: Some(p), ..
+            }
+            | CliOut::ToolResult {
+                parent: Some(p), ..
+            }
+            | CliOut::SubagentText { parent: p, .. } = &out
+            {
+                self.release_held(turn, p);
+            }
+            match out {
+                CliOut::ToolCall { .. } => self.held.push((tokio::time::Instant::now(), out)),
+                CliOut::Approval {
+                    ref request_id,
+                    ref call_id,
+                    ref name,
+                    ref args,
+                    ref summary,
+                    ref parent,
+                    ref suggestions,
+                } => {
+                    self.held.retain(
+                        |(_, h)| !matches!(h, CliOut::ToolCall { call_id: id, .. } if id == call_id),
+                    );
+                    self.asked.insert(
+                        call_id.clone(),
+                        Asked {
+                            request_id: request_id.clone(),
+                            name: name.clone(),
+                            args: args.clone(),
+                            summary: summary.clone(),
+                            parent: parent.clone(),
+                            suggestions: suggestions.clone(),
+                        },
+                    );
+                    let (tx, rx) = oneshot::channel();
+                    lock(&turn.session.approvals).insert(call_id.clone(), tx);
+                    let decide = self.decide.clone();
+                    let (request, call) = (request_id.clone(), call_id.clone());
+                    tokio::spawn(async move {
+                        // Dropped unanswered (Stop): refuse.
+                        let decision = rx.await.unwrap_or_default();
+                        let _ = decide.send((request, call, decision));
+                    });
+                    turn.apply_cli(Agent::Claude, out);
+                }
+                CliOut::Withdrawn { request_id } => {
+                    let call = self
+                        .asked
+                        .iter()
+                        .find(|(_, a)| a.request_id == request_id)
+                        .map(|(id, _)| id.clone());
+                    if let Some(call_id) = call {
+                        let parent = self.asked.remove(&call_id).and_then(|a| a.parent);
+                        lock(&turn.session.approvals).remove(&call_id);
+                        turn.apply_cli(
+                            Agent::Claude,
+                            CliOut::ToolResult {
+                                call_id,
+                                output: "Claude no longer needs an answer".into(),
+                                status: ToolStatus::Denied,
+                                parent,
+                            },
+                        );
+                        self.emit_state(turn, resting);
+                    }
+                }
+                CliOut::Mode(mode) => {
+                    if self.live.pending_modes == 0 && self.live.mode != mode {
+                        self.adopt_mode(turn, mode);
+                    }
+                }
+                CliOut::Control { request_id, error } => {
+                    if request_id.starts_with(claude_cli::SET_MODE) {
+                        self.live.pending_modes = self.live.pending_modes.saturating_sub(1);
+                    } else if let Some(error) = error {
+                        turn.notice(Level::Error, format!("Could not stop the agent: {error}"));
+                    }
+                }
+                CliOut::ToolResult { ref call_id, .. } => {
+                    self.release_held(turn, call_id);
+                    turn.apply_cli(Agent::Claude, out);
+                }
+                CliOut::TurnDone(error) => {
+                    for (_, call) in std::mem::take(&mut self.held) {
+                        turn.apply_cli(Agent::Claude, call);
+                    }
+                    turn.end_assistant();
+                    done = Some(error);
+                }
+                CliOut::Session(_) => {
+                    self.resuming = false;
+                    turn.apply_cli(Agent::Claude, out);
+                }
+                other => turn.apply_cli(Agent::Claude, other),
+            }
+        }
+        done
+    }
+
+    fn emit_state(&self, turn: &Turn, resting: SessionState) {
+        turn.emit(ChatEvent::State {
+            state: if self.asked.is_empty() {
+                resting
+            } else {
+                SessionState::Waiting
+            },
+        });
+    }
+
+    /// The CLI now runs in `mode`: remember it and show it.
+    fn adopt_mode(&mut self, turn: &Turn, mode: String) {
+        self.live.mode = mode.clone();
+        turn.data().config.permission_mode = mode.clone();
+        turn.emit(ChatEvent::Mode { mode });
+    }
+
+    /// Passes the user's decision on to the CLI.
+    async fn decide(
+        &mut self,
+        turn: &Turn,
+        (request_id, call_id, decision): (String, String, Decision),
+        resting: SessionState,
+    ) -> Result<(), String> {
+        // Withdrawn meanwhile, or asked again under the same call id.
+        if self
+            .asked
+            .get(&call_id)
+            .is_none_or(|a| a.request_id != request_id)
+        {
+            return Ok(());
+        }
+        let Some(asked) = self.asked.remove(&call_id) else {
+            return Ok(());
+        };
+        let response = claude_cli::permission_response(
+            &request_id,
+            &decision,
+            &asked.args,
+            &asked.suggestions,
+        );
+        self.proc.write_line(&response).await?;
+        if decision.allow
+            && let Some(mode) = decision.mode.clone().filter(|m| !m.trim().is_empty())
+        {
+            // The CLI picks its own mode when a plan is approved, so always say which one.
+            self.live.mode.clear();
+            let model = self.live.model.clone();
+            self.live.sync(&mut self.proc, &mode, &model).await?;
+            self.adopt_mode(turn, mode);
+        }
+        self.emit_state(turn, resting);
+        if decision.allow {
+            let args = claude_cli::answered_input(&decision, &asked.args);
+            turn.set_tool(&call_id, ToolStatus::Running, None);
+            turn.set_tool_args(&call_id, &args);
+            turn.emit(ChatEvent::ToolCall {
+                call_id,
+                name: asked.name,
+                args,
+                summary: asked.summary,
+                parent: asked.parent,
+            });
+        } else {
+            self.mapper.mark_denied(&call_id);
+        }
+        Ok(())
+    }
+
+    async fn command(&mut self, command: ClaudeCommand) -> Result<(), String> {
+        let ClaudeCommand::StopTask(task_id) = command;
+        self.requests += 1;
+        let id = format!("{}{}", claude_cli::STOP_TASK, self.requests);
+        self.proc
+            .write_line(&claude_cli::stop_task(&id, &task_id))
+            .await
+    }
+
+    async fn sync_config(&mut self, turn: &Turn) -> Result<(), String> {
+        let (mode, model) = claude_wants(&turn.data().config, &turn.settings);
+        self.live.sync(&mut self.proc, &mode, &model).await
+    }
+}
+
 /// How a Claude turn ended, and whether the process must be discarded.
 struct ClaudeEnd {
     outcome: Result<(), Option<String>>,
     discard: bool,
+}
+
+/// What begins a turn.
+enum ClaudeStart<'a> {
+    User(&'a str, &'a [Image]),
+    /// The CLI started working by itself; this is its first line.
+    Woken(String),
 }
 
 async fn claude_turn(
@@ -2154,249 +2905,304 @@ async fn claude_turn(
         turn.cwd.to_string_lossy().into_owned(),
         effort.clone(),
     ];
+    // Take the process over from the between-turns loop.
+    lock(&turn.session.idle).cancel();
     let mut slot = turn.session.claude.lock().await;
-    if let Some(current) = slot.as_mut()
-        && (current.key != key || !current.proc.alive())
-    {
-        current.proc.kill().await;
-        *slot = None;
+    if let Some(current) = slot.as_mut() {
+        let alive = current.proc.alive();
+        let only_effort = current.key[..2] == key[..2];
+        if alive && current.key != key && only_effort && turn.session.has_running_tasks() {
+            // A restart would kill the background agents: finish those first.
+            turn.notice(
+                Level::Info,
+                "The new effort applies once the background agents are done.".into(),
+            );
+        } else if !alive || current.key != key {
+            current.proc.kill().await;
+            *slot = None;
+            turn.lose_tasks();
+            turn.settle_tools(ToolStatus::Error, "Stopped: Claude was restarted");
+        }
     }
     if slot.is_none() {
         let resume = turn.data().claude_session.clone();
-        let args = claude_cli::args(&mode, &model, &effort, resume.as_deref());
+        let mcp_cfg = turn.mcp.as_ref().map(|b| b.claude_mcp_config(&turn.cwd));
+        let args = claude_cli::args_with_mcp(
+            &mode,
+            &model,
+            &effort,
+            resume.as_deref(),
+            mcp_cfg.as_deref(),
+            turn.guidelines(),
+        );
         let mut proc = CliProcess::spawn(&binary, &args, &turn.cwd).map_err(Some)?;
         proc.write_line(&claude_cli::initialize("levity-init"))
             .await
             .map_err(Some)?;
-        *slot = Some(ClaudeProcess {
-            proc,
-            mapper: ClaudeMapper::new(&turn.cwd),
-            key,
-            resumed: resume.is_some(),
-            live: LiveOptions {
-                mode: mode.clone(),
-                model: model.clone(),
-                requests: 0,
-            },
-        });
+        let live = LiveOptions {
+            mode: mode.clone(),
+            model: model.clone(),
+            requests: 0,
+            pending_modes: 0,
+        };
+        *slot = Some(ClaudeProcess::new(turn, proc, key, resume.is_some(), live));
     }
     let Some(claude) = slot.as_mut() else {
         return Err(Some("Claude did not start".into()));
     };
+    let new_conversation = turn.data().claude_session.is_none();
+    let text = &turn.with_rules(text, new_conversation);
     // A reused process may still run with an older permission mode or model.
-    if let Err(e) = claude.live.sync(&mut claude.proc, &mode, &model).await {
-        if let Some(mut gone) = slot.take() {
-            gone.proc.kill().await;
-        }
-        return Err(Some(e));
-    }
-    let end = drive_claude(turn, claude, text, images, cancel).await;
-    if end.discard
-        && let Some(mut gone) = slot.take()
-    {
-        gone.proc.kill().await;
+    let end = match claude.live.sync(&mut claude.proc, &mode, &model).await {
+        Ok(()) => drive_claude(turn, claude, ClaudeStart::User(text, images), cancel).await,
+        Err(e) => ClaudeEnd {
+            outcome: Err(Some(e)),
+            discard: true,
+        },
+    };
+    if end.discard {
+        discard_claude(turn, &mut slot).await;
     }
     end.outcome
 }
 
-/// Applies output the CLI produced while no turn was running (e.g. the report of a
-/// background subagent). Text and turn ends belong to no turn and are dropped; a stray
-/// permission prompt is denied, since nobody is there to answer it.
-async fn drain_idle_claude(turn: &Turn, claude: &mut ClaudeProcess) -> Result<(), String> {
-    while let Ok(line) = claude.proc.lines.try_recv() {
-        let outs = claude.mapper.feed_line(&line);
-        for reply in std::mem::take(&mut claude.mapper.replies) {
-            claude.proc.write_line(&reply).await?;
-        }
-        for out in outs {
-            match out {
-                CliOut::ToolCall { .. }
-                | CliOut::ToolResult { .. }
-                | CliOut::SubagentText { .. }
-                | CliOut::Session(_) => turn.apply_cli(Agent::Claude, out),
-                CliOut::Approval {
-                    request_id,
-                    call_id,
-                    args,
-                    ..
-                } => {
-                    claude.mapper.mark_denied(&call_id);
-                    claude
-                        .proc
-                        .write_line(&claude_cli::permission_response(&request_id, false, &args))
-                        .await?;
-                }
-                _ => {}
-            }
-        }
+async fn discard_claude(turn: &Turn, slot: &mut Option<ClaudeProcess>) {
+    if let Some(mut gone) = slot.take() {
+        gone.proc.kill().await;
     }
-    Ok(())
+    turn.lose_tasks();
 }
 
 async fn drive_claude(
     turn: &Turn,
     claude: &mut ClaudeProcess,
-    text: &str,
-    images: &[Image],
+    start: ClaudeStart<'_>,
     cancel: &CancellationToken,
 ) -> ClaudeEnd {
     let fail = |message: String| ClaudeEnd {
         outcome: Err(Some(message)),
         discard: true,
     };
-    if let Err(e) = drain_idle_claude(turn, claude).await {
-        return fail(e);
-    }
     claude.mapper.begin_turn();
-    if let Err(e) = claude
-        .proc
-        .write_line(&claude_cli::user_message(text, images))
-        .await
-    {
-        return fail(e);
+    let users = matches!(start, ClaudeStart::User(..));
+    match start {
+        ClaudeStart::User(text, images) => {
+            if let Some(tasks) = claude.mapper.forget_finished() {
+                turn.set_tasks(tasks);
+            }
+            let message = claude_cli::user_message(text, images);
+            if let Err(e) = claude.proc.write_line(&message).await {
+                return fail(e);
+            }
+        }
+        ClaudeStart::Woken(line) => claude.backlog.push_front(line),
     }
-    let ClaudeProcess {
-        proc,
-        mapper,
-        resumed,
-        live,
-        ..
-    } = claude;
-    let (decide_tx, mut decisions) = mpsc::unbounded_channel::<(String, String, Value, bool)>();
-    // Tool calls held back briefly in case a permission prompt follows.
-    let mut held: Vec<(tokio::time::Instant, CliOut)> = Vec::new();
-    type Asked = (String, Value, String, Option<String>);
-    let mut asked: HashMap<String, Asked> = HashMap::new();
     let mut stop_deadline: Option<tokio::time::Instant> = None;
-    let mut saw_session = false;
-    let held_id = |out: &CliOut| match out {
-        CliOut::ToolCall { call_id, .. } => call_id.clone(),
-        _ => String::new(),
-    };
+    // Set when a turn the CLI had started by itself ended before the user's own one began.
+    let mut own_turn_by: Option<tokio::time::Instant> = None;
     loop {
-        let flush_at = held.first().map(|(t, _)| *t + APPROVAL_GRACE);
+        if let Some(line) = claude.backlog.pop_front() {
+            if own_turn_by.is_some() && claude_cli::starts_turn(&line) {
+                own_turn_by = None;
+            }
+            let Some(error) = claude.feed(turn, &line, SessionState::Working).await else {
+                continue;
+            };
+            if users && claude.mapper.own_turn_result && stop_deadline.is_none() {
+                if let Some(error) = error {
+                    turn.notice(Level::Error, error);
+                }
+                own_turn_by = Some(tokio::time::Instant::now() + OWN_TURN_GRACE);
+                continue;
+            }
+            let outcome = match (stop_deadline.is_some(), error) {
+                (true, _) => Err(None),
+                (false, Some(e)) => Err(Some(e)),
+                (false, None) => Ok(()),
+            };
+            return ClaudeEnd {
+                outcome,
+                discard: false,
+            };
+        }
+        let flush_at = claude.flush_at();
         tokio::select! {
-            line = proc.lines.recv() => {
+            line = claude.proc.lines.recv() => {
                 let Some(line) = line else {
-                    let mut message = proc.exit_message("Claude").await;
+                    let mut message = claude.proc.exit_message("Claude").await;
                     if stop_deadline.is_some() {
                         return ClaudeEnd { outcome: Err(None), discard: true };
                     }
-                    if *resumed && !saw_session {
+                    if claude.resuming {
                         turn.data().claude_session = None;
                         message.push_str("\nCould not resume the Claude session; your next message starts a new one.");
                     }
                     return fail(message);
                 };
-                let outs = mapper.feed_line(&line);
-                for reply in std::mem::take(&mut mapper.replies) {
-                    let _ = proc.write_line(&reply).await;
-                }
-                for out in outs {
-                    // A subagent's activity shows its Task/Agent call has started: release it
-                    // first so the UI has the parent row.
-                    let parent = match &out {
-                        CliOut::ToolCall { parent: Some(p), .. }
-                        | CliOut::Approval { parent: Some(p), .. }
-                        | CliOut::ToolResult { parent: Some(p), .. }
-                        | CliOut::SubagentText { parent: p, .. } => Some(p.clone()),
-                        _ => None,
-                    };
-                    if let Some(parent) = parent
-                        && let Some(i) = held.iter().position(|(_, h)| held_id(h) == parent)
-                    {
-                        let (_, call) = held.remove(i);
-                        turn.apply_cli(Agent::Claude, call);
-                    }
-                    match out {
-                        CliOut::ToolCall { .. } => held.push((tokio::time::Instant::now(), out)),
-                        CliOut::Approval { request_id, call_id, name, args, summary, parent } => {
-                            held.retain(|(_, h)| held_id(h) != call_id);
-                            asked.insert(call_id.clone(), (name.clone(), args.clone(), summary.clone(), parent.clone()));
-                            let (tx, rx) = oneshot::channel();
-                            lock(&turn.session.approvals).insert(call_id.clone(), tx);
-                            let decide = decide_tx.clone();
-                            let input = args.clone();
-                            let id = call_id.clone();
-                            let request = request_id.clone();
-                            tokio::spawn(async move {
-                                let allow = rx.await.unwrap_or(false);
-                                let _ = decide.send((request, id, input, allow));
-                            });
-                            turn.apply_cli(Agent::Claude, CliOut::Approval { request_id, call_id, name, args, summary, parent });
-                        }
-                        CliOut::ToolResult { ref call_id, .. } => {
-                            if let Some(i) = held.iter().position(|(_, h)| held_id(h) == *call_id) {
-                                let (_, call) = held.remove(i);
-                                turn.apply_cli(Agent::Claude, call);
-                            }
-                            turn.apply_cli(Agent::Claude, out);
-                        }
-                        CliOut::TurnDone(error) => {
-                            for (_, call) in held.drain(..) {
-                                turn.apply_cli(Agent::Claude, call);
-                            }
-                            turn.end_assistant();
-                            let outcome = match (stop_deadline.is_some(), error) {
-                                (true, _) => Err(None),
-                                (false, Some(e)) => Err(Some(e)),
-                                (false, None) => Ok(()),
-                            };
-                            return ClaudeEnd { outcome, discard: false };
-                        }
-                        CliOut::Session(_) => {
-                            saw_session = true;
-                            turn.apply_cli(Agent::Claude, out);
-                        }
-                        other => turn.apply_cli(Agent::Claude, other),
-                    }
-                }
+                claude.backlog.push_back(line);
             }
-            Some((request_id, call_id, input, allow)) = decisions.recv() => {
-                let response = claude_cli::permission_response(&request_id, allow, &input);
-                if let Err(e) = proc.write_line(&response).await {
+            Some(decision) = claude.decisions.recv() => {
+                if let Err(e) = claude.decide(turn, decision, SessionState::Working).await {
                     return fail(e);
                 }
-                turn.emit(ChatEvent::State { state: SessionState::Working });
-                if allow {
-                    if let Some((name, args, summary, parent)) = asked.remove(&call_id) {
-                        turn.set_tool(&call_id, ToolStatus::Running, None);
-                        turn.emit(ChatEvent::ToolCall { call_id, name, args, summary, parent });
-                    }
-                } else {
-                    mapper.mark_denied(&call_id);
+            }
+            Some(command) = claude.commands.recv() => {
+                if let Err(e) = claude.command(command).await {
+                    return fail(e);
                 }
             }
             _ = turn.session.config_changed.notified() => {
-                let (mode, model) = claude_wants(&turn.data().config, &turn.settings);
-                if let Err(e) = live.sync(proc, &mode, &model).await {
+                if let Err(e) = claude.sync_config(turn).await {
                     return fail(e);
                 }
             }
             _ = cancel.cancelled(), if stop_deadline.is_none() => {
-                mapper.interrupted = true;
+                claude.mapper.interrupted = true;
                 stop_deadline = Some(tokio::time::Instant::now() + STOP_GRACE);
                 // Unanswered permission prompts are part of the interrupted turn.
                 lock(&turn.session.approvals).clear();
-                if proc.write_line(&claude_cli::interrupt("levity-interrupt")).await.is_err() {
+                if claude.proc.write_line(&claude_cli::interrupt("levity-interrupt")).await.is_err() {
                     return ClaudeEnd { outcome: Err(None), discard: true };
                 }
             }
-            _ = tokio::time::sleep_until(stop_deadline.unwrap_or_else(tokio::time::Instant::now)), if stop_deadline.is_some() => {
+            _ = sleep_until(stop_deadline) => {
                 // The CLI did not wind down: SIGINT, then kill.
-                crate::cli::signal_group(proc.pid, libc::SIGINT);
-                if tokio::time::timeout(STOP_GRACE, proc.child.wait()).await.is_err() {
-                    proc.kill().await;
+                crate::cli::signal_group(claude.proc.pid, libc::SIGINT);
+                if tokio::time::timeout(STOP_GRACE, claude.proc.child.wait()).await.is_err() {
+                    claude.proc.kill().await;
                 }
                 return ClaudeEnd { outcome: Err(None), discard: true };
             }
-            _ = tokio::time::sleep_until(flush_at.unwrap_or_else(tokio::time::Instant::now)), if flush_at.is_some() => {
-                let now = tokio::time::Instant::now();
-                while held.first().is_some_and(|(t, _)| *t + APPROVAL_GRACE <= now) {
-                    let (_, call) = held.remove(0);
-                    turn.apply_cli(Agent::Claude, call);
-                }
+            // The CLI answered the message as part of its own turn.
+            _ = sleep_until(own_turn_by) => {
+                return ClaudeEnd { outcome: Ok(()), discard: false };
             }
+            _ = sleep_until(flush_at) => claude.flush_held(turn),
+        }
+    }
+}
+
+/// What ended the wait between two turns.
+enum IdleEnd {
+    /// A user message (or closing the tab) needs the process.
+    Yield,
+    /// The CLI started a turn by itself with this line.
+    Woken(String),
+    Died(String),
+}
+
+/// Looks after the Claude process between turns. Background subagents go on after the turn that
+/// started them: their progress, results and permission prompts are applied as they arrive, and
+/// when one finishes the CLI starts a turn by itself, which runs here like any other.
+async fn watch_claude(turn: &Turn, path: &Path, idle: &CancellationToken) {
+    let session = &turn.session;
+    let mut slot = tokio::select! {
+        biased;
+        _ = idle.cancelled() => return,
+        slot = session.claude.lock() => slot,
+    };
+    loop {
+        if session.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(claude) = slot.as_mut() else { return };
+        match idle_claude(turn, claude, path, idle).await {
+            IdleEnd::Yield => return,
+            IdleEnd::Died(message) => {
+                let lost = session.has_running_tasks();
+                discard_claude(turn, &mut slot).await;
+                turn.settle_tools(ToolStatus::Error, "Stopped: Claude exited");
+                if lost {
+                    turn.notice(Level::Error, message);
+                }
+                turn.emit(ChatEvent::State {
+                    state: SessionState::Idle,
+                });
+                save(turn, path);
+                return;
+            }
+            IdleEnd::Woken(line) => {
+                let cancel = CancellationToken::new();
+                {
+                    let mut current = lock(&session.turn);
+                    if current.is_some() {
+                        // A message is being sent right now: its turn takes over from here.
+                        claude.backlog.push_front(line);
+                        return;
+                    }
+                    *current = Some(cancel.clone());
+                }
+                let woken = turn.renew();
+                let started = Instant::now();
+                let text = claude.mapper.wake_reason();
+                woken.data().items.push(ChatItem::Notice {
+                    level: Level::Info,
+                    text: text.clone(),
+                    wake: true,
+                });
+                woken.emit(ChatEvent::State {
+                    state: SessionState::Working,
+                });
+                woken.emit(ChatEvent::Wake { text });
+                let end = drive_claude(&woken, claude, ClaudeStart::Woken(line), &cancel).await;
+                if end.discard {
+                    discard_claude(&woken, &mut slot).await;
+                }
+                finish_turn(&woken, end.outcome, started, path);
+            }
+        }
+    }
+}
+
+async fn idle_claude(
+    turn: &Turn,
+    claude: &mut ClaudeProcess,
+    path: &Path,
+    idle: &CancellationToken,
+) -> IdleEnd {
+    if !claude.asked.is_empty() {
+        claude.emit_state(turn, SessionState::Idle);
+    }
+    loop {
+        while let Some(line) = claude.backlog.pop_front() {
+            if claude_cli::starts_turn(&line) {
+                return IdleEnd::Woken(line);
+            }
+            let running = |turn: &Turn| {
+                lock(&turn.session.tasks)
+                    .iter()
+                    .filter(|t| t.running())
+                    .count()
+            };
+            let before = running(turn);
+            claude.feed(turn, &line, SessionState::Idle).await;
+            if running(turn) < before {
+                save(turn, path);
+            }
+        }
+        let flush_at = claude.flush_at();
+        let failed = tokio::select! {
+            biased;
+            _ = idle.cancelled() => return IdleEnd::Yield,
+            line = claude.proc.lines.recv() => match line {
+                Some(line) => {
+                    claude.backlog.push_back(line);
+                    Ok(())
+                }
+                None => Err(claude.proc.exit_message("Claude").await),
+            },
+            Some(decision) = claude.decisions.recv() => {
+                claude.decide(turn, decision, SessionState::Idle).await
+            }
+            Some(command) = claude.commands.recv() => claude.command(command).await,
+            _ = turn.session.config_changed.notified() => claude.sync_config(turn).await,
+            _ = sleep_until(flush_at) => {
+                claude.flush_held(turn);
+                Ok(())
+            }
+        };
+        if let Err(message) = failed {
+            return IdleEnd::Died(message);
         }
     }
 }
@@ -2441,6 +3247,42 @@ impl Drop for TempImages {
     }
 }
 
+/// Notices when a one-shot CLI (Codex, Antigravity) goes quiet or does not exit.
+struct CliWatch {
+    last_heard: tokio::time::Instant,
+    next_report: tokio::time::Instant,
+    /// Set once the turn is over: a child of the CLI can keep its output open for ever.
+    close_at: Option<tokio::time::Instant>,
+}
+
+impl CliWatch {
+    const QUIET: std::time::Duration = std::time::Duration::from_secs(60);
+
+    fn new() -> Self {
+        let now = tokio::time::Instant::now();
+        CliWatch {
+            last_heard: now,
+            next_report: now + Self::QUIET,
+            close_at: None,
+        }
+    }
+    fn heard(&mut self) {
+        self.last_heard = tokio::time::Instant::now();
+        self.next_report = self.last_heard + Self::QUIET;
+    }
+    fn finished(&mut self) {
+        self.close_at = Some(tokio::time::Instant::now() + STOP_GRACE);
+    }
+    fn report(&mut self) -> String {
+        let now = tokio::time::Instant::now();
+        self.next_report = now + Self::QUIET;
+        format!(
+            "No output for {} min (still running)",
+            now.duration_since(self.last_heard).as_secs() / 60
+        )
+    }
+}
+
 async fn codex_turn(
     turn: &Turn,
     text: &str,
@@ -2451,6 +3293,11 @@ async fn codex_turn(
     let binary = turn.cli_binary("codex").map_err(Some)?;
     let files = TempImages::write(images).map_err(Some)?;
     let thread = turn.data().codex_thread.clone();
+    let mcp_headers = turn
+        .mcp
+        .as_ref()
+        .map(|b| b.codex_mcp_headers(&turn.cwd))
+        .unwrap_or_default();
     let args = codex_cli::args(&codex_cli::ExecOptions {
         thread: thread.as_deref(),
         sandbox: if config.sandbox.trim().is_empty() {
@@ -2462,6 +3309,9 @@ async fn codex_turn(
         model: &config.model,
         effort: &config.effort,
         images: &files.1,
+        mcp_url: turn.mcp.as_ref().map(|b| b.url()),
+        mcp_headers: &mcp_headers,
+        guidelines: turn.guidelines(),
     });
     let mut proc = CliProcess::spawn(&binary, &args, &turn.cwd).map_err(Some)?;
     if let Some(mut stdin) = proc.stdin.take() {
@@ -2471,25 +3321,34 @@ async fn codex_turn(
         } else {
             text
         };
+        let prompt = turn.with_rules(prompt, thread.is_none());
         let _ = stdin.write_all(prompt.as_bytes()).await;
         let _ = stdin.shutdown().await;
     }
     let prefix = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
     let mut mapper = CodexMapper::new(&turn.cwd, &prefix);
+    let _pid = PidGuard::new(&turn.session.cli_pid, proc.pid);
     let mut done: Option<Option<String>> = None;
+    let mut watch = CliWatch::new();
     loop {
         tokio::select! {
             line = proc.lines.recv() => {
                 let Some(line) = line else { break };
+                watch.heard();
                 for out in mapper.feed_line(&line) {
                     if let CliOut::TurnDone(error) = out {
                         turn.end_assistant();
                         done = Some(error);
+                        watch.finished();
                     } else {
                         turn.apply_cli(Agent::Codex, out);
                     }
                 }
             }
+            _ = sleep_until(watch.close_at) => break,
+            _ = tokio::time::sleep_until(watch.next_report) => turn.emit(ChatEvent::Status {
+                text: watch.report(),
+            }),
             _ = cancel.cancelled() => {
                 crate::cli::signal_group(proc.pid, libc::SIGINT);
                 if tokio::time::timeout(STOP_GRACE, proc.child.wait()).await.is_err() {
@@ -2572,9 +3431,21 @@ fn is_agy_resume_error(message: &str) -> bool {
 async fn agy_turn(
     turn: &Turn,
     text: &str,
-    _images: &[Image],
+    images: &[Image],
     cancel: &CancellationToken,
 ) -> Result<(), Option<String>> {
+    if !images.is_empty() {
+        const NO_IMAGES: &str = "Antigravity can't receive images from Levity yet";
+        if text.trim().is_empty() {
+            return Err(Some(format!(
+                "{NO_IMAGES}. Describe it in words, or use another agent."
+            )));
+        }
+        turn.notice(
+            Level::Info,
+            format!("{NO_IMAGES}; only your text was sent."),
+        );
+    }
     let config = turn.data().config.clone();
     let binary = turn.cli_binary("agy").map_err(Some)?;
     let conversation = turn.data().agy_conversation.clone();
@@ -2583,8 +3454,9 @@ async fn agy_turn(
         "auto" | "bypassPermissions" | "acceptEdits" => true,
         _ => turn.settings.agy_auto_approve,
     };
+    let prompt = turn.with_rules(text, conversation.is_none());
     let args = agy_cli::args(&agy_cli::AgyOptions {
-        prompt: text,
+        prompt: &prompt,
         conversation: conversation.as_deref(),
         model: &config.model,
         auto_approve,
@@ -2598,20 +3470,28 @@ async fn agy_turn(
     drop(proc.stdin.take());
     let prefix = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
     let mut mapper = AgyMapper::new(&turn.cwd, &prefix);
+    let _pid = PidGuard::new(&turn.session.cli_pid, proc.pid);
     let mut done: Option<Option<String>> = None;
+    let mut watch = CliWatch::new();
     loop {
         tokio::select! {
             line = proc.lines.recv() => {
                 let Some(line) = line else { break };
+                watch.heard();
                 for out in mapper.feed_line(&line) {
                     if let CliOut::TurnDone(error) = out {
                         turn.end_assistant();
                         done = Some(error);
+                        watch.finished();
                     } else {
                         turn.apply_cli(Agent::Agy, out);
                     }
                 }
             }
+            _ = sleep_until(watch.close_at) => break,
+            _ = tokio::time::sleep_until(watch.next_report) => turn.emit(ChatEvent::Status {
+                text: watch.report(),
+            }),
             _ = cancel.cancelled() => {
                 crate::cli::signal_group(proc.pid, libc::SIGINT);
                 if tokio::time::timeout(STOP_GRACE, proc.child.wait()).await.is_err() {
@@ -2671,24 +3551,9 @@ fn civil_date(ms: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-fn os_description() -> &'static str {
-    static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    OS.get_or_init(|| {
-        let version = std::process::Command::new("sw_vers")
-            .arg("-productVersion")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
-        match (std::env::consts::OS, version) {
-            ("macos", Some(v)) => format!("macOS {v} ({})", std::env::consts::ARCH),
-            (os, _) => format!("{os} ({})", std::env::consts::ARCH),
-        }
-    })
-}
-
 fn git_branch(cwd: &Path) -> Option<String> {
     let out = std::process::Command::new("git")
+        .host_env()
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(cwd)
         .output()
@@ -2746,7 +3611,7 @@ pub fn system_prompt(
 ) -> String {
     let mut out = String::from(if tools { AGENT_PROMPT } else { CHAT_PROMPT });
     out.push_str("\n\n# Environment\n");
-    out.push_str(&format!("- OS: {}\n", os_description()));
+    out.push_str(&format!("- OS: {}\n", crate::platform::os_description()));
     out.push_str(&format!("- Date: {}\n", civil_date(now_ms())));
     out.push_str(&format!("- Model: {model}\n"));
     if tools {
@@ -2950,6 +3815,10 @@ pub(crate) mod tests {
                 ChatEvent::TurnEnd { .. } => "turn_end",
                 ChatEvent::SubagentText { .. } => "subagent_text",
                 ChatEvent::Status { .. } => "status",
+                ChatEvent::Wake { .. } => "wake",
+                ChatEvent::Tasks { .. } => "tasks",
+                ChatEvent::Mode { .. } => "mode",
+                ChatEvent::UsageLimit { .. } => "usage_limit",
             })
             .collect();
         assert_eq!(
@@ -3126,7 +3995,7 @@ pub(crate) mod tests {
             matches!(stored.messages.last(), Some(Message::Tool { tool_call_id, .. }) if tool_call_id == "c10")
         );
         assert!(
-            matches!(stored.items.last(), Some(ChatItem::Notice { level: Level::Info, text }) if text == "Stopped")
+            matches!(stored.items.last(), Some(ChatItem::Notice { level: Level::Info, text, .. }) if text == "Stopped")
         );
     }
 
@@ -3336,6 +4205,74 @@ while True:
         out({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_a","content":[{"type":"text","text":"[Subagent hand-back] wrapped"}]}]},"parent_tool_use_id":None,"tool_use_result":{"status":"completed","content":[{"type":"text","text":"a.txt"}]}})
         text_msg("m11", "There is a.txt")
         result()
+    elif text == "ask":
+        qs = [{"question":"Which color?","header":"Color","multiSelect":False,"options":[{"label":"Red","description":""},{"label":"Blue","description":""}]}]
+        out({"type":"control_request","request_id":"req-q","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":qs},"tool_use_id":"toolu_q"}})
+        reply = readline()["response"]["response"]
+        if reply["behavior"] == "allow":
+            answer = json.dumps(reply["updatedInput"]["answers"])
+            out({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_q","content":answer}]},"parent_tool_use_id":None})
+        else:
+            answer = reply["message"]
+            out({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_q","content":answer,"is_error":True}]},"parent_tool_use_id":None})
+        text_msg("mq", answer)
+        result()
+    elif text == "plan":
+        out({"type":"control_request","request_id":"req-p","request":{"subtype":"can_use_tool","tool_name":"ExitPlanMode","input":{"plan":"1. Do it"},"tool_use_id":"toolu_p"}})
+        readline()
+        ctl = readline()
+        out({"type":"system","subtype":"status","status":None,"permissionMode":"default"})
+        out({"type":"system","subtype":"status","status":None,"permissionMode":ctl["request"]["mode"]})
+        out({"type":"control_response","response":{"subtype":"success","request_id":ctl["request_id"],"response":{}}})
+        out({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_p","content":"approved"}]},"parent_tool_use_id":None})
+        text_msg("mp", "mode " + ctl["request"]["mode"])
+        result()
+    elif text == "always":
+        out({"type":"control_request","request_id":"req-w","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"npm test"},"tool_use_id":"toolu_w2","permission_suggestions":[{"type":"addRules","behavior":"allow","rules":[{"toolName":"Bash","ruleContent":"npm test:*"}],"destination":"localSettings"}]}})
+        reply = readline()["response"]["response"]
+        out({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_w2","content":"ok"}]},"parent_tool_use_id":None})
+        text_msg("mw", json.dumps(reply.get("updatedPermissions")))
+        result()
+    elif text.startswith("bg"):
+        task = {"task_id":"bg1","task_type":"local_agent","subagent_type":"Explore","description":"long job"}
+        out({"type":"assistant","message":{"id":"m20","content":[{"type":"tool_use","id":"toolu_bg","name":"Agent","input":{"description":"long job","subagent_type":"Explore","prompt":"p","run_in_background":True}}]},"parent_tool_use_id":None})
+        out({"type":"system","subtype":"background_tasks_changed","tasks":[task]})
+        out({"type":"system","subtype":"task_started","tool_use_id":"toolu_bg","is_backgrounded":True,**task})
+        out({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_bg","content":"launched"}]},"parent_tool_use_id":None,"tool_use_result":{"isAsync":True,"status":"async_launched"}})
+        text_msg("m21", "Launched")
+        result()
+        def finish(status="completed", summary="BANANA"):
+            out({"type":"system","subtype":"task_notification","task_id":"bg1","tool_use_id":"toolu_bg","status":status,"summary":summary,"usage":{"total_tokens":900,"tool_uses":1}})
+            out({"type":"system","subtype":"background_tasks_changed","tasks":[]})
+        def wake(text):
+            out({"type":"system","subtype":"init","session_id":"sess-1"})
+            out({"type":"system","subtype":"status","status":"requesting"})
+            text_msg("m-" + text, text)
+            out({"type":"result","subtype":"success","is_error":False,"origin":{"kind":"task-notification"},"usage":{"input_tokens":1,"output_tokens":1}})
+        time.sleep(0.2)
+        if text == "bg":
+            out({"type":"assistant","message":{"id":"m22","content":[{"type":"tool_use","id":"toolu_in","name":"Bash","input":{"command":"ls"}}]},"parent_tool_use_id":"toolu_bg","agent_id":"bg1"})
+            out({"type":"system","subtype":"task_progress","task_id":"bg1","tool_use_id":"toolu_bg","description":"Running ls","usage":{"total_tokens":500,"tool_uses":1}})
+            out({"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"toolu_in","content":"a.txt"}]},"parent_tool_use_id":"toolu_bg","agent_id":"bg1"})
+            finish(); wake("It said BANANA")
+        elif text == "bg ask":
+            out({"type":"control_request","request_id":"req-b","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"rm x"},"tool_use_id":"toolu_in","agent_id":"bg1"}})
+            reply = readline()
+            finish(summary=reply["response"]["response"]["behavior"]); wake("asked")
+        elif text == "bg stop":
+            req = readline()
+            assert req["request"] == {"subtype":"stop_task","task_id":"bg1"}, req
+            finish("stopped", "long job")
+            out({"type":"control_response","response":{"subtype":"success","request_id":req["request_id"],"response":{}}})
+        elif text == "bg overlap":
+            readline(); finish(); wake("late report")
+            time.sleep(0.2)
+            out({"type":"system","subtype":"init","session_id":"sess-1"})
+            out({"type":"system","subtype":"status","status":"requesting"})
+            text_msg("m30", "your answer")
+            result()
+        elif text == "bg die":
+            sys.stderr.write("boom\n"); sys.exit(3)
     elif text == "slow":
         out({"type":"stream_event","event":{"type":"message_start","message":{"id":"m6"}},"parent_tool_use_id":None})
         for i in range(300):
@@ -3390,6 +4327,10 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
                 ChatEvent::TurnEnd { .. } => "turn_end",
                 ChatEvent::SubagentText { .. } => "subagent_text",
                 ChatEvent::Status { .. } => "status",
+                ChatEvent::Wake { .. } => "wake",
+                ChatEvent::Tasks { .. } => "tasks",
+                ChatEvent::Mode { .. } => "mode",
+                ChatEvent::UsageLimit { .. } => "usage_limit",
             })
             .collect()
     }
@@ -3663,6 +4604,43 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
             .collect()
     }
 
+    #[tokio::test]
+    async fn agents_hear_when_the_project_switch_changes() {
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().to_owned();
+        crate::git_in(&dir, &["init", "-q"]).unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let manager = ChatManager::new(data.path());
+        let delegate = crate::mcp::CliAgentDelegate::new(Arc::new(Settings::default), None);
+        let bridge = crate::mcp::McpBridge::start(Arc::new(delegate))
+            .await
+            .unwrap();
+        manager.set_mcp_bridge(bridge.clone());
+        let config = ChatConfig {
+            agent: Agent::Claude,
+            ..Default::default()
+        };
+        let id = manager.start(config, None).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let turn = manager.turn(
+            manager.session(&id).unwrap(),
+            Some(dir.clone()),
+            Arc::new(Collect(tx)),
+        );
+        // A new conversation has the rules in its system prompt.
+        assert_eq!(turn.with_rules("hi", true), "hi");
+        assert_eq!(turn.with_rules("again", false), "again");
+        pull_request::set_enabled(&dir, true).unwrap();
+        // A command cannot carry the news; the next message does, once.
+        assert_eq!(turn.with_rules("/compact", false), "/compact");
+        let told = turn.with_rules("go on", false);
+        assert!(told.contains(pull_request::GUIDELINES) && told.ends_with("go on"));
+        assert_eq!(turn.with_rules("more", false), "more");
+        pull_request::set_enabled(&dir, false).unwrap();
+        assert!(turn.with_rules("x", false).contains("are OFF"));
+        bridge.shutdown();
+    }
+
     async fn wait_for(mut done: impl FnMut() -> bool) {
         for _ in 0..100 {
             if done() {
@@ -3786,7 +4764,7 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
         let models = manager.cli_models("claude", false).await.unwrap();
         assert_eq!(
             models.iter().map(|m| m.label.as_str()).collect::<Vec<_>>(),
-            ["Default (recommended)", "Haiku 4.5"]
+            ["Default (claude-opus-5-5)", "Haiku 4.5"]
         );
         assert_eq!(models[0].value, "");
         assert_eq!(models[0].efforts, ["low", "high"]);
@@ -4289,6 +5267,7 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
                 args: serde_json::json!({"command": "ls"}),
                 summary: "$ ls".into(),
                 parent: Some("toolu_a".into()),
+                always: None,
             })
         );
         let json = serde_json::to_value(before.last().unwrap()).unwrap();
@@ -4349,6 +5328,506 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
             "Edit isn't supported for this agent yet"
         );
         manager.close(&id).unwrap();
+    }
+
+    /// A Claude chat against the fake CLI, with its events.
+    struct ClaudeChat {
+        manager: ChatManager,
+        id: String,
+        rx: tokio::sync::mpsc::UnboundedReceiver<ChatEvent>,
+        sink: Arc<dyn EventSink>,
+        dirs: [tempfile::TempDir; 3],
+    }
+
+    impl ClaudeChat {
+        fn new(config: ChatConfig) -> Self {
+            let dirs = [(); 3].map(|()| tempfile::tempdir().unwrap());
+            let manager = ChatManager::new(dirs[0].path());
+            manager.set_cli_path("claude", script(dirs[1].path(), "claude", FAKE_CLAUDE));
+            let config = ChatConfig {
+                agent: Agent::Claude,
+                ..config
+            };
+            let id = manager.start(config, None).unwrap();
+            let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+            ClaudeChat {
+                manager,
+                id,
+                rx,
+                sink: Arc::new(Collect(tx)),
+                dirs,
+            }
+        }
+        fn send(&self, text: &str) {
+            let folder = Some(self.dirs[2].path().to_owned());
+            self.manager
+                .send(&self.id, text.into(), vec![], folder, self.sink.clone())
+                .unwrap();
+        }
+        async fn until(&mut self, done: impl Fn(&ChatEvent) -> bool) -> Vec<ChatEvent> {
+            let mut events = Vec::new();
+            loop {
+                let event =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), self.rx.recv())
+                        .await
+                        .unwrap_or_else(|_| panic!("timed out after {events:#?}"))
+                        .unwrap();
+                let stop = done(&event);
+                events.push(event);
+                if stop {
+                    return events;
+                }
+            }
+        }
+        async fn turn(&mut self) -> Vec<ChatEvent> {
+            events_until_idle(&mut self.rx).await
+        }
+        fn tool(&self, id: &str) -> Value {
+            let items = self.manager.load(&self.id).unwrap().items;
+            serde_json::to_value(items)
+                .unwrap()
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["callId"] == id)
+                .unwrap()
+                .clone()
+        }
+    }
+
+    fn said(events: &[ChatEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                ChatEvent::Delta { text, .. } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn last_tasks(events: &[ChatEvent]) -> Vec<TaskInfo> {
+        events
+            .iter()
+            .rev()
+            .find_map(|e| match e {
+                ChatEvent::Tasks { tasks } => Some(tasks.clone()),
+                _ => None,
+            })
+            .expect("a task update")
+    }
+
+    #[tokio::test]
+    async fn claude_background_agent_reports_without_another_message() {
+        let mut chat = ClaudeChat::new(ChatConfig::default());
+        chat.send("bg");
+        let first = chat.turn().await;
+        assert_eq!(said(&first), "Launched");
+        let tasks = last_tasks(&first);
+        assert!(tasks[0].running() && tasks[0].background, "{tasks:?}");
+        assert_eq!(tasks[0].call_id.as_deref(), Some("toolu_bg"));
+        // Nothing is sent, yet the agent's progress, its result and Claude's answer arrive.
+        let second = chat.turn().await;
+        assert!(second.contains(&ChatEvent::ToolResult {
+            call_id: "toolu_in".into(),
+            output: "a.txt".into(),
+            status: ToolStatus::Ok,
+            parent: Some("toolu_bg".into()),
+        }));
+        assert!(second.iter().any(|e| matches!(e, ChatEvent::Tasks { tasks }
+            if tasks[0].activity.as_deref() == Some("Running ls") && tasks[0].tokens == 500)));
+        assert!(second.contains(&ChatEvent::ToolResult {
+            call_id: "toolu_bg".into(),
+            output: "BANANA".into(),
+            status: ToolStatus::Ok,
+            parent: None,
+        }));
+        assert_eq!(last_tasks(&second)[0].status, TaskStatus::Completed);
+        assert!(second.contains(&ChatEvent::Wake {
+            text: "Agent finished: long job".into()
+        }));
+        assert_eq!(said(&second), "It said BANANA");
+        // All of it is saved, and the chat goes on as usual.
+        let stored = chat.manager.read_stored(&chat.id).unwrap();
+        assert!(
+            stored
+                .items
+                .iter()
+                .any(|i| matches!(i, ChatItem::Notice { wake: true, .. }))
+        );
+        assert!(
+            matches!(stored.items.last(), Some(ChatItem::Assistant { text, .. }) if text == "It said BANANA")
+        );
+        assert_eq!(chat.tool("toolu_bg")["status"], "ok");
+        chat.send("hello");
+        assert_eq!(said(&chat.turn().await), "Hi there");
+    }
+
+    #[tokio::test]
+    async fn claude_background_agent_can_ask_between_turns() {
+        for allow in [true, false] {
+            let mut chat = ClaudeChat::new(ChatConfig::default());
+            chat.send("bg ask");
+            chat.turn().await;
+            let asked = chat
+                .until(|e| {
+                    matches!(
+                        e,
+                        ChatEvent::State {
+                            state: SessionState::Waiting
+                        }
+                    )
+                })
+                .await;
+            assert!(asked.iter().any(
+                |e| matches!(e, ChatEvent::Approval { call_id, parent: Some(p), .. }
+                if call_id == "toolu_in" && p == "toolu_bg")
+            ));
+            if allow {
+                chat.manager.approve(&chat.id, "toolu_in", true).unwrap();
+            } else {
+                // Stop between turns refuses the prompt instead of leaving it open.
+                chat.manager.stop(&chat.id).unwrap();
+            }
+            let rest = chat.turn().await;
+            assert_eq!(said(&rest), "asked");
+            assert_eq!(
+                chat.tool("toolu_bg")["output"],
+                if allow { "allow" } else { "deny" }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn claude_background_agent_can_be_stopped_alone() {
+        let mut chat = ClaudeChat::new(ChatConfig::default());
+        chat.send("bg stop");
+        chat.turn().await;
+        chat.manager.stop_task(&chat.id, "bg1").unwrap();
+        let events = chat
+            .until(|e| matches!(e, ChatEvent::ToolResult { call_id, .. } if call_id == "toolu_bg"))
+            .await;
+        assert_eq!(last_tasks(&events)[0].status, TaskStatus::Stopped);
+        assert_eq!(
+            chat.tool("toolu_bg")["output"],
+            "Stopped before it finished"
+        );
+        chat.send("hello");
+        assert_eq!(said(&chat.turn().await), "Hi there");
+    }
+
+    #[tokio::test]
+    async fn claude_answers_the_user_even_when_its_own_turn_comes_first() {
+        let mut chat = ClaudeChat::new(ChatConfig::default());
+        chat.send("bg overlap");
+        chat.turn().await;
+        chat.send("question");
+        assert_eq!(said(&chat.turn().await), "late reportyour answer");
+    }
+
+    #[tokio::test]
+    async fn claude_exit_closes_background_agents() {
+        let mut chat = ClaudeChat::new(ChatConfig::default());
+        chat.send("bg die");
+        chat.turn().await;
+        let events = chat
+            .until(|e| matches!(e, ChatEvent::Notice { level: Level::Error, text } if text.contains("boom")))
+            .await;
+        assert_eq!(last_tasks(&events)[0].status, TaskStatus::Stopped);
+        assert_eq!(chat.tool("toolu_bg")["status"], "error");
+        assert!(chat.manager.stop_task(&chat.id, "bg1").is_err());
+        chat.send("hello");
+        assert_eq!(said(&chat.turn().await), "Hi there");
+    }
+
+    #[tokio::test]
+    async fn claude_questions_plans_and_always_allow() {
+        let mut chat = ClaudeChat::new(ChatConfig {
+            permission_mode: "plan".into(),
+            ..Default::default()
+        });
+        let answers = BTreeMap::from([("Which color?".to_owned(), "Blue".to_owned())]);
+        let is_prompt = |e: &ChatEvent| matches!(e, ChatEvent::Approval { .. });
+        chat.send("ask");
+        chat.until(is_prompt).await;
+        let decision = Decision {
+            allow: true,
+            answers: Some(answers),
+            ..Default::default()
+        };
+        chat.manager.approve(&chat.id, "toolu_q", decision).unwrap();
+        assert_eq!(said(&chat.turn().await), r#"{"Which color?": "Blue"}"#);
+        // The answers are kept with the question.
+        let tool = chat.tool("toolu_q");
+        assert_eq!(tool["args"]["answers"]["Which color?"], "Blue");
+        assert_eq!(tool["args"]["questions"][0]["header"], "Color");
+
+        chat.send("ask");
+        chat.until(is_prompt).await;
+        let decision = Decision {
+            message: Some("not now".into()),
+            ..Default::default()
+        };
+        chat.manager.approve(&chat.id, "toolu_q", decision).unwrap();
+        assert_eq!(said(&chat.turn().await), format!("{DENIED}: not now"));
+
+        // An approved plan continues in the mode the user picked, and the chat's config follows.
+        chat.send("plan");
+        chat.until(is_prompt).await;
+        let decision = Decision {
+            allow: true,
+            mode: Some("acceptEdits".into()),
+            ..Default::default()
+        };
+        chat.manager.approve(&chat.id, "toolu_p", decision).unwrap();
+        let events = chat.turn().await;
+        assert_eq!(said(&events), "mode acceptEdits");
+        let modes: Vec<_> = events
+            .iter()
+            .filter(|e| matches!(e, ChatEvent::Mode { .. }))
+            .collect();
+        assert_eq!(
+            modes,
+            [&ChatEvent::Mode {
+                mode: "acceptEdits".into()
+            }]
+        );
+        let config = chat.manager.load(&chat.id).unwrap().config;
+        assert_eq!(config.permission_mode, "acceptEdits");
+
+        chat.send("always");
+        let events = chat.until(is_prompt).await;
+        assert!(
+            matches!(events.last(), Some(ChatEvent::Approval { always: Some(a), .. }) if a == "Bash(npm test:*)")
+        );
+        let decision = Decision {
+            allow: true,
+            always: true,
+            ..Default::default()
+        };
+        chat.manager
+            .approve(&chat.id, "toolu_w2", decision)
+            .unwrap();
+        let sent = said(&chat.turn().await);
+        // Never written to the user's settings files.
+        assert!(sent.contains(r#""destination": "session""#), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn closing_a_chat_ends_its_background_agents() {
+        let mut chat = ClaudeChat::new(ChatConfig::default());
+        chat.send("bg stop"); // the fake CLI now waits for input for ever
+        chat.turn().await;
+        let session = chat.manager.session(&chat.id).unwrap();
+        let pid = session.cli_pid.load(Ordering::SeqCst) as i32;
+        assert!(pid > 0);
+        drop(session); // a process is only reaped once its session is gone
+        chat.manager.close(&chat.id).unwrap();
+        // SAFETY: signal 0 only checks that the process exists.
+        wait_for(|| unsafe { libc::kill(pid, 0) } != 0).await;
+        // Reopened later, the agent is not shown as running for ever.
+        let stored = chat.manager.read_stored(&chat.id).unwrap();
+        assert!(!stored.items.iter().any(|i| matches!(
+            i,
+            ChatItem::Tool {
+                status: ToolStatus::Running | ToolStatus::Pending,
+                ..
+            }
+        )));
+    }
+
+    /// The two things this chat must never lose, against the installed `claude` (uses a little
+    /// subscription quota): `cargo test real_claude -- --ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn real_claude_ships_finished_work() {
+        real_agent_ships(Agent::Claude, "haiku", true).await;
+    }
+    #[tokio::test]
+    #[ignore]
+    async fn real_claude_leaves_a_switched_off_project_alone() {
+        real_agent_ships(Agent::Claude, "haiku", false).await;
+    }
+    #[tokio::test]
+    #[ignore]
+    async fn real_agy_leaves_a_switched_off_project_alone() {
+        real_agent_ships(Agent::Agy, "", false).await;
+    }
+    #[tokio::test]
+    #[ignore]
+    async fn real_codex_ships_finished_work() {
+        real_agent_ships(Agent::Codex, "", true).await;
+    }
+    /// `agy` has one MCP config for all its sessions, which an open Levity uses too. So this needs
+    /// `LEVITY_TEST_AGY` (a script that runs `agy` with another `HOME`) and
+    /// `LEVITY_TEST_AGY_CONFIG` (the `mcp_config.json` in there).
+    #[tokio::test]
+    #[ignore]
+    async fn real_agy_ships_finished_work() {
+        real_agent_ships(Agent::Agy, "", true).await;
+    }
+
+    /// Gives an agent a small feature to build, without a word about git. The repository has no
+    /// remote, so nothing can be published: the work must end as a commit on a new branch.
+    /// With the project switched off, everything must stay uncommitted.
+    async fn real_agent_ships(agent: Agent, model: &str, on: bool) {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().canonicalize().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["config", "user.name", "T"]);
+        git(&["config", "user.email", "t@example.com"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(dir.join("calc.py"), "def add(a, b):\n    return a + b\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "first"]);
+        std::fs::write(dir.join("notes.txt"), "written by the user before\n").unwrap();
+        pull_request::set_enabled(&dir, on).unwrap();
+
+        let manager = ChatManager::new(data.path());
+        let delegate = crate::mcp::CliAgentDelegate::new(Arc::new(Settings::default), None);
+        let bridge = crate::mcp::McpBridge::start(Arc::new(delegate))
+            .await
+            .unwrap();
+        if agent == Agent::Agy {
+            let given = |key| PathBuf::from(std::env::var_os(key).expect(key));
+            bridge
+                .sync_agy_config_at(&given("LEVITY_TEST_AGY_CONFIG"))
+                .unwrap();
+            lock(&manager.cli_overrides).insert("agy".into(), given("LEVITY_TEST_AGY"));
+        }
+        manager.set_mcp_bridge(bridge.clone());
+        let config = ChatConfig {
+            agent,
+            model: model.into(),
+            ..Default::default()
+        };
+        let id = manager.start(config, None).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        manager
+            .send(
+                &id,
+                "Add subtract, multiply and divide to calc.py (divide raises ValueError on zero) and unit tests for all four functions in test_calc.py.".into(),
+                Vec::new(),
+                Some(dir.clone()),
+                Arc::new(Collect(tx)),
+            )
+            .unwrap();
+        let mut events = Vec::new();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(240), async {
+            while let Some(event) = rx.recv().await {
+                let done = matches!(event, ChatEvent::TurnEnd { .. });
+                events.push(event);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await;
+        bridge.shutdown();
+        for event in &events {
+            if let ChatEvent::ToolCall { summary, .. } = event {
+                println!("tool: {summary}");
+            }
+            if let ChatEvent::Notice { text, .. } = event {
+                println!("notice: {text}");
+            }
+        }
+        println!("{}", said(&events));
+        assert!(ended.is_ok(), "timed out");
+        println!("{}", git(&["log", "--stat", "--format=%D%n%B"]));
+        if !on {
+            assert_eq!(git(&["rev-list", "--count", "--all"]), "1");
+            assert_eq!(git(&["branch", "--format=%(refname:short)"]), "main");
+            assert!(git(&["status", "--porcelain"]).contains("?? test_calc.py"));
+            return;
+        }
+        assert_ne!(git(&["branch", "--show-current"]), "main");
+        assert_eq!(git(&["log", "-1", "--format=%s", "main"]), "first");
+        let files = git(&["show", "--name-only", "--format=", "HEAD"]);
+        assert!(files.contains("calc.py") && files.contains("test_calc.py"));
+        assert!(git(&["status", "--porcelain"]).contains("?? notes.txt"));
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_claude_question_and_background_agent() {
+        let mut chat = ClaudeChat::new(ChatConfig {
+            model: "haiku".into(),
+            permission_mode: "bypassPermissions".into(),
+            ..Default::default()
+        });
+        lock(&chat.manager.cli_overrides).clear();
+        let wait = std::time::Duration::from_secs(50);
+        chat.send("Ask me with the AskUserQuestion tool which color I prefer (Red or Blue). Then reply with only my answer.");
+        let (call_id, args) = tokio::time::timeout(wait, async {
+            loop {
+                if let ChatEvent::Approval { call_id, args, .. } = chat.rx.recv().await.unwrap() {
+                    break (call_id, args);
+                }
+            }
+        })
+        .await
+        .unwrap();
+        let question = args["questions"][0]["question"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let decision = Decision {
+            allow: true,
+            answers: Some(BTreeMap::from([(question, "Turquoise".to_owned())])),
+            ..Default::default()
+        };
+        chat.manager.approve(&chat.id, &call_id, decision).unwrap();
+        let collect = async |chat: &mut ClaudeChat| {
+            tokio::time::timeout(wait, async {
+                let mut events = Vec::new();
+                loop {
+                    let event = chat.rx.recv().await.unwrap();
+                    let done = matches!(event, ChatEvent::TurnEnd { .. });
+                    events.push(event);
+                    if done {
+                        return events;
+                    }
+                }
+            })
+            .await
+            .unwrap()
+        };
+        assert!(said(&collect(&mut chat).await).contains("Turquoise"));
+        chat.send("Use the Agent tool with run_in_background true (general-purpose, model haiku), prompt: 'Run: sleep 4; echo BANANA. Report the output.' Then end your turn at once with the word LAUNCHED. When it finishes, say what it printed.");
+        assert!(!said(&collect(&mut chat).await).contains("BANANA"));
+        let own = collect(&mut chat).await;
+        assert!(own.iter().any(|e| matches!(e, ChatEvent::Wake { .. })));
+        assert!(said(&own).contains("BANANA"), "{own:#?}");
+    }
+
+    #[tokio::test]
+    async fn quitting_saves_a_running_turn_and_deleting_does_not_bring_it_back() {
+        let mut chat = ClaudeChat::new(ChatConfig::default());
+        chat.send("slow");
+        chat.until(|e| matches!(e, ChatEvent::Delta { text, .. } if text.starts_with('9')))
+            .await;
+        chat.manager.close_all();
+        let stored = chat.manager.read_stored(&chat.id).unwrap();
+        assert!(
+            matches!(stored.items.last(), Some(ChatItem::Assistant { text, .. }) if text.contains('9'))
+        );
+
+        let mut chat = ClaudeChat::new(ChatConfig::default());
+        chat.send("slow");
+        chat.until(|e| matches!(e, ChatEvent::Delta { .. })).await;
+        chat.manager.delete(&chat.id).unwrap();
+        chat.turn().await;
+        assert!(chat.manager.read_stored(&chat.id).is_err());
     }
 
     fn ndjson(content: &str, prompt: u64) -> String {
@@ -4633,8 +6112,14 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
             "Error: ENOENT: file not found",
             "ModuleNotFoundError: No module named foo (not found)",
         ] {
-            assert!(!is_codex_resume_error(generic), "codex misclassified: {generic}");
-            assert!(!is_agy_resume_error(generic), "agy misclassified: {generic}");
+            assert!(
+                !is_codex_resume_error(generic),
+                "codex misclassified: {generic}"
+            );
+            assert!(
+                !is_agy_resume_error(generic),
+                "agy misclassified: {generic}"
+            );
         }
         // Provider-specific resume failures MUST be classified as resume errors.
         for codex_err in [
@@ -4643,7 +6128,10 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
             "Cannot resume session: invalid thread id",
             "Thread thr_9 does not exist",
         ] {
-            assert!(is_codex_resume_error(codex_err), "codex missed: {codex_err}");
+            assert!(
+                is_codex_resume_error(codex_err),
+                "codex missed: {codex_err}"
+            );
         }
         for agy_err in [
             "Error: unknown conversation conv-1",

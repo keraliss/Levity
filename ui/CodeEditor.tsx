@@ -1,5 +1,15 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import { EditorState, type Extension } from "@codemirror/state";
+import {
+  useLayoutEffect,
+  useCallback,
+  useDeferredValue,
+  lazy,
+  Suspense,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { Compartment, EditorState, StateEffect } from "@codemirror/state";
 import {
   EditorView,
   drawSelection,
@@ -15,6 +25,7 @@ import {
   indentWithTab,
 } from "@codemirror/commands";
 import {
+  HighlightStyle,
   bracketMatching,
   foldGutter,
   indentOnInput,
@@ -23,61 +34,60 @@ import {
 } from "@codemirror/language";
 import { searchKeymap, highlightSelectionMatches } from "@codemirror/search";
 import { oneDark } from "@codemirror/theme-one-dark";
-import { javascript } from "@codemirror/lang-javascript";
-import { python } from "@codemirror/lang-python";
-import { rust } from "@codemirror/lang-rust";
-import { json } from "@codemirror/lang-json";
-import { markdown } from "@codemirror/lang-markdown";
-import { css } from "@codemirror/lang-css";
-import { html } from "@codemirror/lang-html";
+import { tags } from "@lezer/highlight";
+import { useDefinitions, type Navigation } from "./DefinitionNavigation";
+import { fileLanguage } from "./definitions";
+import { indentationMarkers } from "@replit/codemirror-indentation-markers";
+import { bracketColors, changeGutter } from "./editorDecorations";
+import { EditorNavigation } from "./EditorNavigation";
+import { InlineEdit, type EditTarget } from "./InlineEdit";
+import { call } from "./ipc";
+import { hasModifier, shortcut } from "./keys";
 import {
   ArrowUpRight,
   Check,
-  Code2,
+  WrapText,
+  WandSparkles,
+  Minus,
+  Plus,
   RefreshCw,
   Save,
   Sparkles,
   X,
 } from "lucide-react";
 
-function languageExtension(path: string): { label: string; ext: Extension[] } {
-  const lower = path.toLowerCase();
-  const name = lower.split(/[\\/]/).pop() ?? lower;
-  const dot = name.lastIndexOf(".");
-  const ext = dot >= 0 ? name.slice(dot + 1) : "";
-  switch (ext) {
-    case "ts":
-      return { label: "TypeScript", ext: [javascript({ typescript: true })] };
-    case "tsx":
-      return {
-        label: "TSX",
-        ext: [javascript({ typescript: true, jsx: true })],
-      };
-    case "js":
-    case "mjs":
-    case "cjs":
-      return { label: "JavaScript", ext: [javascript()] };
-    case "jsx":
-      return { label: "JSX", ext: [javascript({ jsx: true })] };
-    case "rs":
-      return { label: "Rust", ext: [rust()] };
-    case "py":
-      return { label: "Python", ext: [python()] };
-    case "json":
-      return { label: "JSON", ext: [json()] };
-    case "md":
-    case "markdown":
-      return { label: "Markdown", ext: [markdown()] };
-    case "css":
-      return { label: "CSS", ext: [css()] };
-    case "html":
-    case "htm":
-    case "svg":
-      return { label: "HTML", ext: [html()] };
-    default:
-      return { label: ext ? ext.toUpperCase() : "Plain text", ext: [] };
-  }
+const MarkdownPreview = lazy(() =>
+  import("./MarkdownPreview").then((m) => ({ default: m.MarkdownPreview })),
+);
+type Mode = "Code" | "Split" | "Preview";
+export type EditorMemory = {
+  anchor: number;
+  head: number;
+  scrollTop: number;
+  scrollLeft: number;
+  mode: Mode;
+  previewTop: number;
+  seq?: number;
+  accepted: string[];
+};
+const fontKey = "levity.editor.fontSize";
+const defaultSize = 13;
+const minSize = 10;
+const maxSize = 32;
+
+function readFontSize() {
+  const size = Number(localStorage.getItem(fontKey));
+  return Number.isInteger(size) && size >= minSize && size <= maxSize
+    ? size
+    : defaultSize;
 }
+
+// The shell mode tags both assignments and $expansions as definitions.
+const shellColors = syntaxHighlighting(
+  HighlightStyle.define([
+    { tag: tags.definition(tags.variableName), color: "#61afef" },
+  ]),
+);
 
 const levityTheme = EditorView.theme(
   {
@@ -85,7 +95,7 @@ const levityTheme = EditorView.theme(
       height: "100%",
       backgroundColor: "#151515",
       color: "var(--text-primary, #e0e0e0)",
-      fontSize: "13px",
+      fontSize: "inherit",
       fontFamily: '"SFMono-Regular", Menlo, Monaco, Consolas, monospace',
     },
     ".cm-scroller": {
@@ -135,6 +145,15 @@ const levityTheme = EditorView.theme(
 );
 
 export function CodeEditor({
+  navigation,
+  projectPath,
+  memory,
+  memoryKey,
+  gitVersion,
+  newFile,
+  agents,
+  snippets,
+  onOpen,
   path,
   text,
   error,
@@ -147,11 +166,20 @@ export function CodeEditor({
   onEditor,
   onClose,
 }: {
+  navigation: Navigation;
+  projectPath?: string;
+  memory: Map<string, EditorMemory>;
+  memoryKey: string;
+  gitVersion: number;
+  newFile: boolean;
+  agents: string[];
+  snippets: string[];
+  onOpen: (path: string) => void;
   path: string;
   text: string;
   error?: string;
   dirty: boolean;
-  jumpTo?: { line: number; seq: number };
+  jumpTo?: { line: number; column?: number; matchLength?: number; seq: number };
   onChange: (next: string) => void;
   onSave: (content: string) => Promise<boolean | void>;
   onAskAi: (prompt: string) => void;
@@ -161,6 +189,7 @@ export function CodeEditor({
 }) {
   const host = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const definition = useDefinitions(path, projectPath, navigation, viewRef);
   const [cursor, setCursor] = useState({ line: 1, col: 1 });
   const [selection, setSelection] = useState<{
     fromLine: number;
@@ -170,11 +199,122 @@ export function CodeEditor({
   const [saving, setSaving] = useState(false);
   const [justSaved, setJustSaved] = useState(false);
 
-  const lang = useMemo(() => languageExtension(path), [path]);
+  const lang = useMemo(() => fileLanguage(path), [path]);
+  const [saved] = useState<EditorMemory>(
+    () =>
+      memory.get(memoryKey) ?? {
+        anchor: 0,
+        head: 0,
+        scrollTop: 0,
+        scrollLeft: 0,
+        mode: "Code",
+        previewTop: 0,
+        accepted: [],
+      },
+  );
+  const [mode, setMode] = useState<Mode>(saved.mode);
+  const preview = mode === "Preview";
+  const previewRef = useRef<HTMLElement>(null);
+  const deferredText = useDeferredValue(text);
+  const [wrap, setWrap] = useState(
+    () => localStorage.getItem("levity.editor.wrap") === "true",
+  );
+  const wrapping = useMemo(() => new Compartment(), []);
+  const gutter = useMemo(() => new Compartment(), []);
+  const [base, setBase] = useState<string | null>(null);
+  const [edit, setEdit] = useState<EditTarget>();
+  const [accepted, setAccepted] = useState(saved.accepted);
+  const activeSnippets = JSON.stringify(
+    [...snippets, ...accepted].filter(Boolean).slice(-20),
+  );
+  const startEdit = () => {
+    const v = viewRef.current;
+    if (!v) return;
+    const sel = v.state.selection.main;
+    const { from, to } = sel.empty ? v.state.doc.lineAt(sel.head) : sel;
+    setEdit({ from, to, source: v.state.sliceDoc(from, to) });
+  };
+  const [fontSize, setFontSize] = useState(readFontSize);
 
-  const callbacks = useRef({ onChange, onSave, onAskAi, path });
-  callbacks.current = { onChange, onSave, onAskAi, path };
+  useEffect(() => {
+    localStorage.setItem(fontKey, String(fontSize));
+    if (!preview) viewRef.current?.requestMeasure();
+  }, [fontSize, mode]);
+  useEffect(() => {
+    const zoom = (e: KeyboardEvent) => {
+      if (!hasModifier(e) || e.altKey || !["=", "+", "-", "0"].includes(e.key))
+        return;
+      if (
+        e.target instanceof Element &&
+        e.target.closest("input,textarea,.xterm,[contenteditable]") &&
+        !host.current?.contains(e.target)
+      )
+        return;
+      e.preventDefault();
+      setFontSize((n) =>
+        e.key === "0"
+          ? defaultSize
+          : Math.max(minSize, Math.min(maxSize, n + (e.key === "-" ? -1 : 1))),
+      );
+    };
+    window.addEventListener("keydown", zoom);
+    return () => window.removeEventListener("keydown", zoom);
+  }, []);
+  useEffect(() => {
+    let live = true;
+    if (newFile) setBase("");
+    else if (!error)
+      void call<string>("editor_head", { path, projectPath }).then(
+        (value) => {
+          if (live) setBase(typeof value === "string" ? value : null);
+        },
+        () => {
+          if (live) setBase(null);
+        },
+      );
+    return () => {
+      live = false;
+    };
+  }, [gitVersion, newFile, path, projectPath, error]);
+  useEffect(() => {
+    localStorage.setItem("levity.editor.wrap", String(wrap));
+    viewRef.current?.dispatch({
+      effects: wrapping.reconfigure(wrap ? EditorView.lineWrapping : []),
+    });
+  }, [wrap, error]);
+  useEffect(() => {
+    viewRef.current?.dispatch({
+      effects: gutter.reconfigure(
+        changeGutter(base, JSON.parse(activeSnippets)),
+      ),
+    });
+  }, [base, activeSnippets, error]);
+  useLayoutEffect(() => {
+    saved.mode = mode;
+    saved.accepted = accepted;
+    if (previewRef.current) previewRef.current.scrollTop = saved.previewTop;
+  }, [mode, accepted]);
+  const jumpLine = (line: number) => {
+    setMode("Code");
+    requestAnimationFrame(() => {
+      const v = viewRef.current;
+      if (!v) return;
+      const anchor = v.state.doc.line(Math.min(line, v.state.doc.lines)).from;
+      v.dispatch({
+        selection: { anchor },
+        effects: EditorView.scrollIntoView(anchor, { y: "center" }),
+      });
+      v.focus();
+    });
+  };
 
+  const callbacks = useRef({ onChange, onSave, onAskAi, path, onOpen });
+  callbacks.current = { onChange, onSave, onAskAi, path, onOpen };
+
+  const openRelative = useCallback(
+    (target: string) => callbacks.current.onOpen(target),
+    [],
+  );
   const triggerSave = async () => {
     const view = viewRef.current;
     if (!view || saving) return;
@@ -190,7 +330,7 @@ export function CodeEditor({
     }
   };
 
-  const triggerAskAi = () => {
+  const triggerAskAi = (explain = false) => {
     const view = viewRef.current;
     if (!view) return;
     const sel = view.state.selection.main;
@@ -202,19 +342,30 @@ export function CodeEditor({
       const range =
         fromLine === toLine ? `L${fromLine}` : `L${fromLine}-L${toLine}`;
       callbacks.current.onAskAi(
-        `Regarding \`@${p}\` (${range}):\n\`\`\`\n${snippet}\n\`\`\`\n`,
+        `${explain ? "Explain this selection, including its purpose and any pitfalls." : "Regarding"} \`@${p}\` (${range}):\n\`\`\`\n${snippet}\n\`\`\`\n`,
       );
     } else {
       callbacks.current.onAskAi(`Regarding \`@${p}\`: `);
     }
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (error || !host.current) return;
+    memory.set(memoryKey, saved);
     const state = EditorState.create({
       doc: text,
       extensions: [
+        definition.extension,
+        gutter.of([]),
+        wrapping.of([]),
         lineNumbers(),
+        indentationMarkers({
+          colors: {
+            dark: "var(--island-border-strong)",
+            activeDark: "var(--text-muted)",
+          },
+        }),
+        bracketColors,
         highlightActiveLineGutter(),
         highlightActiveLine(),
         history(),
@@ -224,10 +375,25 @@ export function CodeEditor({
         bracketMatching(),
         highlightSelectionMatches(),
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
+        lang?.name === "Shell" ? shellColors : [],
         oneDark,
         levityTheme,
-        ...lang.ext,
+        lang?.support ?? [],
         keymap.of([
+          {
+            key: "Mod-i",
+            run: () => {
+              startEdit();
+              return true;
+            },
+          },
+          {
+            key: "Alt-z",
+            run: () => {
+              setWrap((w) => !w);
+              return true;
+            },
+          },
           {
             key: "Mod-s",
             run: () => {
@@ -273,7 +439,32 @@ export function CodeEditor({
     });
     const view = new EditorView({ state, parent: host.current });
     viewRef.current = view;
+    view.dispatch({
+      selection: {
+        anchor: Math.min(saved.anchor, state.doc.length),
+        head: Math.min(saved.head, state.doc.length),
+      },
+    });
+    view.scrollDOM.scrollTop = saved.scrollTop;
+    view.scrollDOM.scrollLeft = saved.scrollLeft;
+    // Load only the selected grammar, keeping edits and undo history intact.
+    if (lang && !lang.support) {
+      void lang.load().then(
+        (support) => {
+          if (viewRef.current === view)
+            view.dispatch({ effects: StateEffect.appendConfig.of(support) });
+        },
+        (err) => console.warn("Unable to load syntax highlighting", err),
+      );
+    }
     return () => {
+      const { anchor, head } = view.state.selection.main;
+      Object.assign(saved, {
+        anchor,
+        head,
+        scrollTop: view.scrollDOM.scrollTop,
+        scrollLeft: view.scrollDOM.scrollLeft,
+      });
       view.destroy();
       viewRef.current = null;
     };
@@ -291,27 +482,47 @@ export function CodeEditor({
     }
   }, [text, dirty]);
 
-  // Navigate to a requested line (e.g., clicking a match in SearchModal).
+  // Navigate to a requested line (e.g., clicking a match in SearchPanel).
   useEffect(() => {
     const view = viewRef.current;
     if (!view || !jumpTo || jumpTo.line < 1) return;
+    if (saved.seq === jumpTo.seq) return;
+    saved.seq = jumpTo.seq;
+    setMode("Code");
     const lineNum = Math.min(Math.max(1, jumpTo.line), view.state.doc.lines);
     const lineInfo = view.state.doc.line(lineNum);
-    view.dispatch({
-      selection: { anchor: lineInfo.from },
-      effects: EditorView.scrollIntoView(lineInfo.from, { y: "center" }),
-    });
-    setCursor({ line: lineInfo.number, col: 1 });
     view.focus();
-  }, [jumpTo?.line, jumpTo?.seq, text]);
+    const anchor = Math.min(lineInfo.to, lineInfo.from + (jumpTo.column ?? 0));
+    view.dispatch({
+      selection: {
+        anchor: Math.min(lineInfo.to, anchor + (jumpTo.matchLength ?? 0)),
+        head: anchor,
+      },
+      effects: EditorView.scrollIntoView(anchor, { y: "center" }),
+    });
+    setCursor({ line: lineInfo.number, col: anchor - lineInfo.from + 1 });
+  }, [jumpTo?.line, jumpTo?.column, jumpTo?.matchLength, jumpTo?.seq]);
 
   return (
     <div className="viewer editor-viewer">
       <div className="viewer-bar">
-        <Code2 size={14} />
-        <span className="editor-path" title={path}>
-          {path}
-        </span>
+        {!preview && definition.controls}
+        <EditorNavigation
+          path={path}
+          projectPath={projectPath}
+          onOpen={openRelative}
+          view={() => viewRef.current}
+          onJump={jumpLine}
+        />
+        {!!agents.length && (
+          <span
+            className="agent-attribution"
+            title={"Touched by " + agents.join(", ")}
+          >
+            <Sparkles size={12} />
+            {agents.length}
+          </span>
+        )}
         {dirty && (
           <span className="editor-dirty" title="Unsaved changes">
             ● Unsaved
@@ -323,16 +534,88 @@ export function CodeEditor({
           </span>
         )}
         <span className="editor-meta">
-          {lang.label} · Ln {cursor.line}, Col {cursor.col}
+          {lang?.name ??
+            (path.match(/\.([^./]+)$/)?.[1].toUpperCase() || "Plain text")}
+          {!preview && ` · Ln ${cursor.line}, Col ${cursor.col}`}
         </span>
+        {lang?.name === "Markdown" && !error && (
+          <div className="segmented" role="group" aria-label="Markdown view">
+            {(["Code", "Split", "Preview"] as const).map((m) => (
+              <button
+                key={m}
+                className={mode === m ? "on" : ""}
+                aria-pressed={mode === m}
+                onClick={() => {
+                  setMode(m);
+                  if (m !== "Preview")
+                    requestAnimationFrame(() => viewRef.current?.focus());
+                }}
+              >
+                {m}
+              </button>
+            ))}
+          </div>
+        )}
+        <div
+          className="segmented editor-size"
+          role="group"
+          aria-label="Editor font size"
+        >
+          <button
+            title="Decrease font size"
+            disabled={fontSize <= minSize}
+            onClick={() => setFontSize(fontSize - 1)}
+          >
+            <Minus size={12} />
+          </button>
+          <button
+            title="Reset font size"
+            onClick={() => setFontSize(defaultSize)}
+          >
+            {fontSize}px
+          </button>
+          <button
+            title="Increase font size"
+            disabled={fontSize >= maxSize}
+            onClick={() => setFontSize(fontSize + 1)}
+          >
+            <Plus size={12} />
+          </button>
+        </div>
+        {!preview && (
+          <button
+            title={`Wrap lines (${shortcut("⌥Z")})`}
+            aria-pressed={wrap}
+            onClick={() => setWrap((w) => !w)}
+          >
+            <WrapText size={14} />
+          </button>
+        )}
+        {!preview && (
+          <button
+            title={`Edit with AI (${shortcut("⌘I")})`}
+            onClick={startEdit}
+          >
+            <WandSparkles size={14} />
+          </button>
+        )}
+        {selection && !preview && (
+          <button
+            title="Explain selection in chat"
+            onClick={() => triggerAskAi(true)}
+          >
+            Explain
+          </button>
+        )}
         <button
           className="editor-ask-ai"
+          aria-label="Ask AI"
           title={
             selection
-              ? `Ask AI about lines ${selection.fromLine}–${selection.toLine} (⌘L)`
-              : "Ask AI about this file (⌘L)"
+              ? `Ask AI about lines ${selection.fromLine}–${selection.toLine} (${shortcut("⌘L")})`
+              : `Ask AI about this file (${shortcut("⌘L")})`
           }
-          onClick={triggerAskAi}
+          onClick={() => triggerAskAi()}
         >
           <Sparkles size={13} />
           {selection
@@ -342,7 +625,8 @@ export function CodeEditor({
         <button
           className={`editor-save ${dirty ? "active" : ""}`}
           disabled={!dirty || saving}
-          title="Save file (⌘S)"
+          aria-label="Save"
+          title={`Save file (${shortcut("⌘S")})`}
           onClick={() => void triggerSave()}
         >
           <Save size={13} />
@@ -358,10 +642,73 @@ export function CodeEditor({
           <X size={15} />
         </button>
       </div>
+      {!preview && definition.panel}
       {error ? (
         <div className="viewer-message error">{error}</div>
       ) : (
-        <div className="cm-host" ref={host} />
+        <>
+          {edit && (
+            <InlineEdit
+              target={edit}
+              path={path}
+              projectPath={projectPath}
+              onClose={() => setEdit(undefined)}
+              onApply={(replacement) => {
+                const v = viewRef.current;
+                if (
+                  !v ||
+                  edit.to > v.state.doc.length ||
+                  v.state.sliceDoc(edit.from, edit.to) !== edit.source
+                )
+                  return false;
+                v.dispatch({
+                  changes: {
+                    from: edit.from,
+                    to: edit.to,
+                    insert: replacement,
+                  },
+                  selection: {
+                    anchor:
+                      edit.from + replacement.replace(/\r\n/g, "\n").length,
+                  },
+                  scrollIntoView: true,
+                });
+                setAccepted((prev) => [...prev, replacement].slice(-10));
+                v.focus();
+                return true;
+              }}
+            />
+          )}
+          <div
+            className={mode === "Split" ? "editor-body split" : "editor-body"}
+          >
+            <div
+              className="cm-host"
+              hidden={preview}
+              style={{ fontSize }}
+              ref={host}
+            />
+            {mode !== "Code" && (
+              <article
+                className="editor-preview"
+                aria-label="Markdown preview"
+                style={{ fontSize }}
+                tabIndex={0}
+                ref={previewRef}
+                onScroll={(e) => (saved.previewTop = e.currentTarget.scrollTop)}
+              >
+                <Suspense fallback="Loading preview…">
+                  <MarkdownPreview
+                    text={deferredText}
+                    path={path}
+                    projectPath={projectPath}
+                    onOpen={openRelative}
+                  />
+                </Suspense>
+              </article>
+            )}
+          </div>
+        </>
       )}
     </div>
   );
