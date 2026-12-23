@@ -12,8 +12,9 @@ concurrency:
 
 jobs:
   check-and-test:
-    name: Check & Test
-    runs-on: macos-latest
+    # GitHub is often out of Apple Silicon Macs and drops the job, so this uses an Intel one.
+    name: Check & Test (macOS)
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v4

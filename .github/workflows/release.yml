@@ -32,7 +32,8 @@ jobs:
   build:
     name: Build macOS (${{ matrix.label }})
     needs: prepare
-    runs-on: macos-latest
+    # Builds both architectures: GitHub is often out of Apple Silicon Macs.
+    runs-on: macos-15-intel
     strategy:
       fail-fast: false
       matrix:
