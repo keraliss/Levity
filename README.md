@@ -1,6 +1,41 @@
 # Levity
 
-A lightweight macOS and Linux coding harness for Claude Code and Codex sessions sharing one real local folder. See [DESIGN.md](DESIGN.md) for the desktop application design.
+**Claude Code and Codex, in one folder, without VS Code eating your RAM.**
+
+Levity is a lightweight coding harness for macOS and Linux. Open a project folder and run multiple Claude Code and Codex sessions side by side in it — real PTY terminals, a file tree, a changes panel with git staging and commit, quick-open, and themes — in about **81 MB of RAM**.
+
+I built it because my 16 GB MacBook was swapping. One evening the numbers were: Chrome 6.5 GB, VS Code helpers plus rust-analyzer about 4.2 GB, and the machine 6.7 GB into swap. Levity, doing the agent-harness job I actually needed, was 81 MB total. So now it's my daily driver.
+
+## What it does
+
+- **Multiple agents, one folder.** Independent Claude Code and Codex sessions sharing one real local folder, each running its official CLI on your own subscription — no API keys, no proxying your login through someone else's server.
+- **Your keys stay out.** Agent environments have API-key variables scrubbed, so a session can't quietly bill an API key instead of your subscription.
+- **Files, changes, git.** File tree and search, a code editor and diff viewer in their own tabs, stage/unstage (whole files or single hunks), branches, commit, push, fast-forward pull — without leaving the window or disturbing a running session.
+- **Real terminals.** Multiple PTY terminal tabs that survive tab switches; hiding one doesn't kill its process.
+- **A local agent too.** Levity's own agent runs on Ollama or any OpenAI-compatible server (LM Studio, llama.cpp, vLLM, OpenRouter): chat mode, or agent mode that can read, edit, search, run commands and fetch URLs in the open folder, with per-tab approval settings. Your project's `AGENTS.md`/`CLAUDE.md` is picked up automatically.
+- **Themes.** Graphite, Aurora, Tokyo, Emerald, Ember, Porcelain — because if you're going to stare at it all day, it should look like yours.
+- **Light by design.** Tauri 2 + Rust core + system WebView. No bundled Chromium, no Electron tax.
+
+## Try it
+
+Requirements: macOS or Linux; `claude` and/or `codex` installed and signed in through their own subscription login (for the CLI sessions). For the local agent, any Ollama or OpenAI-compatible server.
+
+```sh
+git clone https://github.com/keraliss/Levity
+cd Levity
+npm ci
+npm run desktop
+```
+
+## Honest status
+
+Levity is young — first built in December 2026, used daily by its author, still rough in places. The Linux version is new and has not been used on many machines. There is no UI for merge conflicts yet. The local agent's security is relaxed on purpose for now: absolute paths allowed, no sandbox. Issues and PRs welcome; tell me what breaks.
+
+## How it works
+
+Tauri 2 desktop shell, Rust core, React/TypeScript UI. See [DESIGN.md](DESIGN.md) for the design and [docs/LOCAL_AGENT.md](docs/LOCAL_AGENT.md) for the local-agent backend contract.
+
+---
 
 ## Desktop UI
 
