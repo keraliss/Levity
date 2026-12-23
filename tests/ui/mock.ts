@@ -1,7 +1,13 @@
 import type { Page } from "@playwright/test";
-export async function mockDesktop(page: Page, initiallyOpen = true) {
+/** Tests use the keys of a Mac on every system, unless they ask for another platform. */
+export async function mockDesktop(
+  page: Page,
+  initiallyOpen = true,
+  platform = "MacIntel",
+) {
   await page.addInitScript(
-    ({ initiallyOpen }) => {
+    ({ initiallyOpen, platform }) => {
+      Object.defineProperty(navigator, "platform", { get: () => platform });
       const w = window as any;
       const callbacks = new Map<number, (event: any) => void>();
       const listeners = new Map<number, { event: string; handler: number }>();
@@ -41,8 +47,13 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
         kvCacheType: "q8_0",
         systemPrompt: "",
         claudePermissionMode: "auto",
+        claudeDefaultModel: "",
         codexApproval: "never",
         codexSandbox: "workspace-write",
+        codexDefaultModel: "",
+        agyPath: "",
+        agyAutoApprove: true,
+        agyDefaultModel: "",
       };
       const GB = 1024 ** 3;
       const localModels = [
@@ -586,9 +597,15 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
             return null;
           }
           if (command === "search_files") {
-            if (w.__test.onSearchFiles)
-              return await w.__test.onSearchFiles(args);
-            return [];
+            const rows = (await w.__test.onSearchFiles?.(args)) ?? [];
+            return {
+              matches: rows.map((row: any) => ({
+                column: 0,
+                highlights: [],
+                ...row,
+              })),
+              truncated: false,
+            };
           }
           if (command === "git_status") {
             if (w.__test.onGitStatus) return await w.__test.onGitStatus(args);
@@ -599,6 +616,10 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
             }${w.__test.untracked ? "?? new.ts\0" : ""}`;
           }
           if (command === "git_remote_info") return w.__test.remoteInfo;
+          if (command === "auto_pr_get")
+            return (w.__test.autoPr ??= {})[args.projectPath] ?? false;
+          if (command === "auto_pr_set")
+            return ((w.__test.autoPr ??= {})[args.projectPath] = args.on);
           if (command === "gh_status") return w.__test.ghStatus;
           if (command === "git_publish_github") {
             const url = `https://github.com/${w.__test.ghStatus?.user ?? "user"}/${args.name}`;
@@ -752,9 +773,52 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
             if (w.__test.cliModelsFail) throw new Error("claude not found");
             return cliModels[args.agent] ?? [];
           }
+          if (command === "cli_usage") {
+            return (
+              w.__test.cliUsage?.[args.agent] ?? {
+                agent: args.agent,
+                windows: [
+                  {
+                    label: "5h",
+                    usedPercent: 42,
+                    status: "allowed",
+                    resetsAt: "epoch:1770000000",
+                  },
+                ],
+                plan: "pro",
+                updatedAt: Date.now(),
+              }
+            );
+          }
           if (command === "local_models")
             return w.__test.noLocalModels ? [] : localModels;
           if (command === "runtime_status") return runtime;
+          if (command === "mcp_bridge_info")
+            return {
+              running: true,
+              url: "http://127.0.0.1:43210/mcp",
+              agySynced: true,
+              agents: [
+                {
+                  id: "claude",
+                  name: "Claude Code",
+                  available: true,
+                  detail: "/usr/local/bin/claude",
+                },
+                {
+                  id: "agy",
+                  name: "Antigravity",
+                  available: true,
+                  detail: "/usr/local/bin/agy",
+                },
+                {
+                  id: "codex",
+                  name: "Codex",
+                  available: false,
+                  detail: "not found",
+                },
+              ],
+            };
           if (command === "runtime_load") {
             const size =
               localModels.find((m) => m.path === args.model)?.sizeBytes ?? GB;
@@ -842,13 +906,17 @@ export async function mockDesktop(page: Page, initiallyOpen = true) {
             );
             return null;
           }
-          if (command === "chat_update" || command === "chat_close")
+          if (
+            command === "chat_update" ||
+            command === "chat_close" ||
+            command === "chat_stop_task"
+          )
             return null;
           throw new Error(`Unmocked command ${command}`);
         },
       };
     },
-    { initiallyOpen },
+    { initiallyOpen, platform },
   );
 }
 export async function calls(page: Page, command: string) {

@@ -2,7 +2,7 @@
 
 **Claude Code and Codex, in one folder, without VS Code eating your RAM.**
 
-Levity is a lightweight macOS coding harness. Open a project folder and run multiple Claude Code and Codex sessions side by side in it — real PTY terminals, a file tree, a changes panel with git staging and commit, quick-open, and themes — in about **81 MB of RAM**.
+Levity is a lightweight coding harness for macOS and Linux. Open a project folder and run multiple Claude Code and Codex sessions side by side in it — real PTY terminals, a file tree, a changes panel with git staging and commit, quick-open, and themes — in about **81 MB of RAM**.
 
 I built it because my 16 GB MacBook was swapping. One evening the numbers were: Chrome 6.5 GB, VS Code helpers plus rust-analyzer about 4.2 GB, and the machine 6.7 GB into swap. Levity, doing the agent-harness job I actually needed, was 81 MB total. So now it's my daily driver.
 
@@ -10,7 +10,7 @@ I built it because my 16 GB MacBook was swapping. One evening the numbers were: 
 
 - **Multiple agents, one folder.** Independent Claude Code and Codex sessions sharing one real local folder, each running its official CLI on your own subscription — no API keys, no proxying your login through someone else's server.
 - **Your keys stay out.** Agent environments have API-key variables scrubbed, so a session can't quietly bill an API key instead of your subscription.
-- **Files, changes, git.** File tree and search, read-only file/diff viewer in its own tabs, stage/unstage, commit, push, fast-forward pull — without leaving the window or disturbing a running session.
+- **Files, changes, git.** File tree and search, a code editor and diff viewer in their own tabs, stage/unstage (whole files or single hunks), branches, commit, push, fast-forward pull — without leaving the window or disturbing a running session.
 - **Real terminals.** Multiple PTY terminal tabs that survive tab switches; hiding one doesn't kill its process.
 - **A local agent too.** Levity's own agent runs on Ollama or any OpenAI-compatible server (LM Studio, llama.cpp, vLLM, OpenRouter): chat mode, or agent mode that can read, edit, search, run commands and fetch URLs in the open folder, with per-tab approval settings. Your project's `AGENTS.md`/`CLAUDE.md` is picked up automatically.
 - **Themes.** Graphite, Aurora, Tokyo, Emerald, Ember, Porcelain — because if you're going to stare at it all day, it should look like yours.
@@ -18,7 +18,7 @@ I built it because my 16 GB MacBook was swapping. One evening the numbers were: 
 
 ## Try it
 
-Requirements: macOS; `claude` and/or `codex` installed and signed in through their own subscription login (for the CLI sessions). For the local agent, any Ollama or OpenAI-compatible server.
+Requirements: macOS or Linux; `claude` and/or `codex` installed and signed in through their own subscription login (for the CLI sessions). For the local agent, any Ollama or OpenAI-compatible server.
 
 ```sh
 git clone https://github.com/keraliss/Levity
@@ -29,7 +29,7 @@ npm run desktop
 
 ## Honest status
 
-Levity is young — first built in December 2026, used daily by its author, still rough in places. Sessions don't restore after the app exits (CLI-owned history/resume still works inside each CLI). Git hunk staging, branch switching and a conflicts UI aren't there yet. The local agent's security is relaxed on purpose for now: absolute paths allowed, no sandbox. Issues and PRs welcome; tell me what breaks.
+Levity is young — first built in December 2026, used daily by its author, still rough in places. The Linux version is new and has not been used on many machines. There is no UI for merge conflicts yet. The local agent's security is relaxed on purpose for now: absolute paths allowed, no sandbox. Issues and PRs welcome; tell me what breaks.
 
 ## How it works
 
@@ -39,7 +39,7 @@ Tauri 2 desktop shell, Rust core, React/TypeScript UI. See [DESIGN.md](DESIGN.md
 
 ## Desktop UI
 
-The first desktop shell is implemented with **Tauri 2, Rust, React, TypeScript, and Vite**. It includes a dark four-panel layout, resizable and dockable Files/Changes panels, saved layout preferences, independent interactive Claude/Codex sessions, a read-only text/diff viewer, quick-open, and multiple real PTY terminals. Git supports status, file staging/unstaging, commit, push, and fast-forward pull.
+The first desktop shell is implemented with **Tauri 2, Rust, React, TypeScript, and Vite**. It includes a dark four-panel layout, resizable and dockable Files/Changes panels, saved layout preferences, independent interactive Claude/Codex sessions, a code editor and diff viewer, quick-open, and multiple real PTY terminals. Git supports status, file staging/unstaging, commit, push, and fast-forward pull.
 
 ```sh
 npm ci
@@ -50,13 +50,37 @@ npm run dev
 npx tauri build --debug --bundles app
 ```
 
-The local app is generated at `src-tauri/target/debug/bundle/macos/Levity.app`. Open a folder from the top bar using the native macOS folder browser. Folder switching, terminal closing, and closing a started agent use in-app confirmation dialogs. Hiding a terminal or switching tabs preserves its process.
+The local app is generated at `src-tauri/target/debug/bundle/macos/Levity.app`. Open a folder from the top bar using the system's folder browser. Folder switching, terminal closing, and closing a started agent use in-app confirmation dialogs. Hiding a terminal or switching tabs preserves its process.
 
 Files and diffs open in separate document tabs, leaving every agent session intact. Use the file tab’s close button or Cmd+W to close it. The viewer also provides refresh and open-in-external-editor actions. New terminal tabs can be individually closed, including the last one; exited sessions show a Restart button.
 
-Choose **Start Claude Code**, or use **+ → New Claude Code / New Codex** after opening a project. Each agent runs its official interactive CLI in a dedicated PTY in the same project folder. Type and send messages in that CLI, with its own tools, permissions, slash commands, and login flow. Claude starts in `manual` permission mode. Codex starts with the `workspace-write` sandbox and `on-request` approvals in its own process (`--no-daemon`), verified against the installed `0.169.0-alpha.11.1` help. No model prompt is sent automatically. Agent environments remove the design-listed API-key variables; the shell terminal keeps its normal environment. CLI discovery checks PATH and common local installation paths, including the installed Codex VS Code extension on macOS.
+Choose **Start Claude Code**, or use **+ → New Claude Code / New Codex** after opening a project. Each tab is a structured chat on top of the official CLI, with your own login, tools and permissions. **Open in terminal** in a chat starts the same CLI interactively in a PTY instead. No model prompt is sent automatically, and agent environments remove the design-listed API-key variables; the shell terminal keeps its normal environment.
 
-The separate, structured chat renderer from the design is still pending; this build uses the working interactive CLIs instead. Sessions survive tab switches but are not restored after the app exits; CLI-owned history/resume remains available within each CLI. This is not completion of every M1–M4 requirement. Files and git status refresh every 2.5 seconds, with manual refresh controls as well. The viewer is plain read-only text, not CodeMirror yet. Git hunk staging, branch switching, conflicts UI, untracked all-added diffs, filesystem watching, and production performance validation remain. Quick-open currently uses a case-insensitive substring search over up to 10,000 files. Layout preferences are stored in the WebView; open tabs and sessions are not persisted.
+When Claude asks a question, shows a plan or needs a permission, a card opens above the message box. Choose an option or type your own answer; a plan can be approved or sent back with feedback.
+
+Agents that Claude starts are listed above the message box with their current activity, tool calls, tokens and time. Each can be stopped on its own. They keep running after the turn ends (the tab dot and the footer show it), and Claude's follow-up appears by itself when they finish.
+
+The app starts on the welcome screen with your recent projects; opening one restores its tabs and conversations. File changes are picked up by a watcher, with a slow poll as a fallback while the window is visible.
+
+### Linux
+
+`npx tauri build` makes an AppImage and a `.deb` in `src-tauri/target/release/bundle`. Building needs the WebKitGTK libraries (Ubuntu 22.04 or later, or the same packages of your distribution):
+
+```sh
+sudo apt install build-essential libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libssl-dev patchelf
+```
+
+Shortcuts use Ctrl instead of ⌘. In a focused terminal Ctrl with a letter goes to the shell, so add Shift there for Levity's own shortcuts (Ctrl+Shift+P for quick open); Ctrl+J and Ctrl+1 to 9 always work. Ctrl+Shift+C and Ctrl+Shift+V copy and paste in a terminal. Notifications use `notify-send`, and passphrases are asked for with `zenity`, `kdialog` or `ssh-askpass`, whichever is installed.
+
+### Finished work becomes a pull request
+
+Switch on **Open PRs automatically** below the commit box and every agent in that project (Claude, Codex, Antigravity/Gemini and Local) opens a pull request when it finishes a whole piece of work: Levity makes the branch, commits only the files of that work, pushes, and gives you the link. Merge it on GitHub, or tell the agent to merge it. It is off by default and set per project; while it is off, these tools refuse to commit, push or merge anything. Needs the GitHub CLI (`gh auth login`).
+
+### Go to Definition
+
+In a source file, hold ⌘ or Ctrl and click a symbol, or put the cursor on it and press F12 (Fn+F12 on some Mac keyboards). The toolbar also has a **Go to definition** button. When several declarations match, choose one by file and line. Use the back arrow or Ctrl+Minus on macOS to return to the reference. On other platforms use Alt+Left.
+
+Levity checks the current syntax tree and then searches the open project, including unsaved drafts. The lookup uses language-specific declaration patterns and simple import paths. It can miss symbols generated by macros, external dependencies and methods that require type inference. For common names, it checks up to 60 candidate files from the search results.
 
 ## Local agent and chat
 

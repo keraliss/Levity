@@ -54,7 +54,8 @@ Defaults ship three providers: Ollama `http://localhost:11434` (ollama), LM Stud
 | `chat_start` | `{ config: ChatConfig, resume?: string }` | `string` session id (= conversation id). With `resume`, loads that saved conversation. |
 | `chat_send` | `{ id, text }` | `null` immediately; the turn runs in the background and streams events |
 | `chat_stop` | `{ id }` | `null`; cancels the running turn (kills a running bash tool) |
-| `chat_approve` | `{ id, callId, allow: boolean }` | `null` |
+| `chat_approve` | `{ id, callId, allow: boolean, always?, answers?, message?, mode? }` | `null`; see "v8" for the optional fields |
+| `chat_stop_task` | `{ id, taskId }` | `null`; stops one background agent (Claude) |
 | `chat_update` | `{ id, config: ChatConfig }` | `null`; switch model/provider/tools/approval mid-conversation |
 | `chat_close` | `{ id }` | `null`; stops and drops the live session (conversation stays saved) |
 | `chat_history` | – | `ConversationSummary[]`, newest first |
@@ -216,6 +217,9 @@ RSS, which on macOS misses mmapped/Metal weight memory.
 
 ### Git
 - `git_status` lists individual untracked files (`-uall`) so no directory entries appear.
+  When the open folder is a subfolder of a repository, only changes inside it are listed, with paths
+  relative to it, and the other git commands stay inside it too. `commit` fails if files outside it are
+  staged.
 - New `git_file_diff { path, staged }` → `{ path, status: "modified"|"added"|"deleted"|"renamed"|"untracked"|"binary", oldPath?, hunks: { header, oldStart, oldLines, newStart, newLines, lines: { kind: "context"|"add"|"del", text, oldNo?: number, newNo?: number }[] }[] }`.
   Untracked = everything added; binary = no hunks.
 - `read_file` on a directory returns a clear "That is a folder" error instead of `os error 21`.
@@ -260,7 +264,7 @@ switch; stop on window close.
 
 ### Small commands
 - `open_url { url }`: http/https/mailto only → `/usr/bin/open`.
-- `notify { title, body }`: macOS notification via `osascript -e 'display notification … with title …'`
+- `notify { title, body }`: system notification, via `osascript -e 'display notification … with title …'` on macOS and `notify-send` on Linux
   (escape quotes). Fire-and-forget.
 
 ## v5: exact models, effort, live mode switching, progress while working, network diagnosis
@@ -353,3 +357,79 @@ Open folder in new window, Scratch space (opens here if this window has no folde
 new window) and recents (Cmd-click opens in a new window). The welcome screen has a Scratch space
 button. Cmd+Shift+N opens a new window. Saved workspace tabs (`workspace_state_get/set`) are keyed
 by folder path, so each window restores its own.
+
+## v8: questions, plans and background agents (Claude)
+
+### One reader for the Claude process
+The Claude process is read all the time, not only during a turn. `drive_claude` reads it during a
+turn and `watch_claude` between turns; exactly one of them owns it at any moment. This matters
+because background agents keep reporting after the turn that started them has ended, and the CLI
+then starts a turn by itself to act on their results. Those turns are shown as they happen.
+
+### Events
+- `{ type: "tasks"; tasks: AgentTask[] }`: the full list of agents and background commands, sent on
+  every change. `AgentTask` is defined in `ui/chatApi.ts` (status, current activity, tool calls,
+  tokens, start and end time, and the `callId` of the tool row it belongs to).
+- `{ type: "wake"; text: string }`: Claude started a turn by itself. Stored as a `notice` item with
+  `wake: true` and drawn as a divider.
+- `{ type: "mode"; mode: string }`: the permission mode changed, for example after a plan was approved.
+- `approval` has an optional `always: string`, the label of the "always allow" choice.
+
+While the turn is over but agents still run, the UI reports the tab state `background`. It is a UI
+state only; the backend `state` event is unchanged.
+
+### Answering
+`AskUserQuestion`, `ExitPlanMode` and ordinary permission requests all arrive as `approval`, also
+from background agents between turns. `chat_approve` takes:
+- `answers`: question text to answer; labels of a multi-select are joined with ", ".
+- `message`: with `allow: false`, what Claude should do instead (for example plan feedback).
+- `always`: also accept the CLI's suggested rule, for this session only.
+- `mode`: the permission mode to continue in after approving a plan.
+
+### Stopping
+`chat_stop` interrupts the turn and every background agent; `chat_stop_task` stops one. Closing a
+chat or quitting ends the CLI process group, so no agent is left running.
+
+## v9: finished work becomes a pull request
+
+Off by default. The user switches it on per project with **Open PRs automatically** below the commit
+box (`auto_pr_get { projectPath? }` → `boolean`, `auto_pr_set { projectPath?, on }` → `boolean`). The
+switch is `levity.autoPr` in the repository's own git config: it stays on this machine and is never
+committed. While it is off, `open_pr` and `merge_pr` refuse to do anything, and agents are told to
+leave their work uncommitted.
+
+Where it is on, every agent gets the guidelines in `src-tauri/src/pull_request.rs`: when a whole piece
+of work is done it calls `open_pr`, unasked, with a title and description in the given form. If the
+switch changes during a conversation, the next message tells the agent.
+
+| Agent | How it gets the guidelines |
+|---|---|
+| Claude | `--append-system-prompt` |
+| Codex | `-c developer_instructions=…` |
+| Antigravity | in front of the first message of a conversation |
+| Local | system prompt |
+
+Conversations that started before this get them in front of the next message. **Open in terminal** passes the same options to Claude and Codex.
+
+### Tools
+Levity runs git and `gh` itself, because agents may not be able to: the Codex sandbox blocks writes
+to `.git`. The tools are on the MCP bridge and in the Local agent.
+
+- `open_pr { title, body, files, branch?, new_branch?, cwd? }` commits exactly `files`. The commit message is the title; the body goes into the pull request. On the
+  default branch, or when the pull request of the current branch is merged or closed, it starts a new
+  branch. Otherwise it adds to the open pull request. It pushes to `origin` and opens the pull request
+  there; for a fork that is the fork, never its parent.
+- `merge_pr { number?, ignore_checks?, cwd? }` merges when the user asks. It refuses drafts, conflicts
+  and failing or running checks, then brings the folder back to the main branch if it is clean.
+
+### Limits
+- Without push access, without `origin`, or offline, the work is committed on a local branch and the
+  agent says so.
+- In a repository the user does not administer, the pull request is a draft.
+- With 5 open pull requests of the user in the repository, new work is only committed locally.
+- Titles over 72 characters, empty or very long descriptions, and lines or commits that credit an AI
+  tool are refused or removed.
+- Files that hold secrets by name (`.env`, private keys, macaroons) and added lines that look like a
+  token or private key are refused.
+- Delegated agents (`ask_agent`) cannot use these tools; the agent that asked them ships the work.
+- If a turn still leaves 3 or more changed files uncommitted, the chat shows a reminder.

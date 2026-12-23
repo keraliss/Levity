@@ -2,10 +2,11 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  memo,
+  useMemo,
   useReducer,
   useRef,
   useState,
-  type ReactNode,
   type Ref,
 } from "react";
 import {
@@ -18,6 +19,7 @@ import {
   Paperclip,
   Pencil,
   Square,
+  Star,
   TerminalSquare,
   TriangleAlert,
   X,
@@ -32,8 +34,10 @@ import {
   chatSend,
   chatStart,
   chatStop,
+  chatStopTask,
   chatUpdate,
   cliModels,
+  cliUsage,
   localModels,
   modelsList,
   normalizeConfig,
@@ -43,12 +47,15 @@ import {
   useRuntime,
   settingsGet,
   SETTINGS_SAVED,
+  type AgentTask,
+  type AgentUsage,
   type Approval,
   type ChatAgent,
   type ChatConfig,
   type ChatEvent,
   type ChatState,
   type CliModel,
+  type Decision,
   type ImageAttachment,
   type Provider,
   type Settings,
@@ -56,21 +63,33 @@ import {
   type ToolStatus,
 } from "../chatApi";
 import type { Entry, Folder } from "../ipc";
+import { shortcut } from "../keys";
 import { folderFiles, fuzzyFilter } from "../files";
 import { ModelPicker, type Catalog } from "./ModelPicker";
 import {
-  isSubagentCall,
   Lightbox,
-  Message,
-  SubagentRow,
   Thumbs,
-  Work,
   toolLabel,
   type ToolItem,
   type UiItem,
 } from "./Message";
-import { ComposerMenu, ContextMeter, type MenuItem } from "./ComposerMenu";
+import {
+  ComposerMenu,
+  ContextMeter,
+  UsageMeter,
+  type MenuItem,
+} from "./ComposerMenu";
 import { imageFiles, toAttachment } from "./images";
+import { Activity } from "./Activity";
+import {
+  ApprovalCard,
+  isPlan,
+  isQuestion,
+  PlanCard,
+  QuestionCard,
+  questionsOf,
+} from "./Prompt";
+import { startsTurn, Transcript } from "./Transcript";
 import "./chat.css";
 
 export type ChatHandle = {
@@ -85,6 +104,54 @@ export const agentNames: Record<ChatAgent, string> = {
   codex: "Codex",
   agy: "Antigravity",
 };
+
+const AGENT_MENTIONS: {
+  handle: string;
+  agent: ChatAgent;
+  label: string;
+  detail: string;
+}[] = [
+  {
+    handle: "antigravity",
+    agent: "agy",
+    label: "@antigravity",
+    detail: "Route prompt to Antigravity",
+  },
+  {
+    handle: "claude",
+    agent: "claude",
+    label: "@claude",
+    detail: "Route prompt to Claude Code",
+  },
+  {
+    handle: "codex",
+    agent: "codex",
+    label: "@codex",
+    detail: "Route prompt to Codex",
+  },
+  {
+    handle: "local",
+    agent: "local",
+    label: "@local",
+    detail: "Route prompt to Local agent",
+  },
+];
+
+function parseAgentRoute(
+  text: string,
+  current: ChatAgent,
+): { target: ChatAgent; prompt: string } | null {
+  const m = /^@(claude|antigravity|agy|codex|local)\s+([\s\S]+)$/i.exec(
+    text.trim(),
+  );
+  if (!m) return null;
+  const raw = m[1].toLowerCase();
+  const target: ChatAgent =
+    raw === "antigravity" || raw === "agy" ? "agy" : (raw as ChatAgent);
+  const prompt = m[2].trim();
+  if (!prompt || target === current) return null;
+  return { target, prompt };
+}
 
 function formatStats(stats: {
   prompt?: number;
@@ -107,12 +174,14 @@ type Action =
   | { type: "local_user"; text: string; images?: ImageAttachment[] }
   | { type: "local_notice"; level: "info" | "error"; text: string }
   | { type: "local_tool"; callId: string; status: ToolStatus }
+  /** The message was not accepted: take it back out of the transcript. */
+  | { type: "unsend"; text: string }
   | { type: "truncate"; at: number };
 
 /** Index where the current turn starts (ids may repeat across turns). */
 const turnStart = (items: UiItem[]) => {
   for (let i = items.length - 1; i >= 0; i--)
-    if (items[i].type === "user") return i;
+    if (startsTurn(items[i])) return i;
   return 0;
 };
 function patch(
@@ -159,6 +228,17 @@ function reduce(state: Model, action: Action): Model {
           },
         ],
       };
+    case "unsend": {
+      for (let i = state.items.length - 1; i >= 0; i--) {
+        const item = state.items[i];
+        if (item.type === "user" && item.text === action.text)
+          return {
+            items: state.items.filter((_, j) => j !== i),
+            echo: null,
+          };
+      }
+      return { ...state, echo: null };
+    }
     case "truncate":
       return { items: state.items.slice(0, action.at), echo: null };
     case "local_tool":
@@ -238,7 +318,14 @@ function reduce(state: Model, action: Action): Model {
         items: patch(
           state.items,
           isTool(e.callId),
-          (i) => ({ ...i, status }) as UiItem,
+          // An answered question comes back with the answers in its args.
+          (i) =>
+            ({
+              ...i,
+              status,
+              args: e.args,
+              always: e.type === "approval" ? e.always : undefined,
+            }) as UiItem,
           () => ({
             type: "tool",
             callId: e.callId,
@@ -247,10 +334,19 @@ function reduce(state: Model, action: Action): Model {
             summary: e.summary,
             status,
             ...(e.parent ? { parent: e.parent } : {}),
+            ...(e.type === "approval" && e.always ? { always: e.always } : {}),
           }),
         ),
       };
     }
+    case "wake":
+      return {
+        ...state,
+        items: [
+          ...state.items,
+          { type: "notice", level: "info", text: e.text, wake: true },
+        ],
+      };
     case "subagent_text":
       return {
         ...state,
@@ -264,7 +360,8 @@ function reduce(state: Model, action: Action): Model {
       // Background subagents report twice for one callId: a placeholder,
       // then the real result (possibly after a later turn started).
       const placeholder =
-        e.status === "ok" && /running in the background/i.test(e.output);
+        (e.status === "ok" || e.status === "running") &&
+        /running in the background/i.test(e.output);
       let at = -1;
       for (let i = state.items.length - 1; i >= 0; i--)
         if (isTool(e.callId)(state.items[i])) {
@@ -316,9 +413,7 @@ function reduce(state: Model, action: Action): Model {
           ...state.items.map((i) =>
             i.type === "assistant" && i.streaming
               ? { ...i, streaming: false }
-              : i.background
-                ? { ...i, background: false }
-                : i,
+              : i,
           ),
           {
             type: "turn",
@@ -490,7 +585,11 @@ const commandsFor: Record<ChatAgent, Command[]> = {
 const writeTools =
   /^(edit|write|multiedit|edit_file|write_file|file_change|write_to_file|replace_file_content|multi_replace_file_content)$/i;
 /** Workspace-relative paths this transcript wrote to successfully. */
-export function touchedFiles(items: UiItem[], root?: string) {
+export function touchedFiles(
+  items: UiItem[],
+  root?: string,
+  writes?: Record<string, string[]>,
+) {
   const out = new Set<string>();
   for (const item of items) {
     if (item.type !== "tool" || item.status !== "ok") continue;
@@ -502,6 +601,20 @@ export function touchedFiles(items: UiItem[], root?: string) {
     if (root && path.startsWith(root + "/")) path = path.slice(root.length + 1);
     path = path.replace(/^\.\//, "");
     out.add(path);
+    const replacement =
+      a.new_string ??
+      a.newString ??
+      a.new_text ??
+      a.ReplacementContent ??
+      a.content;
+    if (
+      writes &&
+      typeof replacement === "string" &&
+      replacement.trim() &&
+      replacement.length <= 100000
+    ) {
+      (writes[path] ??= []).push(replacement.replace(/\r\n/g, "\n"));
+    }
   }
   return [...out].sort();
 }
@@ -568,7 +681,16 @@ function ChipSelect({
   );
 }
 
-export function ChatPanel({
+/** The latest `fn`, behind an identity that never changes. */
+function useStable<A extends unknown[], R>(fn: (...args: A) => R) {
+  const ref = useRef(fn);
+  ref.current = fn;
+  return useCallback((...args: A) => ref.current(...args), []);
+}
+/** Streamed text is applied at most this often (ms). */
+const FLUSH_MS = 32;
+
+export const ChatPanel = memo(function ChatPanel({
   agent = "local",
   visible,
   folder,
@@ -583,6 +705,8 @@ export function ChatPanel({
   tabTitle,
   onConversation,
   onTouched,
+  onWrites,
+  onHandoff,
 }: {
   /** Shown in desktop notifications. */
   tabTitle?: string;
@@ -590,6 +714,13 @@ export function ChatPanel({
   onConversation?: (id: string | null) => void;
   /** Files this chat has written to, relative to the folder. */
   onTouched?: (paths: string[]) => void;
+  onWrites?: (writes: Record<string, string[]>) => void;
+  /** Forward a response or routed prompt to another agent tab in this project. */
+  onHandoff?: (
+    target: ChatAgent,
+    prompt: string,
+    mode: "insert" | "send",
+  ) => void;
   agent?: ChatAgent;
   visible: boolean;
   folder: Folder | null;
@@ -635,6 +766,14 @@ export function ChatPanel({
     tabTitle,
   });
   callbacks.current = { onState, onTitle, onError, onConversation, tabTitle };
+  const [tasks, setTasks] = useState<AgentTask[]>([]);
+  const [reveal, setReveal] = useState<{ callId: string; n: number } | null>(
+    null,
+  );
+  /** Prompts handed over by the shell before this panel could send. */
+  const early = useRef<string[]>([]);
+  /** The permission mode to go back to after a plan. */
+  const beforePlan = useRef("");
   const [queue, setQueue] = useState<Queued[]>([]);
   const queueId = useRef(0);
   const [context, setContext] = useState<{
@@ -655,9 +794,30 @@ export function ChatPanel({
   const [status, setStatus] = useState("");
   const [cliList, setCliList] = useState<CliModel[] | null>(null);
   const [cliLoading, setCliLoading] = useState(false);
+  const [usage, setUsage] = useState<AgentUsage | null>(null);
+  const [usageLoading, setUsageLoading] = useState(false);
   // The agent of a resumed conversation wins over the tab's.
   const kind: ChatAgent = config?.agent ?? agent;
   const isLocal = kind === "local";
+  const kindRef = useRef<ChatAgent>(kind);
+  kindRef.current = kind;
+
+  const loadUsage = useCallback((target: ChatAgent, refresh = false) => {
+    if (target === "local") return;
+    setUsageLoading(true);
+    void cliUsage({ agent: target, refresh })
+      .then((u) => setUsage(u))
+      .catch(() => {})
+      .finally(() => setUsageLoading(false));
+  }, []);
+
+  useEffect(() => {
+    if (kind === "local") {
+      setUsage(null);
+      return;
+    }
+    loadUsage(kind, false);
+  }, [kind, loadUsage]);
 
   const notice = useCallback(
     (level: "info" | "error", text: string) =>
@@ -690,7 +850,12 @@ export function ChatPanel({
             }
           : {
               provider: agent,
-              model: "",
+              model:
+                agent === "claude"
+                  ? (s.claudeDefaultModel ?? "")
+                  : agent === "codex"
+                    ? (s.codexDefaultModel ?? "")
+                    : (s.agyDefaultModel ?? ""),
               tools: true,
               approval: s.approval,
               agent,
@@ -740,10 +905,37 @@ export function ChatPanel({
   useEffect(() => {
     let disposed = false;
     let unlisten: (() => void) | undefined;
+    // Tokens arrive much faster than the screen refreshes: collect them, and
+    // apply everything collected before any other event so order is kept.
+    let deltas: Extract<ChatEvent, { type: "delta" | "thinking" }>[] = [];
+    let timer: number | undefined;
+    const flush = () => {
+      window.clearTimeout(timer);
+      timer = undefined;
+      const ready = deltas;
+      deltas = [];
+      for (const event of ready) dispatch({ type: "event", event });
+    };
     void onChatEvent(({ session: id, event }) => {
       if (id !== session.current) return;
+      if (event.type === "tasks") {
+        setTasks(event.tasks);
+        return;
+      }
+      if (event.type === "mode") {
+        const current = configRef.current;
+        if (current) {
+          configRef.current = { ...current, permissionMode: event.mode };
+          setConfig(configRef.current);
+        }
+        return;
+      }
       if (event.type === "status") {
         setStatus(event.text);
+        return;
+      }
+      if (event.type === "usage_limit") {
+        setUsage(event.usage);
         return;
       }
       if (
@@ -754,7 +946,16 @@ export function ChatPanel({
         event.type === "turn_end"
       )
         setStatus("");
-      dispatch({ type: "event", event });
+      if (event.type === "delta" || event.type === "thinking") {
+        const last = deltas[deltas.length - 1];
+        if (last?.type === event.type && last.id === event.id)
+          deltas[deltas.length - 1] = { ...last, text: last.text + event.text };
+        else deltas.push(event);
+        timer ??= window.setTimeout(flush, FLUSH_MS);
+      } else {
+        flush();
+        dispatch({ type: "event", event });
+      }
       if (event.type === "state") setState(event.state);
       if (event.type === "assistant_start") answer.current = "";
       if (event.type === "delta") answer.current += event.text;
@@ -765,10 +966,12 @@ export function ChatPanel({
       if (event.type === "approval" && away())
         void notify(
           title(),
-          `Needs approval: ${toolLabel(event.name)}${event.summary ? ` ${event.summary}` : ""}`.slice(
-            0,
-            120,
-          ),
+          (event.name === "AskUserQuestion"
+            ? `Question: ${event.summary}`
+            : event.name === "ExitPlanMode"
+              ? "A plan is ready for review"
+              : `Needs approval: ${toolLabel(event.name)}${event.summary ? ` ${event.summary}` : ""}`
+          ).slice(0, 120),
         ).catch(() => {});
       if (event.type === "turn_end") {
         setState((s) => (s === "working" || s === "waiting" ? "idle" : s));
@@ -777,6 +980,9 @@ export function ChatPanel({
             tokens: event.contextTokens,
             limit: event.contextLimit,
           });
+        if (kindRef.current === "codex" || kindRef.current === "agy") {
+          loadUsage(kindRef.current, true);
+        }
         if (away()) {
           const text = answer.current.replace(/\s+/g, " ").trim();
           void notify(
@@ -793,13 +999,18 @@ export function ChatPanel({
       .catch(() => {});
     return () => {
       disposed = true;
+      window.clearTimeout(timer);
       unlisten?.();
     };
   }, []);
 
+  // Idle, but agents still work: tabs and close dialogs must know.
+  const agentsRunning = tasks.some((t) => t.status === "running");
+  const shownState: ChatState =
+    state === "idle" && agentsRunning ? "background" : state;
   useEffect(() => {
-    callbacks.current.onState(state);
-  }, [state]);
+    callbacks.current.onState(shownState);
+  }, [shownState]);
 
   // Close the session when the panel goes away; the conversation stays saved.
   useEffect(
@@ -920,11 +1131,30 @@ export function ChatPanel({
       const next = { ...(await settingsGet()), ...change };
       await settingsSet(next);
       setSettings(next);
+      window.dispatchEvent(new Event(SETTINGS_SAVED));
       return next;
     } catch (e) {
       notice("error", String(e instanceof Error ? e.message : e));
       return null;
     }
+  };
+
+  const savedCliDefault =
+    kind === "claude"
+      ? (settings?.claudeDefaultModel ?? "")
+      : kind === "codex"
+        ? (settings?.codexDefaultModel ?? "")
+        : kind === "agy"
+          ? (settings?.agyDefaultModel ?? "")
+          : "";
+
+  const setAsDefaultCliModel = async (modelValue: string) => {
+    if (kind === "claude")
+      await saveSettings({ claudeDefaultModel: modelValue });
+    else if (kind === "codex")
+      await saveSettings({ codexDefaultModel: modelValue });
+    else if (kind === "agy")
+      await saveSettings({ agyDefaultModel: modelValue });
   };
 
   const pickModel = async (target: Provider, model: string) => {
@@ -982,8 +1212,15 @@ export function ChatPanel({
       const id = await ensureSession();
       await chatSend(id, text, attached, folder?.path);
     } catch (e) {
+      const message = String(e instanceof Error ? e.message : e);
+      if (/still working/i.test(message)) {
+        // The agent woke up by itself a moment earlier: send it afterwards.
+        dispatch({ type: "unsend", text });
+        enqueueRef.current(text, attached, true);
+        return;
+      }
       setState("error");
-      notice("error", String(e instanceof Error ? e.message : e));
+      notice("error", message);
     }
   };
   const sendRef = useRef(send);
@@ -1002,7 +1239,8 @@ export function ChatPanel({
         focus();
       },
       send: (text) => {
-        if (busyRef.current) enqueueRef.current(text, []);
+        if (!configRef.current) early.current.push(text);
+        else if (busyRef.current) enqueueRef.current(text, []);
         else void sendRef.current(text);
       },
       focus,
@@ -1029,17 +1267,45 @@ export function ChatPanel({
   const stop = () => {
     if (session.current) void chatStop(session.current).catch(() => {});
   };
-  const approve = useCallback((callId: string, allow: boolean) => {
+  // Prompts that arrived before the settings were loaded.
+  const configured = config !== null;
+  useEffect(() => {
+    if (!configured || !early.current.length) return;
+    const [first, ...rest] = early.current;
+    early.current = [];
+    void sendRef.current(first);
+    rest.forEach((text) => enqueueRef.current(text, []));
+  }, [configured]);
+
+  const decide = useCallback((callId: string, decision: Decision) => {
     if (!session.current) return;
     dispatch({
       type: "local_tool",
       callId,
-      status: allow ? "running" : "denied",
+      status: decision.allow ? "running" : "denied",
     });
-    void chatApprove(session.current, callId, allow).catch((e) =>
+    void chatApprove(session.current, callId, decision).catch((e) =>
       notice("error", String(e)),
     );
   }, []);
+  const stopTask = useCallback((id: string) => {
+    if (!session.current) return;
+    void chatStopTask(session.current, id).catch((e) =>
+      notice("error", String(e instanceof Error ? e.message : e)),
+    );
+  }, []);
+  /** Scroll to an agent's row, opening whatever hides it. */
+  const showCall = useCallback((callId: string) => {
+    stick.current = false;
+    setReveal((r) => ({ callId, n: (r?.n ?? 0) + 1 }));
+  }, []);
+  useEffect(() => {
+    if (!reveal) return;
+    const row = scroller.current?.querySelector(
+      `[data-call="${CSS.escape(reveal.callId)}"]`,
+    );
+    row?.scrollIntoView({ block: "center" });
+  }, [reveal]);
 
   // Message queue: Enter while working queues; sent one by one when idle.
   const enqueue = (
@@ -1118,6 +1384,8 @@ export function ChatPanel({
     if (session.current) void chatClose(session.current).catch(() => {});
     session.current = null;
     dispatch({ type: "reset", items: [] });
+    setTasks([]);
+    setReveal(null);
     setQueue([]);
     setContext(null);
     setEditing(null);
@@ -1139,9 +1407,11 @@ export function ChatPanel({
     }
   };
 
-  // @-file and /command autocomplete.
+  // @-file, @-agent (at start of composer) and /command autocomplete.
   const token = menuClosed ? null : activeToken(input, caret);
   const mentionOpen = token?.kind === "mention" && Boolean(folder);
+  const agentMentionOpen =
+    token?.kind === "mention" && token.start === 0 && Boolean(onHandoff);
   useEffect(() => {
     if (!mentionOpen || !folder) return;
     let alive = true;
@@ -1158,21 +1428,43 @@ export function ChatPanel({
     !token
       ? null
       : token.kind === "mention"
-        ? mentionOpen
-          ? {
-              title: "Files",
-              empty: files ? "No matching files" : "Loading files…",
-              items: fuzzyFilter(files ?? [], token.query, (f) => f.path).map(
-                (f) => ({
-                  key: f.path,
-                  label: f.name,
-                  detail: f.path.includes("/")
-                    ? f.path.slice(0, f.path.lastIndexOf("/"))
-                    : undefined,
-                  icon: <FileIcon size={13} />,
-                }),
-              ),
-            }
+        ? mentionOpen || agentMentionOpen
+          ? (() => {
+              const q = token.query.toLowerCase();
+              const agentItems: MenuItem[] = agentMentionOpen
+                ? AGENT_MENTIONS.filter(
+                    (a) =>
+                      a.agent !== kind &&
+                      (a.handle.startsWith(q) ||
+                        (a.agent === "agy" && "agy".startsWith(q))),
+                  ).map((a) => ({
+                    key: a.handle,
+                    label: a.label,
+                    detail: a.detail,
+                    icon: <span className={`agent-dot ${a.agent}`} />,
+                  }))
+                : [];
+              const fileItems: MenuItem[] = mentionOpen
+                ? fuzzyFilter(files ?? [], token.query, (f) => f.path).map(
+                    (f) => ({
+                      key: f.path,
+                      label: f.name,
+                      detail: f.path.includes("/")
+                        ? f.path.slice(0, f.path.lastIndexOf("/"))
+                        : undefined,
+                      icon: <FileIcon size={13} />,
+                    }),
+                  )
+                : [];
+              const combined = [...agentItems, ...fileItems];
+              if (!mentionOpen && combined.length === 0) return null;
+              return {
+                title:
+                  agentItems.length && !fileItems.length ? "Agents" : "Files",
+                empty: files ? "No matching files" : "Loading files…",
+                items: combined,
+              };
+            })()
           : null
         : (() => {
             const items = commands
@@ -1195,8 +1487,10 @@ export function ChatPanel({
     setInput(next);
     setCaret(at);
     requestAnimationFrame(() => {
-      composer.current?.focus();
-      composer.current?.setSelectionRange(at, at);
+      // A fast typist may have already continued past the completed token.
+      if (composer.current?.value !== next) return;
+      composer.current.focus();
+      composer.current.setSelectionRange(at, at);
     });
   };
   const pick = (item: MenuItem, complete = false) => {
@@ -1230,11 +1524,31 @@ export function ChatPanel({
       updateConfig({ think: !config.think });
   };
 
-  /** Composer submit: send, queue while working, or resend an edit. */
+  /** Composer submit: route `@agent <prompt>`, send, queue while working, or resend an edit. */
   const submit = (now = false) => {
     if (!canSend) return;
     const text = input;
     const attached = images;
+    // While Claude waits for an answer, what the user types is the answer.
+    if (asking && !now && !attached.length && text.trim()) {
+      setInput("");
+      const questions = questionsOf(asking);
+      decide(
+        asking.callId,
+        isQuestion(asking) && questions.length === 1
+          ? { allow: true, answers: { [questions[0].question]: text.trim() } }
+          : { allow: false, message: `They replied: ${text.trim()}` },
+      );
+      return;
+    }
+    if (editing === null && attached.length === 0 && onHandoff) {
+      const routed = parseAgentRoute(text, kind);
+      if (routed) {
+        setInput("");
+        onHandoff(routed.target, routed.prompt, "send");
+        return;
+      }
+    }
     setInput("");
     setImages([]);
     if (editing !== null && !busy) {
@@ -1251,13 +1565,64 @@ export function ChatPanel({
     void send(text, attached);
   };
 
+  // Tool calls, with an identity that only changes when one of them does (not
+  // with every streamed word).
+  const toolsRef = useRef<ToolItem[]>([]);
+  const tools = useMemo(() => {
+    const next = model.items.filter((i): i is ToolItem => i.type === "tool");
+    const last = toolsRef.current;
+    if (next.length !== last.length || next.some((t, i) => t !== last[i]))
+      toolsRef.current = next;
+    return toolsRef.current;
+  }, [model.items]);
   // Files this chat wrote to, for the Changes panel.
-  const touched = touchedFiles(model.items, folder?.path).join("\n");
+  const { touched, writes, signature } = useMemo(() => {
+    const writes: Record<string, string[]> = Object.create(null);
+    const touched = touchedFiles(tools, folder?.path, writes).join("\n");
+    return { touched, writes, signature: JSON.stringify(writes) };
+  }, [tools, folder?.path]);
+  useEffect(() => {
+    onWrites?.(writes);
+  }, [signature]);
   const onTouchedRef = useRef(onTouched);
   onTouchedRef.current = onTouched;
   useEffect(() => {
     onTouchedRef.current?.(touched ? touched.split("\n") : []);
   }, [touched]);
+
+  // What Claude waits for: a question or plan docks above the composer. So does
+  // an approval inside a background agent, whose row may be far up the chat.
+  const backgroundCalls = new Set(
+    tasks.flatMap((t) => (t.background && t.callId ? [t.callId] : [])),
+  );
+  const pending = tools.filter((t) => t.status === "pending");
+  const asking = pending.find((t) => isQuestion(t) || isPlan(t));
+  const agentAsks = asking
+    ? undefined
+    : pending.find((t) => t.parent && backgroundCalls.has(t.parent));
+  const mode = config?.permissionMode ?? "";
+  if (mode && mode !== "plan") beforePlan.current = mode;
+  const modeAfterPlan = beforePlan.current || "auto";
+
+  const editLast = useStable(startEdit);
+  const retryLast = useStable(retry);
+  const handoffMessage = useStable((target: ChatAgent, text: string) => {
+    if (!onHandoff) return;
+    const sourceLabel = agentNames[kind];
+    const filesList = touched ? touched.split("\n") : [];
+    const filesNote = filesList.length
+      ? `\n\nFiles touched by ${sourceLabel}:\n${filesList
+          .map((p) => `- \`${p}\``)
+          .join("\n")}`
+      : "";
+    const body =
+      text.length > 16000 ? `${text.slice(0, 16000)}\n…[truncated]` : text;
+    onHandoff(
+      target,
+      `Handoff from ${sourceLabel}:${filesNote}\n\n${body}\n\n`,
+      "insert",
+    );
+  });
 
   // Auto-grow composer.
   useEffect(() => {
@@ -1332,157 +1697,6 @@ export function ChatPanel({
     );
   })();
 
-  // Consecutive tool calls render as one tight group.
-  const rendered: ReactNode[] = [];
-  let group: ReactNode[] = [];
-  // The "work" of a turn: narration plus tool calls, before the answer.
-  let work: {
-    nodes: ReactNode[];
-    tools: ToolItem[];
-    start: number;
-    turn: number;
-  } | null = null;
-  const turnMs = new Map<number, number>();
-  const lastTool = new Map<number, number>();
-  const flush = () => {
-    if (!group.length) return;
-    const el = (
-      <div className="tool-group" key={`g${rendered.length}`}>
-        {group}
-      </div>
-    );
-    group = [];
-    if (work) work.nodes.push(el);
-    else rendered.push(el);
-  };
-  const endWork = () => {
-    flush();
-    if (!work) return;
-    const w = work;
-    work = null;
-    if (!w.tools.length) {
-      rendered.push(...w.nodes);
-      return;
-    }
-    rendered.push(
-      <Work
-        key={`w${w.start}`}
-        steps={w.tools.length}
-        running={
-          busy && w.turn === lastUser && turnMs.get(w.turn) === undefined
-        }
-        ms={turnMs.get(w.turn)}
-        force={w.tools.some(
-          (t) => t.status === "pending" || t.status === "running",
-        )}
-      >
-        {w.nodes}
-      </Work>,
-    );
-  };
-  // Calls made inside a subagent render inside its block, not at top level.
-  const callIds = new Set<string>();
-  const nested = new Map<string, ToolItem[]>();
-  for (const item of model.items)
-    if (item.type === "tool") callIds.add(item.callId);
-  for (const item of model.items)
-    if (item.type === "tool" && item.parent && callIds.has(item.parent))
-      nested.set(item.parent, [...(nested.get(item.parent) ?? []), item]);
-  let lastAssistant = -1;
-  for (let i = model.items.length - 1; i > lastUser; i--)
-    if (model.items[i].type === "assistant") {
-      lastAssistant = i;
-      break;
-    }
-  // Per turn: the answer is the last assistant text with no tool call after
-  // it. Everything before it is progress, shown as the work section.
-  const answerAt = new Map<number, number>();
-  {
-    let start = 0;
-    lastTool.set(0, -1);
-    const closeTurn = (end: number) => {
-      let sawTool = false;
-      for (let i = end - 1; i >= start; i--) {
-        const it = model.items[i];
-        if (it.type === "turn" && it.ms !== undefined) turnMs.set(start, it.ms);
-        if (it.type === "tool") {
-          if (!sawTool) lastTool.set(start, i);
-          sawTool = true;
-        } else if (
-          it.type === "assistant" &&
-          it.text &&
-          !sawTool &&
-          !answerAt.has(start)
-        )
-          answerAt.set(start, i);
-      }
-      if (!answerAt.has(start)) answerAt.set(start, -1);
-    };
-    model.items.forEach((item, i) => {
-      if (item.type !== "user") return;
-      if (i > 0) closeTurn(i);
-      start = i;
-      lastTool.set(i, -1);
-    });
-    closeTurn(model.items.length);
-  }
-  let turnStartAt = 0;
-  model.items.forEach((item, i) => {
-    if (item.type === "user") {
-      endWork();
-      turnStartAt = i;
-    }
-    if (item.type === "tool" && item.parent && callIds.has(item.parent)) return;
-    const answer = answerAt.get(turnStartAt) ?? -1;
-    const key =
-      item.type === "assistant"
-        ? `a${item.id}-${i}`
-        : item.type === "tool"
-          ? `t${item.callId}`
-          : `${item.type}${i}`;
-    const inWork =
-      (item.type === "tool" || item.type === "assistant") &&
-      (answer < 0 || i < answer);
-    const toolFollows = i < (lastTool.get(turnStartAt) ?? -1);
-    const node =
-      item.type === "tool" &&
-      (isSubagentCall(item) || nested.has(item.callId)) ? (
-        <SubagentRow
-          key={key}
-          item={item}
-          calls={nested.get(item.callId) ?? []}
-          root={folder?.path}
-          onApprove={approve}
-        />
-      ) : (
-        <Message
-          key={key}
-          item={item}
-          root={folder?.path}
-          onApprove={approve}
-          onImage={setLightbox}
-          onEdit={canRewind && i === lastUser ? startEdit : undefined}
-          onRetry={canRewind && i === lastAssistant ? retry : undefined}
-          progress={inWork && item.type === "assistant" && toolFollows}
-        />
-      );
-    if (inWork) {
-      if (!work) work = { nodes: [], tools: [], start: i, turn: turnStartAt };
-      if (item.type === "tool") {
-        group.push(node);
-        work.tools.push(item);
-      } else {
-        flush();
-        work.nodes.push(node);
-      }
-      return;
-    }
-    endWork();
-    rendered.push(node);
-  });
-  // A turn still going keeps its work open.
-  endWork();
-
   const title =
     kind === "claude"
       ? "Claude Code"
@@ -1497,7 +1711,11 @@ export function ChatPanel({
   const canSend = Boolean(config) && (input.trim() || images.length);
   const working =
     state === "waiting"
-      ? "Waiting for approval"
+      ? asking
+        ? isPlan(asking)
+          ? "Waiting for your decision on the plan"
+          : "Waiting for your answer"
+        : "Waiting for approval"
       : managed && runtime.state === "loading"
         ? "Loading model…"
         : "Working…";
@@ -1598,7 +1816,20 @@ export function ChatPanel({
               </p>
             </div>
           ) : (
-            rendered
+            <Transcript
+              items={model.items}
+              busy={busy}
+              kind={kind}
+              root={folder?.path}
+              canRewind={canRewind}
+              lastUser={lastUser}
+              reveal={reveal}
+              onDecide={decide}
+              onImage={setLightbox}
+              onEdit={editLast}
+              onRetry={retryLast}
+              onHandoff={onHandoff ? handoffMessage : undefined}
+            />
           )}
           {busy && !empty && <WorkingLine label={working} status={status} />}
         </div>
@@ -1617,6 +1848,44 @@ export function ChatPanel({
           </button>
         )}
       </div>
+      <Activity
+        tasks={tasks}
+        quiet={Boolean(asking || agentAsks)}
+        onStop={stopTask}
+        onShow={showCall}
+        onClear={() => setTasks([])}
+      />
+      {asking && isQuestion(asking) ? (
+        <QuestionCard
+          key={asking.callId}
+          item={asking}
+          visible={visible}
+          onDecide={decide}
+        />
+      ) : asking ? (
+        <PlanCard
+          key={asking.callId}
+          item={asking}
+          visible={visible}
+          nextMode={[
+            modeAfterPlan,
+            claudeModes.find(([v]) => v === modeAfterPlan)?.[1] ??
+              modeAfterPlan,
+          ]}
+          onDecide={decide}
+        />
+      ) : agentAsks ? (
+        <ApprovalCard
+          key={agentAsks.callId}
+          item={agentAsks}
+          agent={
+            tasks.find((t) => t.callId === agentAsks.parent)?.title ??
+            "An agent"
+          }
+          root={folder?.path}
+          onDecide={decide}
+        />
+      ) : null}
       {queue.length > 0 && (
         <div className="composer-queue" aria-label="Queued messages">
           <Clock size={11} className="composer-queue-icon" />
@@ -1700,17 +1969,21 @@ export function ChatPanel({
           rows={1}
           disabled={!config}
           placeholder={
-            busy
-              ? "Working… Enter queues, ⌘Enter stops and sends now"
-              : kind === "claude"
-                ? "Ask Claude to build, fix or explain…"
-                : kind === "codex"
-                  ? "Ask Codex to do something…"
-                  : kind === "agy"
-                    ? "Ask Antigravity to build, refactor or explain…"
-                    : config?.tools
-                      ? "Ask the agent to do something…"
-                      : "Message your model…"
+            asking
+              ? isPlan(asking)
+                ? "Say what to change in the plan, or use the buttons above"
+                : "Type an answer here, or choose above"
+              : busy
+                ? `Working… Enter queues, ${shortcut("⌘Enter")} stops and sends now`
+                : kind === "claude"
+                  ? "Ask Claude to build, fix or explain…"
+                  : kind === "codex"
+                    ? "Ask Codex to do something…"
+                    : kind === "agy"
+                      ? "Ask Antigravity to build, refactor or explain…"
+                      : config?.tools
+                        ? "Ask the agent to do something…"
+                        : "Message your model…"
           }
           value={input}
           onChange={(e) => {
@@ -1826,7 +2099,9 @@ export function ChatPanel({
                     title={
                       kind === "claude"
                         ? "Claude model (switches right away, even mid-turn)"
-                        : "Codex model (applies to the next turn)"
+                        : kind === "agy"
+                          ? "Antigravity model (applies to the next turn)"
+                          : "Codex model (applies to the next turn)"
                     }
                     value={config.model}
                     options={[
@@ -1857,6 +2132,30 @@ export function ChatPanel({
                       });
                     }}
                   />
+                  <button
+                    type="button"
+                    className={`default-star ${config.model === savedCliDefault ? "is-default" : ""}`}
+                    aria-label={
+                      config.model === savedCliDefault
+                        ? `Default model for ${agentNames[kind]}`
+                        : `Set as default model for ${agentNames[kind]}`
+                    }
+                    title={
+                      config.model === savedCliDefault
+                        ? `Current default for new ${agentNames[kind]} tabs`
+                        : `Set "${selectedCli?.label ?? (config.model || "CLI default")}" as default for new ${agentNames[kind]} tabs (otherwise one-off for this tab)`
+                    }
+                    onClick={() => void setAsDefaultCliModel(config.model)}
+                  >
+                    <Star
+                      size={12}
+                      fill={
+                        config.model === savedCliDefault
+                          ? "currentColor"
+                          : "none"
+                      }
+                    />
+                  </button>
                   {efforts.length > 0 && (
                     <ChipSelect
                       label="Effort"
@@ -1966,6 +2265,14 @@ export function ChatPanel({
             </>
           )}
           <span className="composer-spacer" />
+          {!isLocal && (
+            <UsageMeter
+              agentName={agentNames[kind]}
+              usage={usage}
+              loading={usageLoading}
+              onRefresh={() => loadUsage(kind, true)}
+            />
+          )}
           {context?.limit ? (
             <ContextMeter
               tokens={context.tokens}
@@ -2007,4 +2314,4 @@ export function ChatPanel({
       )}
     </div>
   );
-}
+});

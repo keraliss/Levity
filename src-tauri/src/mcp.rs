@@ -1,0 +1,1621 @@
+//! Built-in local Streamable HTTP MCP bridge (`http://127.0.0.1:<port>/mcp`).
+//!
+//! Exposes `list_agents` and `ask_agent` so any agent managed by Levity
+//! (Antigravity, Claude Code, Codex, or Local) can delegate questions, code reviews,
+//! or edits to another agent with depth limits, bearer-token authentication, and
+//! read-only defaults (`allow_edits: false`). `open_pr` and `merge_pr` ship finished work
+//! (see pull_request.rs).
+
+use crate::{
+    agy_cli::{self, AgyMapper},
+    cli::{self, CliOut, CliProcess},
+    codex_cli::{self, CodexMapper},
+    pull_request,
+    settings::Settings,
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    sync::{oneshot, watch},
+};
+
+pub const MAX_DELEGATION_DEPTH: u32 = 1;
+const DEFAULT_TIMEOUT_SECS: u64 = 180;
+const MIN_TIMEOUT_SECS: u64 = 15;
+pub(crate) const MAX_TIMEOUT_SECS: u64 = 600;
+const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RESPONSE_CHARS: usize = 32_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DelegateRequest {
+    pub target: String,
+    pub prompt: String,
+    pub cwd: PathBuf,
+    pub allow_edits: bool,
+    pub timeout: Duration,
+    pub caller: Option<String>,
+    pub depth: u32,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentAvailability {
+    pub id: String,
+    pub name: String,
+    pub available: bool,
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpBridgeInfo {
+    pub running: bool,
+    pub url: String,
+    pub agy_synced: bool,
+    pub agents: Vec<AgentAvailability>,
+}
+
+pub type DelegateFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
+
+pub trait AgentDelegate: Send + Sync + 'static {
+    fn list_agents(&self) -> Vec<AgentAvailability>;
+    fn ask_agent(&self, req: DelegateRequest) -> DelegateFuture;
+    /// True while a delegated Antigravity child runs. Antigravity reads one shared MCP config,
+    /// so its calls cannot carry a per-process depth.
+    fn delegated_agy_running(&self) -> bool {
+        false
+    }
+}
+
+/// Counts one unit of running work until dropped (also when a future is cancelled).
+struct Running(Arc<AtomicUsize>);
+
+impl Running {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Normalizes agent names and aliases to canonical IDs (`claude`, `agy`, `codex`, `local`).
+pub fn normalize_agent(raw: &str) -> Option<&'static str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude-code" | "claude code" => Some("claude"),
+        "agy" | "antigravity" | "gemini" => Some("agy"),
+        "codex" => Some("codex"),
+        "local" => Some("local"),
+        _ => None,
+    }
+}
+
+/// Default delegate backed by the locally installed `claude`, `agy`, and `codex` CLIs
+/// plus an optional callback for the `local` model provider.
+pub struct CliAgentDelegate {
+    settings_fn: Arc<dyn Fn() -> Settings + Send + Sync>,
+    local_fn: Option<Arc<dyn Fn(DelegateRequest) -> DelegateFuture + Send + Sync>>,
+    agy_running: Arc<AtomicUsize>,
+}
+
+impl CliAgentDelegate {
+    pub fn new(
+        settings_fn: Arc<dyn Fn() -> Settings + Send + Sync>,
+        local_fn: Option<Arc<dyn Fn(DelegateRequest) -> DelegateFuture + Send + Sync>>,
+    ) -> Self {
+        Self {
+            settings_fn,
+            local_fn,
+            agy_running: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    fn resolve_binary(name: &str, settings: &Settings) -> Result<PathBuf, String> {
+        if name == "agy" && !settings.agy_path.trim().is_empty() {
+            let p = crate::settings::expand_tilde(&settings.agy_path);
+            if p.is_file() {
+                return Ok(p);
+            }
+            return Err(format!(
+                "Configured agy binary not found at {}",
+                p.display()
+            ));
+        }
+        cli::discover(name)
+    }
+}
+
+impl AgentDelegate for CliAgentDelegate {
+    fn list_agents(&self) -> Vec<AgentAvailability> {
+        let settings = (self.settings_fn)();
+        let claude = Self::resolve_binary("claude", &settings);
+        let agy = Self::resolve_binary("agy", &settings);
+        let codex = Self::resolve_binary("codex", &settings);
+        let local_ready = self.local_fn.is_some()
+            && !settings.default_provider.trim().is_empty()
+            && !settings.default_model.trim().is_empty();
+        let mut agents = vec![
+            AgentAvailability {
+                id: "claude".into(),
+                name: "Claude Code".into(),
+                available: claude.is_ok(),
+                detail: match claude {
+                    Ok(p) => p.to_string_lossy().into_owned(),
+                    Err(e) => e,
+                },
+            },
+            AgentAvailability {
+                id: "agy".into(),
+                name: "Antigravity".into(),
+                available: agy.is_ok(),
+                detail: match agy {
+                    Ok(p) => p.to_string_lossy().into_owned(),
+                    Err(e) => e,
+                },
+            },
+            AgentAvailability {
+                id: "codex".into(),
+                name: "Codex".into(),
+                available: codex.is_ok(),
+                detail: match codex {
+                    Ok(p) => p.to_string_lossy().into_owned(),
+                    Err(e) => e,
+                },
+            },
+        ];
+        // Without a callback the local agent can never run, so it is not listed at all.
+        if self.local_fn.is_some() {
+            agents.push(AgentAvailability {
+                id: "local".into(),
+                name: "Local model".into(),
+                available: local_ready,
+                detail: if local_ready {
+                    format!("{}/{}", settings.default_provider, settings.default_model)
+                } else {
+                    "Configure a default local provider and model in Settings".into()
+                },
+            });
+        }
+        agents
+    }
+
+    fn delegated_agy_running(&self) -> bool {
+        self.agy_running.load(Ordering::SeqCst) > 0
+    }
+
+    fn ask_agent(&self, req: DelegateRequest) -> DelegateFuture {
+        let settings = (self.settings_fn)();
+        let local_fn = self.local_fn.clone();
+        let agy_running = self.agy_running.clone();
+        Box::pin(async move {
+            if req.depth >= MAX_DELEGATION_DEPTH {
+                return Err(format!(
+                    "Maximum agent delegation depth ({MAX_DELEGATION_DEPTH}) reached; delegated agents cannot delegate further."
+                ));
+            }
+            if req.prompt.trim().is_empty() {
+                return Err("prompt must not be empty".into());
+            }
+            let target = normalize_agent(&req.target).ok_or_else(|| {
+                format!(
+                    "Unsupported agent `{}`. Choose one of: claude, agy, codex{}",
+                    req.target,
+                    if local_fn.is_some() { ", local" } else { "" }
+                )
+            })?;
+            match target {
+                "claude" => {
+                    let bin = Self::resolve_binary("claude", &settings)?;
+                    run_claude_once(&bin, &req).await
+                }
+                "agy" => {
+                    let bin = Self::resolve_binary("agy", &settings)?;
+                    let _running = Running::new(&agy_running);
+                    run_agy_once(&bin, &req).await
+                }
+                "codex" => {
+                    let bin = Self::resolve_binary("codex", &settings)?;
+                    run_codex_once(&bin, &req).await
+                }
+                "local" => {
+                    let Some(f) = local_fn else {
+                        return Err("Local agent delegation is unavailable".into());
+                    };
+                    f(req).await
+                }
+                _ => Err("Unsupported agent".into()),
+            }
+        })
+    }
+}
+
+fn truncate_reply(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= MAX_RESPONSE_CHARS {
+        return trimmed.to_owned();
+    }
+    let prefix: String = trimmed.chars().take(MAX_RESPONSE_CHARS).collect();
+    format!("{prefix}\n\n[truncated]")
+}
+
+/// Prefixes what the delegate had already written with why it did not finish.
+fn partial_error(reason: String, partial: &str) -> String {
+    let partial = truncate_reply(partial);
+    if partial.is_empty() {
+        reason
+    } else {
+        format!("{reason}\n\nPartial reply before that (incomplete):\n\n{partial}")
+    }
+}
+
+fn timeout_message(what: &str, req: &DelegateRequest) -> String {
+    format!("{what} timed out after {}s", req.timeout.as_secs())
+}
+
+/// Sends the prompt on stdin and closes it.
+async fn send_prompt(stdin: Option<tokio::process::ChildStdin>, prompt: &str) {
+    if let Some(mut stdin) = stdin {
+        let _ = stdin.write_all(prompt.as_bytes()).await;
+        let _ = stdin.shutdown().await;
+    }
+}
+
+async fn run_claude_once(bin: &Path, req: &DelegateRequest) -> Result<String, String> {
+    let mode = if req.allow_edits {
+        "acceptEdits"
+    } else {
+        "plan"
+    };
+    let args = vec![
+        "-p".to_owned(),
+        "--output-format".to_owned(),
+        "text".to_owned(),
+        "--permission-mode".to_owned(),
+        mode.to_owned(),
+        "--strict-mcp-config".to_owned(),
+    ];
+    let mut proc = CliProcess::spawn(bin, &args, &req.cwd)?;
+    let stdin = proc.stdin.take();
+    // Kept outside the timed future so a timeout does not lose it.
+    let mut out = String::new();
+    let finished = tokio::time::timeout(req.timeout, async {
+        send_prompt(stdin, &req.prompt).await;
+        while let Some(line) = proc.lines.recv().await {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&line);
+        }
+        proc.child.wait().await.map_err(|e| e.to_string())
+    })
+    .await;
+    match finished {
+        Ok(Ok(status)) if status.success() => Ok(truncate_reply(&out)),
+        Ok(Ok(_)) => Err(partial_error(proc.exit_message("Claude").await, &out)),
+        Ok(Err(e)) => Err(partial_error(e, &out)),
+        Err(_) => {
+            proc.kill().await;
+            Err(partial_error(timeout_message("Claude", req), &out))
+        }
+    }
+}
+
+/// Runs a CLI with a line-based protocol mapper to the end of its output.
+async fn collect_mapped(
+    what: &str,
+    mut proc: CliProcess,
+    req: &DelegateRequest,
+    stdin_prompt: bool,
+    mut map: impl FnMut(&str) -> Vec<CliOut>,
+) -> Result<String, String> {
+    let stdin = proc.stdin.take();
+    let mut text = String::new();
+    let mut turn_error: Option<String> = None;
+    let finished = tokio::time::timeout(req.timeout, async {
+        if stdin_prompt {
+            send_prompt(stdin, &req.prompt).await;
+        } else {
+            drop(stdin);
+        }
+        while let Some(line) = proc.lines.recv().await {
+            for out in map(&line) {
+                match out {
+                    CliOut::Text(chunk) => text.push_str(&chunk),
+                    CliOut::TurnDone(Some(err)) => turn_error = Some(err),
+                    _ => {}
+                }
+            }
+        }
+        proc.child.wait().await.ok()
+    })
+    .await;
+    match finished {
+        Ok(status) => {
+            if let Some(err) = turn_error {
+                Err(partial_error(err, &text))
+            } else if status.is_some_and(|s| s.success()) {
+                Ok(truncate_reply(&text))
+            } else {
+                Err(partial_error(proc.exit_message(what).await, &text))
+            }
+        }
+        Err(_) => {
+            proc.kill().await;
+            Err(partial_error(timeout_message(what, req), &text))
+        }
+    }
+}
+
+async fn run_agy_once(bin: &Path, req: &DelegateRequest) -> Result<String, String> {
+    let mode = if req.allow_edits {
+        "accept-edits"
+    } else {
+        "plan"
+    };
+    let args = agy_cli::args(&agy_cli::AgyOptions {
+        prompt: &req.prompt,
+        conversation: None,
+        model: "",
+        auto_approve: req.allow_edits,
+        mode,
+    });
+    let proc = CliProcess::spawn(bin, &args, &req.cwd)?;
+    let mut mapper = AgyMapper::new(&req.cwd, "mcp");
+    collect_mapped("Antigravity", proc, req, false, |line| {
+        mapper.feed_line(line)
+    })
+    .await
+}
+
+async fn run_codex_once(bin: &Path, req: &DelegateRequest) -> Result<String, String> {
+    let sandbox = if req.allow_edits {
+        "workspace-write"
+    } else {
+        "read-only"
+    };
+    let args = codex_cli::args(&codex_cli::ExecOptions {
+        thread: None,
+        sandbox,
+        approval: "never",
+        model: "",
+        effort: "",
+        images: &[],
+        mcp_url: None,
+        mcp_headers: &[],
+        guidelines: None,
+    });
+    let proc = CliProcess::spawn(bin, &args, &req.cwd)?;
+    let mut mapper = CodexMapper::new(&req.cwd, "mcp");
+    collect_mapped("Codex", proc, req, true, |line| mapper.feed_line(line)).await
+}
+
+/// Running local MCP server handle. Dropping or calling `shutdown()` stops the listener
+/// and cleans up any synced `~/.gemini/config/mcp_config.json` entry.
+pub struct McpBridge {
+    url: String,
+    token: String,
+    delegate: Arc<dyn AgentDelegate>,
+    stop_tx: watch::Sender<bool>,
+    /// Tool calls currently running.
+    in_flight: Arc<AtomicUsize>,
+    /// Tool calls that `notifications/cancelled` can stop, keyed by [`cancel_key`].
+    cancels: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    agy_config_path: std::sync::Mutex<Option<PathBuf>>,
+}
+
+impl McpBridge {
+    pub async fn start(delegate: Arc<dyn AgentDelegate>) -> Result<Arc<Self>, String> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .map_err(|e| format!("Cannot start Levity MCP bridge: {e}"))?;
+        let addr = listener
+            .local_addr()
+            .map_err(|e| format!("Cannot read MCP bridge address: {e}"))?;
+        let token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        let url = format!("http://127.0.0.1:{}/mcp", addr.port());
+        let (stop_tx, mut stop_rx) = watch::channel(false);
+
+        let bridge = Arc::new(Self {
+            url,
+            token,
+            delegate,
+            stop_tx,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            cancels: Mutex::new(HashMap::new()),
+            agy_config_path: std::sync::Mutex::new(None),
+        });
+
+        let server_bridge = bridge.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = stop_rx.changed() => {
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, _)) => {
+                                let b = server_bridge.clone();
+                                tokio::spawn(async move {
+                                    let _ = handle_connection(stream, b).await;
+                                });
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+            }
+        });
+
+        Ok(bridge)
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    pub fn delegate(&self) -> &Arc<dyn AgentDelegate> {
+        &self.delegate
+    }
+
+    pub fn info(&self) -> McpBridgeInfo {
+        let agy_synced = self
+            .agy_config_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        McpBridgeInfo {
+            running: !*self.stop_tx.borrow(),
+            url: self.url.clone(),
+            agy_synced,
+            agents: self.delegate.list_agents(),
+        }
+    }
+
+    /// Builds an inline JSON string for Claude Code's `--mcp-config`.
+    pub fn claude_mcp_config(&self, cwd: &Path) -> String {
+        json!({
+            "mcpServers": {
+                "levity": {
+                    "type": "http",
+                    "url": self.url,
+                    "headers": {
+                        "Authorization": format!("Bearer {}", self.token),
+                        "X-Levity-Caller": "claude",
+                        "X-Levity-Cwd": cwd.to_string_lossy(),
+                        "X-Levity-Depth": "0"
+                    }
+                }
+            }
+        })
+        .to_string()
+    }
+
+    /// Returns `(key, value)` HTTP headers for Codex's `-c mcp_servers.levity.http_headers=...`.
+    pub fn codex_mcp_headers(&self, cwd: &Path) -> Vec<(String, String)> {
+        vec![
+            ("Authorization".into(), format!("Bearer {}", self.token)),
+            ("X-Levity-Caller".into(), "codex".into()),
+            ("X-Levity-Cwd".into(), cwd.to_string_lossy().into_owned()),
+            ("X-Levity-Depth".into(), "0".into()),
+        ]
+    }
+
+    /// Registers `"levity"` in `~/.gemini/config/mcp_config.json` (preserving existing entries)
+    /// so Antigravity CLI sessions can call `ask_agent` / `list_agents` seamlessly.
+    pub fn sync_agy_config(&self) -> Result<(), String> {
+        let Some(home) = std::env::var_os("HOME") else {
+            return Err("Home directory unavailable".into());
+        };
+        let path = PathBuf::from(home).join(".gemini/config/mcp_config.json");
+        self.sync_agy_config_at(&path)
+    }
+
+    pub fn sync_agy_config_at(&self, path: &Path) -> Result<(), String> {
+        register_agy_mcp_at(path, &self.url, &self.token)?;
+        *self
+            .agy_config_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(path.to_path_buf());
+        Ok(())
+    }
+
+    /// Stops the listener, cancels running tool calls (which kills their child processes) and
+    /// waits briefly for that, since the app may exit right after.
+    pub fn shutdown(&self) {
+        self.stop_tx.send_replace(true);
+        for _ in 0..100 {
+            if self.in_flight.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let path = self
+            .agy_config_path
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(p) = path {
+            let _ = unregister_agy_mcp_at(&p);
+        }
+    }
+}
+
+/// Inserts or updates ONLY the `mcpServers.levity` entry in `mcp_config.json`, preserving all others.
+pub fn register_agy_mcp_at(path: &Path, url: &str, token: &str) -> Result<(), String> {
+    let mut root = match std::fs::read_to_string(path) {
+        Ok(raw) if !raw.trim().is_empty() => {
+            serde_json::from_str::<Value>(&raw).unwrap_or_else(|_| json!({}))
+        }
+        _ => json!({}),
+    };
+    if !root.is_object() {
+        root = json!({});
+    }
+    let servers = root
+        .as_object_mut()
+        .unwrap()
+        .entry("mcpServers")
+        .or_insert_with(|| json!({}));
+    if !servers.is_object() {
+        *servers = json!({});
+    }
+    servers.as_object_mut().unwrap().insert(
+        "levity".into(),
+        json!({
+            "url": url,
+            "headers": {
+                "Authorization": format!("Bearer {token}"),
+                "X-Levity-Caller": "agy",
+                "X-Levity-Depth": "0"
+            }
+        }),
+    );
+    let bytes = serde_json::to_vec_pretty(&root).map_err(|e| e.to_string())?;
+    crate::chat::write_atomic(path, &bytes)
+}
+
+/// Removes ONLY the `mcpServers.levity` entry from `mcp_config.json`.
+pub fn unregister_agy_mcp_at(path: &Path) -> Result<(), String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(());
+    };
+    let removed = root
+        .get_mut("mcpServers")
+        .and_then(Value::as_object_mut)
+        .and_then(|m| m.remove("levity"))
+        .is_some();
+    if removed {
+        let bytes = serde_json::to_vec_pretty(&root).map_err(|e| e.to_string())?;
+        crate::chat::write_atomic(path, &bytes)?;
+    }
+    Ok(())
+}
+
+/// Adds the `cwd` argument that Antigravity must send (its config is shared by all folders).
+fn with_cwd(mut properties: Value) -> Value {
+    properties["cwd"] = json!({
+        "type": "string",
+        "description": "Absolute path of the project folder. Defaults to the caller's workspace; Antigravity must send it."
+    });
+    properties
+}
+
+fn tool_definitions(local: bool) -> Value {
+    let (names, local_name, local_help) = if local {
+        (
+            "claude, agy/Antigravity, codex, local",
+            ", or local",
+            ", 'local' for Local model",
+        )
+    } else {
+        ("claude, agy/Antigravity, codex", "", "")
+    };
+    let mut agent_ids = vec!["claude", "agy", "antigravity", "codex"];
+    if local {
+        agent_ids.push("local");
+    }
+    json!([
+        {
+            "name": "list_agents",
+            "description": format!("List coding agents available through Levity ({names}) and whether each is installed."),
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "ask_agent",
+            "description": format!("Delegate a question, code review, research task, or edit to another coding agent managed by Levity (claude, agy/Antigravity, codex{local_name}). Runs in read-only plan mode by default unless allow_edits is true. Antigravity callers must pass `cwd` (an absolute path)."),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "agent": {
+                        "type": "string",
+                        "enum": agent_ids,
+                        "description": format!("Target agent to invoke (e.g. 'claude' for Claude Code, 'agy' or 'antigravity' for Antigravity, 'codex' for Codex{local_help}).")
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "Clear, self-contained task, question, or review request for the target agent."
+                    },
+                    "allow_edits": {
+                        "type": "boolean",
+                        "description": "Allow the target agent to edit files or run mutating commands. Defaults to false (read-only plan mode)."
+                    },
+                    "cwd": {
+                        "type": "string",
+                        "description": "Absolute path of the project directory to work in. Defaults to the caller's workspace when the client sends it; required when it does not (Antigravity)."
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "description": "Maximum seconds to wait for a response (default 180, range 15-600)."
+                    }
+                },
+                "required": ["agent", "prompt"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": pull_request::OPEN_PR,
+            "description": pull_request::open_pr_description(),
+            "inputSchema": {
+                "type": "object",
+                "properties": with_cwd(pull_request::open_pr_properties()),
+                "required": ["title", "body", "files"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": pull_request::MERGE_PR,
+            "description": pull_request::merge_pr_description(),
+            "inputSchema": {
+                "type": "object",
+                "properties": with_cwd(pull_request::merge_pr_properties()),
+                "additionalProperties": false
+            }
+        }
+    ])
+}
+
+async fn handle_connection(stream: TcpStream, bridge: Arc<McpBridge>) -> Result<(), String> {
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = BufReader::new(read_half);
+
+    let mut request_line = String::new();
+    let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut request_line))
+        .await
+        .map_err(|_| "timeout".to_owned())?
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Ok(());
+    }
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("");
+
+    let mut headers: HashMap<String, String> = HashMap::new();
+    let mut header_count = 0usize;
+    loop {
+        let mut line = String::new();
+        let n = tokio::time::timeout(Duration::from_secs(10), reader.read_line(&mut line))
+            .await
+            .map_err(|_| "timeout".to_owned())?
+            .map_err(|e| e.to_string())?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        header_count += 1;
+        if header_count > 128 {
+            send_http(&mut write_half, 400, "Bad Request", &[], b"").await?;
+            return Ok(());
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+        }
+    }
+
+    if path != "/mcp" {
+        send_http(&mut write_half, 404, "Not Found", &[], b"Not Found").await?;
+        return Ok(());
+    }
+
+    let expected_auth = format!("Bearer {}", bridge.token);
+    if headers.get("authorization").map(String::as_str) != Some(expected_auth.as_str()) {
+        send_http(&mut write_half, 401, "Unauthorized", &[], b"Unauthorized").await?;
+        return Ok(());
+    }
+
+    match method {
+        "DELETE" => {
+            send_http(&mut write_half, 200, "OK", &[], b"").await?;
+            return Ok(());
+        }
+        "GET" => {
+            send_http(
+                &mut write_half,
+                405,
+                "Method Not Allowed",
+                &[("Allow", "POST, DELETE")],
+                b"",
+            )
+            .await?;
+            return Ok(());
+        }
+        "POST" => {}
+        _ => {
+            send_http(
+                &mut write_half,
+                405,
+                "Method Not Allowed",
+                &[("Allow", "POST, DELETE")],
+                b"",
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
+    let content_len: usize = headers
+        .get("content-length")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if content_len > MAX_REQUEST_BYTES {
+        send_http(
+            &mut write_half,
+            413,
+            "Payload Too Large",
+            &[],
+            b"Payload too large",
+        )
+        .await?;
+        return Ok(());
+    }
+    let mut body = vec![0u8; content_len];
+    if content_len > 0 {
+        tokio::time::timeout(Duration::from_secs(10), reader.read_exact(&mut body))
+            .await
+            .map_err(|_| "timeout".to_owned())?
+            .map_err(|e| e.to_string())?;
+    }
+
+    let rpc: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            let err = json!({
+                "jsonrpc": "2.0",
+                "id": Value::Null,
+                "error": { "code": -32700, "message": format!("Parse error: {e}") }
+            });
+            send_json(&mut write_half, 400, &err, None).await?;
+            return Ok(());
+        }
+    };
+
+    let mut id = rpc.get("id").cloned();
+    let rpc_method = rpc.get("method").and_then(Value::as_str).unwrap_or("");
+    let params = rpc.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    let session = headers.get("mcp-session-id").map(String::as_str);
+    if rpc_method == "notifications/cancelled" {
+        if let Some(key) = cancel_key(session, params.get("requestId")) {
+            let sender = lock(&bridge.cancels).remove(&key);
+            if let Some(sender) = sender {
+                let _ = sender.send(());
+            }
+        }
+        id = None;
+    }
+
+    // Notifications (no `id`) get HTTP 202 Accepted with empty body per Streamable HTTP spec.
+    if id.is_none() || rpc_method.starts_with("notifications/") {
+        send_http(&mut write_half, 202, "Accepted", &[], b"").await?;
+        return Ok(());
+    }
+    let id = id.unwrap();
+
+    let (response, session_id) = match rpc_method {
+        "initialize" => {
+            let sid = uuid::Uuid::new_v4().simple().to_string();
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": { "tools": {} },
+                    "instructions": pull_request::MCP_INSTRUCTIONS,
+                    "serverInfo": {
+                        "name": "levity",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            });
+            (reply, Some(sid))
+        }
+        "ping" => (json!({ "jsonrpc": "2.0", "id": id, "result": {} }), None),
+        "tools/list" => (
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tool_definitions(local_available(&bridge)) }
+            }),
+            None,
+        ),
+        "tools/call" => {
+            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let key = cancel_key(session, Some(&id));
+            let (cancel_tx, cancel_rx) = oneshot::channel();
+            if let Some(key) = &key {
+                lock(&bridge.cancels).insert(key.clone(), cancel_tx);
+            }
+            let mut stop = bridge.stop_tx.subscribe();
+            // Dropped after the `select!`, once the dispatch future (and its child) is gone.
+            let _running = Running::new(&bridge.in_flight);
+            // Every branch but the first drops the dispatch future, which kills the child.
+            let tool_result = tokio::select! {
+                result = dispatch_tool(&bridge, name, &args, &headers) => Some(result),
+                _ = client_gone(&mut reader) => None,
+                _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => None,
+                _ = async {
+                    if cancel_rx.await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                } => Some(json!({
+                    "content": [{ "type": "text", "text": "Cancelled by the client" }],
+                    "isError": true
+                })),
+            };
+            if let Some(key) = &key {
+                lock(&bridge.cancels).remove(key);
+            }
+            let Some(tool_result) = tool_result else {
+                return Ok(());
+            };
+            (
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": tool_result
+                }),
+                None,
+            )
+        }
+        _ => (
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("Method not found: {rpc_method}") }
+            }),
+            None,
+        ),
+    };
+
+    send_json(&mut write_half, 200, &response, session_id.as_deref()).await
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Request ids are only unique within one MCP session, so without a session there is no key.
+fn cancel_key(session: Option<&str>, id: Option<&Value>) -> Option<String> {
+    Some(format!("{} {}", session?, id?))
+}
+
+/// Resolves once the client has closed its side of the connection (EOF or a read error).
+///
+/// A FIN from a half-close looks the same as a full close until something is written, so both
+/// count as gone. The HTTP clients of the CLIs (Node fetch, hyper, Go `net/http`) keep their
+/// write side open while they wait for a response, and close the socket to abort; hyper and Go
+/// servers treat EOF the same way. Extra (pipelined) bytes are discarded: every response closes
+/// the connection.
+async fn client_gone(reader: &mut (impl tokio::io::AsyncRead + Unpin)) {
+    let mut sink = [0u8; 1024];
+    while matches!(reader.read(&mut sink).await, Ok(n) if n > 0) {}
+}
+
+fn local_available(bridge: &McpBridge) -> bool {
+    bridge
+        .delegate
+        .list_agents()
+        .iter()
+        .any(|a| a.id == "local" && a.available)
+}
+
+async fn dispatch_tool(
+    bridge: &McpBridge,
+    name: &str,
+    args: &Value,
+    headers: &HashMap<String, String>,
+) -> Value {
+    match name {
+        "list_agents" => {
+            let agents = bridge.delegate.list_agents();
+            let text = serde_json::to_string_pretty(&agents).unwrap_or_else(|_| "[]".into());
+            json!({
+                "content": [{ "type": "text", "text": text }],
+                "isError": false
+            })
+        }
+        "ask_agent" => {
+            let target = args
+                .get("agent")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let prompt = args
+                .get("prompt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let allow_edits = args
+                .get("allow_edits")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let timeout_secs = args
+                .get("timeout_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_TIMEOUT_SECS)
+                .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
+            let caller = headers.get("x-levity-caller").cloned();
+            let depth = headers
+                .get("x-levity-depth")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0);
+            if caller.as_deref() == Some("agy") && bridge.delegate.delegated_agy_running() {
+                return tool_error(format!(
+                    "Maximum agent delegation depth ({MAX_DELEGATION_DEPTH}) reached: a delegated Antigravity agent is running, so Antigravity calls count as nested and cannot delegate. Answer the task yourself, or retry after that agent finishes."
+                ));
+            }
+            let cwd = match requested_cwd(args, headers) {
+                Ok(cwd) => cwd,
+                Err(message) => return tool_error(message),
+            };
+            let req = DelegateRequest {
+                target,
+                prompt,
+                cwd,
+                allow_edits,
+                timeout: Duration::from_secs(timeout_secs),
+                caller,
+                depth,
+            };
+            match bridge.delegate.ask_agent(req).await {
+                Ok(text) => json!({
+                    "content": [{ "type": "text", "text": if text.is_empty() { "(empty reply)".to_owned() } else { text } }],
+                    "isError": false
+                }),
+                Err(err) => tool_error(err),
+            }
+        }
+        pull_request::OPEN_PR | pull_request::MERGE_PR => {
+            // The agent that delegated the work ships it.
+            let nested = headers.get("x-levity-depth").is_some_and(|d| d != "0")
+                || (headers.get("x-levity-caller").map(String::as_str) == Some("agy")
+                    && bridge.delegate.delegated_agy_running());
+            if nested {
+                return tool_error(format!(
+                    "A delegated agent cannot use {name}. Report your changes; the agent that asked you will ship them."
+                ));
+            }
+            let result = match requested_cwd(args, headers) {
+                Ok(cwd) => pull_request::call(name, args, &cwd).await,
+                Err(message) => Err(message),
+            };
+            match result {
+                Ok(text) => json!({
+                    "content": [{ "type": "text", "text": text }],
+                    "isError": false
+                }),
+                Err(err) => tool_error(err),
+            }
+        }
+        other => tool_error(format!("Unknown tool: {other}")),
+    }
+}
+
+fn tool_error(message: String) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": message }],
+        "isError": true
+    })
+}
+
+/// The `cwd` argument, else the caller's `X-Levity-Cwd`. There is deliberately no fallback:
+/// an agent must never work in `$HOME` (or the app's directory) by accident.
+fn requested_cwd(args: &Value, headers: &HashMap<String, String>) -> Result<PathBuf, String> {
+    let given = |value: Option<&str>| {
+        value
+            .filter(|s| !s.trim().is_empty())
+            .map(crate::settings::expand_tilde)
+    };
+    let header = given(headers.get("x-levity-cwd").map(String::as_str));
+    let cwd = match (given(args.get("cwd").and_then(Value::as_str)), header) {
+        (Some(arg), Some(base)) => base.join(arg),
+        (Some(arg), None) if arg.is_absolute() => arg,
+        (None, Some(header)) => header,
+        _ => {
+            return Err("No working directory: your client did not send one. Call the tool again with the `cwd` argument set to the absolute path of the project directory.".into());
+        }
+    };
+    if !cwd.is_dir() {
+        return Err(format!(
+            "Working directory does not exist: {}",
+            cwd.display()
+        ));
+    }
+    Ok(cwd)
+}
+
+async fn send_json(
+    write: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: u16,
+    body: &Value,
+    session_id: Option<&str>,
+) -> Result<(), String> {
+    let bytes = serde_json::to_vec(body).map_err(|e| e.to_string())?;
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        _ => "Error",
+    };
+    let mut extra: Vec<(&str, &str)> = vec![("Content-Type", "application/json")];
+    if let Some(sid) = session_id {
+        extra.push(("Mcp-Session-Id", sid));
+    }
+    send_http(write, status, reason, &extra, &bytes).await
+}
+
+async fn send_http(
+    write: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: u16,
+    reason: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<(), String> {
+    let mut head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    );
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    write
+        .write_all(head.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    if !body.is_empty() {
+        write.write_all(body).await.map_err(|e| e.to_string())?;
+    }
+    write.flush().await.map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct FakeDelegate {
+        seen: Mutex<Vec<DelegateRequest>>,
+    }
+
+    impl AgentDelegate for FakeDelegate {
+        fn list_agents(&self) -> Vec<AgentAvailability> {
+            vec![
+                AgentAvailability {
+                    id: "claude".into(),
+                    name: "Claude Code".into(),
+                    available: true,
+                    detail: "/usr/local/bin/claude".into(),
+                },
+                AgentAvailability {
+                    id: "agy".into(),
+                    name: "Antigravity".into(),
+                    available: true,
+                    detail: "/usr/local/bin/agy".into(),
+                },
+            ]
+        }
+
+        fn ask_agent(&self, req: DelegateRequest) -> DelegateFuture {
+            let depth = req.depth;
+            let target = req.target.clone();
+            let allow_edits = req.allow_edits;
+            self.seen.lock().unwrap().push(req);
+            Box::pin(async move {
+                if depth >= MAX_DELEGATION_DEPTH {
+                    return Err("Maximum agent delegation depth reached".into());
+                }
+                Ok(format!("reply from {target} (allow_edits={allow_edits})"))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn streamable_http_mcp_auth_tools_list_and_ask_agent() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeDelegate {
+            seen: Mutex::new(Vec::new()),
+        });
+        let bridge = McpBridge::start(fake.clone()).await.unwrap();
+        let client = reqwest::Client::new();
+
+        // Unauthenticated call is rejected.
+        let unauth = client
+            .post(bridge.url())
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), 401);
+
+        // Initialize succeeds with bearer token.
+        let init = client
+            .post(bridge.url())
+            .header("Authorization", format!("Bearer {}", bridge.token()))
+            .json(&json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(init.status(), 200);
+        assert!(init.headers().contains_key("mcp-session-id"));
+        let init_json: Value = init.json().await.unwrap();
+        assert_eq!(init_json["result"]["serverInfo"]["name"], "levity");
+
+        assert!(
+            init_json["result"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("open_pr")
+        );
+
+        // tools/list advertises the agent bridge and the pull request tools.
+        let list: Value = client
+            .post(bridge.url())
+            .header("Authorization", format!("Bearer {}", bridge.token()))
+            .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["list_agents", "ask_agent", "open_pr", "merge_pr"]
+        );
+
+        // tools/call ask_agent defaults to allow_edits=false and passes caller headers.
+        let call: Value = client
+            .post(bridge.url())
+            .header("Authorization", format!("Bearer {}", bridge.token()))
+            .header("X-Levity-Caller", "agy")
+            .header("X-Levity-Cwd", dir.path().to_string_lossy().as_ref())
+            .header("X-Levity-Depth", "0")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "ask_agent",
+                    "arguments": {
+                        "agent": "claude",
+                        "prompt": "Review this diff"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(call["result"]["isError"], false);
+        assert_eq!(
+            call["result"]["content"][0]["text"],
+            "reply from claude (allow_edits=false)"
+        );
+        {
+            let seen = fake.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].caller.as_deref(), Some("agy"));
+            assert_eq!(seen[0].cwd, dir.path());
+            assert!(!seen[0].allow_edits);
+        }
+
+        // Depth limit blocks recursive delegation.
+        let blocked: Value = client
+            .post(bridge.url())
+            .header("Authorization", format!("Bearer {}", bridge.token()))
+            .header("X-Levity-Cwd", dir.path().to_string_lossy().as_ref())
+            .header("X-Levity-Depth", "1")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "ask_agent",
+                    "arguments": {
+                        "agent": "agy",
+                        "prompt": "Loop forever"
+                    }
+                }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(blocked["result"]["isError"], true);
+        assert!(
+            blocked["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("depth")
+        );
+
+        // A delegated agent leaves shipping to its caller.
+        let nested: Value = client
+            .post(bridge.url())
+            .header("Authorization", format!("Bearer {}", bridge.token()))
+            .header("X-Levity-Cwd", dir.path().to_string_lossy().as_ref())
+            .header("X-Levity-Depth", "1")
+            .json(&json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "open_pr", "arguments": { "title": "x", "body": "", "files": [] } }
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(nested["result"]["isError"], true);
+        assert!(nested.to_string().contains("delegated agent"));
+
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn agy_mcp_config_registration_preserves_existing_servers_and_cleans_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("mcp_config.json");
+        std::fs::write(
+            &cfg,
+            r#"{"mcpServers":{"colab-mcp":{"command":"uvx","args":["colab"]}}}"#,
+        )
+        .unwrap();
+
+        register_agy_mcp_at(&cfg, "http://127.0.0.1:43210/mcp", "tok-123").unwrap();
+        let after_add: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(after_add["mcpServers"]["colab-mcp"]["command"], "uvx");
+        assert_eq!(
+            after_add["mcpServers"]["levity"]["url"],
+            "http://127.0.0.1:43210/mcp"
+        );
+        assert_eq!(
+            after_add["mcpServers"]["levity"]["headers"]["Authorization"],
+            "Bearer tok-123"
+        );
+
+        unregister_agy_mcp_at(&cfg).unwrap();
+        let after_rm: Value =
+            serde_json::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(after_rm["mcpServers"]["colab-mcp"]["command"], "uvx");
+        assert!(after_rm["mcpServers"].get("levity").is_none());
+    }
+
+    /// A delegate that never answers; counts the calls still alive.
+    #[derive(Default)]
+    struct HangingDelegate {
+        started: Arc<AtomicUsize>,
+        alive: Arc<AtomicUsize>,
+    }
+
+    impl AgentDelegate for HangingDelegate {
+        fn list_agents(&self) -> Vec<AgentAvailability> {
+            Vec::new()
+        }
+
+        fn ask_agent(&self, _: DelegateRequest) -> DelegateFuture {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            let running = Running::new(&self.alive);
+            Box::pin(async move {
+                let _running = running;
+                std::future::pending().await
+            })
+        }
+    }
+
+    async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..300 {
+            if done() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn ask_body(id: u32, cwd: &Path) -> Value {
+        json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {
+            "name": "ask_agent",
+            "arguments": {"agent": "claude", "prompt": "hi", "cwd": cwd}
+        }})
+    }
+
+    /// Sends one `tools/call` on a raw socket and returns it still open.
+    async fn raw_ask(bridge: &McpBridge, cwd: &Path, trailing: &str) -> TcpStream {
+        let body = ask_body(1, cwd).to_string();
+        let addr = bridge
+            .url()
+            .trim_start_matches("http://")
+            .trim_end_matches("/mcp");
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n{body}{trailing}",
+            bridge.token(),
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream
+    }
+
+    #[tokio::test]
+    async fn disconnecting_cancels_the_delegation_but_extra_bytes_do_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let hanging = Arc::new(HangingDelegate::default());
+        let (started, alive) = (hanging.started.clone(), hanging.alive.clone());
+        let bridge = McpBridge::start(hanging).await.unwrap();
+
+        let mut stream = raw_ask(&bridge, dir.path(), "").await;
+        eventually("dispatch", || started.load(Ordering::SeqCst) == 1).await;
+        stream
+            .write_all(b"GET /mcp HTTP/1.1\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(alive.load(Ordering::SeqCst), 1);
+
+        drop(stream);
+        eventually("cancellation", || alive.load(Ordering::SeqCst) == 0).await;
+        bridge.shutdown();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_cancels_running_delegations_before_returning() {
+        let dir = tempfile::tempdir().unwrap();
+        let hanging = Arc::new(HangingDelegate::default());
+        let (started, alive) = (hanging.started.clone(), hanging.alive.clone());
+        let bridge = McpBridge::start(hanging).await.unwrap();
+
+        let _stream = raw_ask(&bridge, dir.path(), "").await;
+        eventually("dispatch", || started.load(Ordering::SeqCst) == 1).await;
+        bridge.shutdown();
+        assert_eq!(alive.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn cancelled_notification_stops_only_its_own_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let hanging = Arc::new(HangingDelegate::default());
+        let (started, alive) = (hanging.started.clone(), hanging.alive.clone());
+        let bridge = McpBridge::start(hanging).await.unwrap();
+        let client = reqwest::Client::new();
+        let post = |session: &str, body: Value| {
+            client
+                .post(bridge.url())
+                .header("Authorization", format!("Bearer {}", bridge.token()))
+                .header("Mcp-Session-Id", session)
+                .json(&body)
+                .send()
+        };
+        let call = tokio::spawn(post("one", ask_body(7, dir.path())));
+        eventually("dispatch", || started.load(Ordering::SeqCst) == 1).await;
+
+        let cancel = json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 7}});
+        assert_eq!(post("two", cancel.clone()).await.unwrap().status(), 202);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(alive.load(Ordering::SeqCst), 1);
+
+        assert_eq!(post("one", cancel).await.unwrap().status(), 202);
+        let reply: Value = call.await.unwrap().unwrap().json().await.unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(alive.load(Ordering::SeqCst), 0);
+        bridge.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_call_without_a_working_directory_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let fake = Arc::new(FakeDelegate {
+            seen: Mutex::new(Vec::new()),
+        });
+        let bridge = McpBridge::start(fake.clone()).await.unwrap();
+        let ask = |args: Value, header: Option<&Path>| {
+            let bridge = bridge.clone();
+            let headers: HashMap<String, String> = header
+                .map(|h| ("x-levity-cwd".into(), h.to_string_lossy().into_owned()))
+                .into_iter()
+                .collect();
+            async move { dispatch_tool(&bridge, "ask_agent", &args, &headers).await }
+        };
+        for args in [
+            json!({"agent": "claude", "prompt": "x"}),
+            json!({"agent": "claude", "prompt": "x", "cwd": "  "}),
+            json!({"agent": "claude", "prompt": "x", "cwd": "sub"}),
+        ] {
+            let reply = ask(args, None).await;
+            assert_eq!(reply["isError"], true);
+            assert!(
+                reply["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("`cwd`")
+            );
+        }
+        assert!(fake.seen.lock().unwrap().is_empty());
+
+        let relative = json!({"agent": "claude", "prompt": "x", "cwd": "sub"});
+        assert_eq!(ask(relative, Some(dir.path())).await["isError"], false);
+        assert_eq!(fake.seen.lock().unwrap()[0].cwd, dir.path().join("sub"));
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn local_is_only_advertised_when_it_can_run() {
+        let settings: Arc<dyn Fn() -> Settings + Send + Sync> = Arc::new(Settings::default);
+        let without = CliAgentDelegate::new(settings, None);
+        assert!(without.list_agents().iter().all(|a| a.id != "local"));
+        let listed = tool_definitions(false).to_string();
+        assert!(!listed.to_lowercase().contains("local"), "{listed}");
+        assert!(
+            tool_definitions(true)[1]["inputSchema"]["properties"]["agent"]["enum"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("local"))
+        );
+    }
+
+    /// A delegate whose Antigravity binary is a shell script running `body`.
+    fn fake_agy(dir: &Path, body: &str) -> Arc<CliAgentDelegate> {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.join("agy");
+        std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let settings = Settings {
+            agy_path: script.to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        Arc::new(CliAgentDelegate::new(
+            Arc::new(move || settings.clone()),
+            None,
+        ))
+    }
+
+    const SAY_HALF: &str = r#"echo '{"event":"step_update","step_update":{"conversation_id":"c","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"half an answer"}}'"#;
+
+    fn agy_request(cwd: &Path, timeout: Duration) -> DelegateRequest {
+        DelegateRequest {
+            target: "agy".into(),
+            prompt: "x".into(),
+            cwd: cwd.to_owned(),
+            allow_edits: false,
+            timeout,
+            caller: None,
+            depth: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn partial_text_survives_a_timeout_and_a_failed_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = fake_agy(dir.path(), &format!("{SAY_HALF}\nexec sleep 30"));
+        let err = slow
+            .ask_agent(agy_request(dir.path(), Duration::from_secs(2)))
+            .await
+            .unwrap_err();
+        assert!(err.contains("timed out after 2s"), "{err}");
+        assert!(err.ends_with("half an answer"), "{err}");
+
+        let failing = fake_agy(dir.path(), &format!("{SAY_HALF}\necho boom >&2\nexit 3"));
+        let err = failing
+            .ask_agent(agy_request(dir.path(), Duration::from_secs(20)))
+            .await
+            .unwrap_err();
+        assert!(err.contains("exit code 3") && err.contains("boom"), "{err}");
+        assert!(err.ends_with("half an answer"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_running_delegated_agy_cannot_delegate_and_dies_with_its_caller() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let delegate = fake_agy(
+            dir.path(),
+            &format!("echo $$ > '{}'\nexec sleep 30", pid_file.display()),
+        );
+        let bridge = McpBridge::start(delegate.clone()).await.unwrap();
+        let from_agy: HashMap<String, String> =
+            [("x-levity-caller".to_owned(), "agy".to_owned())].into();
+        let args = json!({"agent": "nobody", "prompt": "x", "cwd": dir.path()});
+
+        let call =
+            tokio::spawn(delegate.ask_agent(agy_request(dir.path(), Duration::from_secs(20))));
+        let pid = || {
+            std::fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|s| s.trim().parse::<i32>().ok())
+        };
+        eventually("the child", || pid().is_some()).await;
+        let reply = dispatch_tool(&bridge, "ask_agent", &args, &from_agy).await;
+        assert!(
+            reply["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("depth")
+        );
+
+        // Dropping the delegation future kills the child and lifts the limit.
+        call.abort();
+        let pid = pid().unwrap();
+        // SAFETY: signal 0 only checks that the process exists.
+        eventually("the child to die", || unsafe { libc::kill(pid, 0) != 0 }).await;
+        assert!(!delegate.delegated_agy_running());
+        let reply = dispatch_tool(&bridge, "ask_agent", &args, &from_agy).await;
+        assert!(
+            reply["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Unsupported agent")
+        );
+        bridge.shutdown();
+    }
+}

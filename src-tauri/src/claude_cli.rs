@@ -11,18 +11,58 @@
 //! - `control_request`/`interrupt` stops the turn: the CLI answers, emits an `aborted` assistant
 //!   message and a `result` with subtype `error_during_execution`; the process stays usable.
 //! - `--resume <session_id>` in a new process continues the same session id.
+//!
+//! Verified with CLI 2.1.354:
+//! - A background subagent keeps reporting after the turn's `result`. When it finishes, the CLI
+//!   starts a turn by itself (`init`, `status: requesting`, answer) whose `result` has
+//!   `origin.kind: "task-notification"`. A user message sent meanwhile runs afterwards.
+//! - `background_tasks_changed` lists every running background task; `stop_task` stops one.
+//!   `interrupt` stops the turn and all of them.
+//! - `AskUserQuestion` and `ExitPlanMode` arrive as `can_use_tool`. Answers go back in
+//!   `updatedInput.answers` (question text → answer; several labels joined with ", ").
+//! - After an approved plan the CLI leaves plan mode and says so in `status.permissionMode`.
 
-use crate::chat::ToolStatus;
-use crate::cli::{CliModel, CliOut, CliProcess, one_line, rel};
+use crate::chat::{Decision, Level, ToolStatus};
+use crate::cli::{
+    CliModel, CliOut, CliProcess, QuotaWindow, TaskInfo, TaskStatus, format_reset_value, now_ms,
+    one_line, rel,
+};
 use crate::providers::Image;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+/// Prefixes of the ids of control requests whose answers matter.
+pub const SET_MODE: &str = "levity-set-mode-";
+pub const STOP_TASK: &str = "levity-stop-task-";
+
 pub const INTERRUPTED: &str = "[Request interrupted by user]";
 
 /// Arguments for a long-lived `claude -p` stream-json session.
 pub fn args(permission_mode: &str, model: &str, effort: &str, resume: Option<&str>) -> Vec<String> {
+    args_with_mcp(permission_mode, model, effort, resume, None, None)
+}
+
+/// Levity's guidelines as `claude` options.
+pub fn guideline_args(text: &str) -> [String; 4] {
+    [
+        "--allowedTools".into(),
+        format!("mcp__levity__{}", crate::pull_request::OPEN_PR),
+        "--append-system-prompt".into(),
+        text.to_owned(),
+    ]
+}
+
+/// Arguments for a long-lived `claude -p` stream-json session, optionally attaching an MCP config
+/// and Levity's guidelines. With those, `open_pr` runs without asking: the setting is the consent.
+pub fn args_with_mcp(
+    permission_mode: &str,
+    model: &str,
+    effort: &str,
+    resume: Option<&str>,
+    mcp_config: Option<&str>,
+    guidelines: Option<&str>,
+) -> Vec<String> {
     let mut args: Vec<String> = [
         "-p",
         "--input-format",
@@ -50,6 +90,12 @@ pub fn args(permission_mode: &str, model: &str, effort: &str, resume: Option<&st
     }
     if let Some(id) = resume.filter(|s| !s.is_empty()) {
         args.extend(["--resume".into(), id.to_owned()]);
+    }
+    if let Some(cfg) = mcp_config.filter(|s| !s.trim().is_empty()) {
+        args.extend(["--mcp-config".into(), cfg.to_owned()]);
+    }
+    if let Some(text) = guidelines {
+        args.extend(guideline_args(text));
     }
     args
 }
@@ -98,14 +144,109 @@ pub fn user_message(text: &str, images: &[Image]) -> Value {
            "parent_tool_use_id": null, "session_id": ""})
 }
 
-pub fn permission_response(request_id: &str, allow: bool, input: &Value) -> Value {
-    let response = if allow {
-        json!({"behavior": "allow", "updatedInput": input})
+/// Stops one subagent or background task; the turn goes on.
+pub fn stop_task(request_id: &str, task_id: &str) -> Value {
+    json!({"type": "control_request", "request_id": request_id,
+           "request": {"subtype": "stop_task", "task_id": task_id}})
+}
+
+/// The tool input to run with: the original one plus the user's answers, if it asked.
+pub fn answered_input(decision: &Decision, input: &Value) -> Value {
+    let mut input = input.clone();
+    if let (Some(answers), Some(object)) = (&decision.answers, input.as_object_mut()) {
+        object.insert("answers".into(), json!(answers));
+    }
+    input
+}
+
+pub fn permission_response(
+    request_id: &str,
+    decision: &Decision,
+    input: &Value,
+    suggestions: &[Value],
+) -> Value {
+    let response = if decision.allow {
+        let mut response =
+            json!({"behavior": "allow", "updatedInput": answered_input(decision, input)});
+        if decision.always && !suggestions.is_empty() {
+            response["updatedPermissions"] = json!(suggestions);
+        }
+        response
     } else {
-        json!({"behavior": "deny", "message": crate::chat::DENIED})
+        json!({"behavior": "deny", "message": decision.denial()})
     };
     json!({"type": "control_response",
            "response": {"subtype": "success", "request_id": request_id, "response": response}})
+}
+
+/// The `permission_suggestions` Levity can offer as "always allow", limited to this session so
+/// that a click never edits the user's settings files.
+fn session_suggestions(request: &Value) -> Vec<Value> {
+    request["permission_suggestions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|p| match s(p, "type") {
+            "addRules" => s(p, "behavior") == "allow",
+            "setMode" => s(p, "mode") == "acceptEdits",
+            "addDirectories" => true,
+            _ => false,
+        })
+        .map(|p| {
+            let mut p = p.clone();
+            p["destination"] = json!("session");
+            p
+        })
+        .collect()
+}
+
+/// What "always allow" would allow, e.g. `Bash(npm test:*)`.
+pub fn suggestion_label(suggestions: &[Value]) -> Option<String> {
+    let list = |v: &Value| -> Vec<String> {
+        match s(v, "type") {
+            "addRules" => v["rules"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|r| match s(r, "ruleContent") {
+                    "" => s(r, "toolName").to_owned(),
+                    content => format!("{}({content})", s(r, "toolName")),
+                })
+                .collect(),
+            "setMode" => vec!["all file edits".into()],
+            _ => v["directories"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+        }
+    };
+    let what: Vec<String> = suggestions.iter().flat_map(list).collect();
+    (!what.is_empty()).then(|| what.join(", "))
+}
+
+/// Whether this line shows the main agent working (as opposed to a subagent reporting).
+/// Between turns it means the CLI started a turn by itself.
+pub fn starts_turn(line: &str) -> bool {
+    if !["\"requesting\"", "\"stream_event\"", "\"assistant\""]
+        .iter()
+        .any(|m| line.contains(m))
+    {
+        return false;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(line.trim()) else {
+        return false;
+    };
+    if !s(&v, "parent_tool_use_id").is_empty() {
+        return false;
+    }
+    match s(&v, "type") {
+        "stream_event" | "assistant" => true,
+        "system" => s(&v, "subtype") == "status" && s(&v, "status") == "requesting",
+        _ => false,
+    }
 }
 
 fn unsupported_response(request_id: &str, subtype: &str) -> Value {
@@ -150,6 +291,10 @@ pub fn summary(name: &str, input: &Value, cwd: &Path) -> String {
         "WebSearch" => format!("Search {}", s(input, "query")),
         "TodoWrite" => "Update todo list".into(),
         "ExitPlanMode" => "Plan ready".into(),
+        "AskUserQuestion" => match one_line(s(&input["questions"][0], "question"), 80) {
+            q if q.is_empty() => "Question".into(),
+            q => q,
+        },
         other => other.to_owned(),
     }
 }
@@ -239,6 +384,97 @@ fn retry_status(v: &Value) -> String {
     text
 }
 
+/// Parses a Claude `rate_limit_event` into one or more [`QuotaWindow`]s.
+pub fn parse_rate_limit(v: &Value) -> Vec<QuotaWindow> {
+    let info = v.get("rate_limit_info").unwrap_or(v);
+    let mut windows = Vec::new();
+    let label_for = |raw: &str| -> String {
+        match raw {
+            "five_hour" | "5h" | "session" => "5h".into(),
+            "seven_day" | "7d" | "weekly" => "7d".into(),
+            "seven_day_opus" => "7d Opus".into(),
+            "seven_day_sonnet" => "7d Sonnet".into(),
+            "overage" => "Extra usage".into(),
+            "" => "Rate limit".into(),
+            other => other.replace('_', " "),
+        }
+    };
+    let normalize_pct = |val: f64| -> f64 {
+        let pct = if val <= 1.0 && val >= 0.0 {
+            val * 100.0
+        } else {
+            val
+        };
+        pct.clamp(0.0, 100.0)
+    };
+    let push_obj = |windows: &mut Vec<QuotaWindow>, obj: &Value, default_label: &str| {
+        let status = Some(s(obj, "status").trim().to_owned()).filter(|x| !x.is_empty());
+        let raw_util = obj
+            .get("utilization")
+            .or_else(|| obj.get("usedPercent"))
+            .or_else(|| obj.get("used_percent"))
+            .and_then(Value::as_f64);
+        let rejected = matches!(
+            status.as_deref(),
+            Some("rejected" | "rate_limited" | "blocked")
+        );
+        let warning = matches!(status.as_deref(), Some("allowed_warning" | "warning"));
+        let used_percent = match raw_util {
+            Some(u) => normalize_pct(u),
+            None if rejected => 100.0,
+            None if warning => 85.0,
+            None => return,
+        };
+        let raw_type = s(obj, "rateLimitType");
+        let raw_type = if raw_type.is_empty() {
+            s(obj, "rate_limit_type")
+        } else {
+            raw_type
+        };
+        let label = if !raw_type.is_empty() {
+            label_for(raw_type)
+        } else {
+            label_for(default_label)
+        };
+        let resets_at = obj
+            .get("resetsAt")
+            .or_else(|| obj.get("resets_at"))
+            .and_then(format_reset_value);
+        windows.push(QuotaWindow {
+            label,
+            used_percent,
+            status,
+            resets_at,
+        });
+    };
+
+    if let Some(arr) = info.get("windows").and_then(Value::as_array) {
+        for item in arr {
+            push_obj(&mut windows, item, "");
+        }
+    }
+    for key in [
+        "five_hour",
+        "seven_day",
+        "seven_day_opus",
+        "seven_day_sonnet",
+    ] {
+        if let Some(sub) = info.get(key).filter(|x| x.is_object()) {
+            push_obj(&mut windows, sub, key);
+        }
+    }
+    // 2.1.354 reports every window at once here, with the utilization the meter needs.
+    for (key, sub) in info["unifiedWindows"].as_object().into_iter().flatten() {
+        if sub.is_object() && !windows.iter().any(|w| w.label == label_for(key)) {
+            push_obj(&mut windows, sub, key);
+        }
+    }
+    if windows.is_empty() {
+        push_obj(&mut windows, info, "");
+    }
+    windows
+}
+
 pub const BACKGROUND: &str = "Running in the background…";
 
 /// Maps stream-json output lines to [`CliOut`]s. Pure; replies to the CLI are returned in
@@ -270,6 +506,12 @@ pub struct ClaudeMapper {
     agent_calls: HashSet<String>,
     /// Background Task/Agent calls whose report has not arrived yet.
     background: HashSet<String>,
+    /// Subagents and background tasks, oldest first. Finished ones stay until the next message.
+    tasks: Vec<TaskInfo>,
+    /// Finished background tasks already named by [`ClaudeMapper::wake_reason`].
+    announced: HashSet<String>,
+    /// The last `result` closed a turn the CLI started itself, not the user's.
+    pub own_turn_result: bool,
     /// Prompt size and model of the main agent's latest API call in this turn.
     context: Option<u64>,
     model: String,
@@ -288,6 +530,159 @@ impl ClaudeMapper {
         self.interrupted = false;
         self.context = None;
         self.current_message = None;
+    }
+
+    /// Drops finished tasks from the list; returns the new list if it changed.
+    pub fn forget_finished(&mut self) -> Option<Vec<TaskInfo>> {
+        let before = self.tasks.len();
+        self.tasks.retain(TaskInfo::running);
+        self.announced.clear();
+        (self.tasks.len() != before).then(|| self.tasks.clone())
+    }
+
+    /// Why the CLI started working by itself, from the tasks that finished since the last time.
+    pub fn wake_reason(&mut self) -> String {
+        let done: Vec<&TaskInfo> = self
+            .tasks
+            .iter()
+            .filter(|t| t.background && !t.running() && !self.announced.contains(&t.id))
+            .collect();
+        let text = match done.as_slice() {
+            [] => "Claude continued on its own".to_owned(),
+            [t] => {
+                let what = match t.kind.as_str() {
+                    "agent" => "Agent",
+                    "shell" => "Background command",
+                    _ => "Background task",
+                };
+                let how = match t.status {
+                    TaskStatus::Failed => "failed",
+                    TaskStatus::Stopped => "stopped",
+                    _ => "finished",
+                };
+                format!("{what} {how}: {}", t.title)
+            }
+            many => format!("{} background tasks finished", many.len()),
+        };
+        let ids: Vec<String> = done.iter().map(|t| t.id.clone()).collect();
+        self.announced.extend(ids);
+        text
+    }
+
+    /// The entry of a task, created when first mentioned. `v` is any message naming the task.
+    fn task(&mut self, v: &Value) -> &mut TaskInfo {
+        let id = s(v, "task_id");
+        let i = match self.tasks.iter().position(|t| t.id == id) {
+            Some(i) => i,
+            None => {
+                self.tasks.push(TaskInfo {
+                    id: id.to_owned(),
+                    call_id: None,
+                    kind: match s(v, "task_type") {
+                        "local_agent" | "remote_agent" | "" => "agent".into(),
+                        "local_bash" => "shell".into(),
+                        other => other.to_owned(),
+                    },
+                    title: match one_line(s(v, "description"), 120) {
+                        t if t.is_empty() => "Background task".into(),
+                        t => t,
+                    },
+                    agent_type: None,
+                    activity: None,
+                    tool_uses: 0,
+                    tokens: 0,
+                    background: false,
+                    status: TaskStatus::Running,
+                    started_at: v["start_time"].as_u64().unwrap_or_else(now_ms),
+                    ended_at: None,
+                });
+                self.tasks.len() - 1
+            }
+        };
+        let task = &mut self.tasks[i];
+        if !s(v, "subagent_type").is_empty() {
+            task.agent_type = Some(s(v, "subagent_type").to_owned());
+        }
+        if task.call_id.is_none() && !s(v, "tool_use_id").is_empty() {
+            task.call_id = Some(s(v, "tool_use_id").to_owned());
+        }
+        let usage = |k: &str| v["usage"].get(k).and_then(Value::as_u64);
+        task.tool_uses = usage("tool_uses").unwrap_or(task.tool_uses);
+        task.tokens = usage("total_tokens").unwrap_or(task.tokens);
+        task
+    }
+
+    fn known_task(&self, id: &str) -> bool {
+        self.tasks.iter().any(|t| t.id == id)
+    }
+
+    /// Keeps the task list in step with the CLI's `task_*` messages.
+    fn track(&mut self, v: &Value, out: &mut Vec<CliOut>) {
+        let before = self.tasks.clone();
+        let id = s(v, "task_id").to_owned();
+        match s(v, "subtype") {
+            "background_tasks_changed" => {
+                let Some(list) = v["tasks"].as_array() else {
+                    return;
+                };
+                for entry in list {
+                    if !s(entry, "task_id").is_empty() {
+                        self.task(entry).background = true;
+                    }
+                }
+                // The list is complete: whatever is missing has ended, even unannounced.
+                for t in self
+                    .tasks
+                    .iter_mut()
+                    .filter(|t| t.background && t.running())
+                {
+                    if !list.iter().any(|e| s(e, "task_id") == t.id) {
+                        t.status = TaskStatus::Completed;
+                        t.activity = None;
+                        t.ended_at = Some(now_ms());
+                    }
+                }
+            }
+            // Foreground shell commands are ordinary tool calls, not tasks to monitor.
+            "task_started"
+                if !id.is_empty()
+                    && (s(v, "task_type") != "local_bash"
+                        || v["is_backgrounded"].as_bool() == Some(true)) =>
+            {
+                let background = v["is_backgrounded"].as_bool() == Some(true);
+                let task = self.task(v);
+                task.background |= background;
+                // A finished agent can be woken again with a message.
+                task.status = TaskStatus::Running;
+                task.ended_at = None;
+            }
+            "task_progress" if self.known_task(&id) => {
+                let activity = one_line(s(v, "description"), 120);
+                self.task(v).activity = Some(activity).filter(|a| !a.is_empty());
+            }
+            "task_updated" | "task_notification" if self.known_task(&id) => {
+                let patch = v.get("patch").unwrap_or(v);
+                let ended_at = patch["end_time"].as_u64().unwrap_or_else(now_ms);
+                let status = match s(patch, "status") {
+                    "completed" => Some(TaskStatus::Completed),
+                    "failed" | "error" => Some(TaskStatus::Failed),
+                    "stopped" | "killed" | "cancelled" => Some(TaskStatus::Stopped),
+                    _ => None,
+                };
+                let background = patch["is_backgrounded"].as_bool() == Some(true);
+                let task = self.task(v);
+                task.background |= background;
+                if let Some(status) = status {
+                    task.status = status;
+                    task.activity = None;
+                    task.ended_at.get_or_insert(ended_at);
+                }
+            }
+            _ => {}
+        }
+        if self.tasks != before {
+            out.push(CliOut::Tasks(self.tasks.clone()));
+        }
     }
 
     pub fn mark_denied(&mut self, call_id: &str) {
@@ -336,6 +731,7 @@ impl ClaudeMapper {
                     self.denied.insert(s(v, "tool_use_id").to_owned());
                 }
                 "task_started" => {
+                    self.track(v, &mut out);
                     let call = s(v, "tool_use_id");
                     if !call.is_empty() {
                         self.agents
@@ -345,7 +741,11 @@ impl ClaudeMapper {
                         }
                     }
                 }
+                "background_tasks_changed" | "task_progress" | "task_updated" => {
+                    self.track(v, &mut out);
+                }
                 "task_notification" => {
+                    self.track(v, &mut out);
                     let call = s(v, "tool_use_id");
                     if self.background.remove(call) {
                         let status = s(v, "status");
@@ -354,6 +754,9 @@ impl ClaudeMapper {
                             call_id: call.to_owned(),
                             output: if summary.is_empty() {
                                 format!("Subagent {status}")
+                            } else if matches!(status, "stopped" | "killed") {
+                                // The summary is only the task's title here.
+                                "Stopped before it finished".to_owned()
                             } else {
                                 summary.to_owned()
                             },
@@ -368,11 +771,18 @@ impl ClaudeMapper {
                 }
                 "api_retry" => out.push(CliOut::Status(retry_status(v))),
                 "status" => {
+                    if !s(v, "permissionMode").is_empty() {
+                        out.push(CliOut::Mode(match s(v, "permissionMode") {
+                            "default" => "manual".into(),
+                            mode => mode.to_owned(),
+                        }));
+                    }
                     if let Some(status) = v
                         .get("status")
                         .and_then(Value::as_str)
                         .map(str::trim)
-                        .filter(|t| !t.is_empty())
+                        // "requesting" precedes every API call and says nothing useful.
+                        .filter(|t| !t.is_empty() && *t != "requesting")
                     {
                         out.push(CliOut::Status(status.to_owned()));
                     }
@@ -405,12 +815,28 @@ impl ClaudeMapper {
                             name,
                             args,
                             parent,
+                            suggestions: session_suggestions(request),
                         });
                     }
                     other => self.replies.push(unsupported_response(&request_id, other)),
                 }
             }
+            "control_cancel_request" => out.push(CliOut::Withdrawn {
+                request_id: s(v, "request_id").to_owned(),
+            }),
+            "control_response" => {
+                let response = &v["response"];
+                let id = s(response, "request_id");
+                if id.starts_with(SET_MODE) || id.starts_with(STOP_TASK) {
+                    out.push(CliOut::Control {
+                        request_id: id.to_owned(),
+                        error: (s(response, "subtype") == "error")
+                            .then(|| s(response, "error").to_owned()),
+                    });
+                }
+            }
             "result" => {
+                self.own_turn_result = s(&v["origin"], "kind") == "task-notification";
                 let usage = &v["usage"];
                 let n = |k: &str| usage.get(k).and_then(Value::as_u64);
                 let context = self.context.or_else(|| {
@@ -459,7 +885,26 @@ impl ClaudeMapper {
                 };
                 out.push(CliOut::TurnDone(error));
             }
-            _ => {} // rate_limit_event, control_response, future events
+            "rate_limit_event" => {
+                for window in parse_rate_limit(v) {
+                    if matches!(
+                        window.status.as_deref(),
+                        Some("rejected" | "rate_limited" | "blocked")
+                    ) {
+                        let reset = window
+                            .resets_at
+                            .as_deref()
+                            .map(|r| format!(" (resets {r})"))
+                            .unwrap_or_default();
+                        out.push(CliOut::Notice(
+                            Level::Error,
+                            format!("Claude {} limit reached{reset}", window.label),
+                        ));
+                    }
+                    out.push(CliOut::RateLimit(window));
+                }
+            }
+            _ => {} // future events
         }
         out
     }
@@ -579,12 +1024,14 @@ impl ClaudeMapper {
                     } else {
                         ToolStatus::Ok
                     };
+                    let mut status = status;
                     let output = if !self.agent_calls.contains(&call_id) {
                         result_text(&block["content"])
                     } else if s(&v["tool_use_result"], "status") == "async_launched"
                         || v["tool_use_result"]["isAsync"].as_bool() == Some(true)
                     {
                         self.background.insert(call_id.clone());
+                        status = ToolStatus::Running;
                         BACKGROUND.to_owned()
                     } else {
                         agent_output(v, block)
@@ -617,13 +1064,19 @@ pub fn fallback_models() -> Vec<CliModel> {
         .map(|value| CliModel {
             value: value.to_owned(),
             label: if value.is_empty() {
-                "Default".to_owned()
+                "Default (CLI default)".to_owned()
             } else {
                 value.to_owned()
             },
-            description: None,
+            description: if value.is_empty() {
+                Some("Claude CLI default model".to_owned())
+            } else {
+                None
+            },
             efforts: Vec::new(),
             default_effort: None,
+            context_window: None,
+            resolved_model: None,
         })
         .collect()
 }
@@ -644,7 +1097,11 @@ pub fn parse_models(response: &Value) -> Vec<CliModel> {
                 "" => value.to_owned(),
                 name => name.to_owned(),
             };
-            if value != "default" && !resolved.is_empty() && resolved != value {
+            if value == "default" {
+                if !resolved.is_empty() {
+                    label = format!("Default ({resolved})");
+                }
+            } else if !resolved.is_empty() && resolved != value {
                 label.push_str(&format!(" ({resolved})"));
             }
             Some(CliModel {
@@ -663,6 +1120,9 @@ pub fn parse_models(response: &Value) -> Vec<CliModel> {
                     .map(str::to_owned)
                     .collect(),
                 default_effort: None,
+                context_window: m.get("contextWindow").and_then(Value::as_u64),
+                resolved_model: (value == "default" && !resolved.is_empty())
+                    .then(|| resolved.to_owned()),
             })
         })
         .collect()
@@ -826,7 +1286,7 @@ mod tests {
         assert_eq!(approval.1, call);
         assert_ne!(approval.0, call);
         assert!(out.contains(&CliOut::TurnDone(None)));
-        let response = permission_response(&approval.0, true, &json!({"a": 1}));
+        let response = permission_response(&approval.0, &true.into(), &json!({"a": 1}), &[]);
         assert_eq!(response["response"]["response"]["behavior"], "allow");
         assert_eq!(response["response"]["request_id"], approval.0.as_str());
     }
@@ -881,6 +1341,11 @@ mod tests {
         assert!(plain.ends_with("--permission-mode auto"));
         let e = args("plan", "opus", " high ", Some("s")).join(" ");
         assert!(e.ends_with("--permission-mode plan --model opus --effort high --resume s"));
+        let g = args_with_mcp("auto", "", "", None, None, Some("RULES")).join(" ");
+        assert!(
+            g.ends_with("--allowedTools mcp__levity__open_pr --append-system-prompt RULES"),
+            "{g}"
+        );
         assert_eq!(
             set_permission_mode("r1", "plan"),
             json!({"type":"control_request","request_id":"r1","request":{"subtype":"set_permission_mode","mode":"plan"}})
@@ -1143,7 +1608,8 @@ mod tests {
                 "claude-opus-5"
             ]
         );
-        assert_eq!(models[0].label, "Default (recommended)");
+        assert_eq!(models[0].label, "Default (claude-opus-5-5)");
+        assert_eq!(models[0].resolved_model.as_deref(), Some("claude-opus-5-5"));
         assert_eq!(
             models[0].description.as_deref(),
             Some("Opus 5.5 · Best for everyday, complex tasks")
@@ -1158,6 +1624,111 @@ mod tests {
                    "description":"Fastest for quick answers","efforts":[]})
         );
         assert_eq!(fallback_models().len(), 5);
+    }
+
+    #[test]
+    fn rate_limit_events_parse_windows_and_rejections() {
+        let mut m = ClaudeMapper::new(Path::new("/w"));
+        // Plain status=allowed without utilization does not emit a fake 0% window.
+        assert!(
+            m.feed(&json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}))
+                .is_empty()
+        );
+        // Utilization in 0..1 converts to percentage.
+        let out = m.feed(&json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "rateLimitType": "five_hour",
+                "utilization": 0.62,
+                "resetsAt": 1770000000
+            }
+        }));
+        assert_eq!(
+            out,
+            vec![CliOut::RateLimit(QuotaWindow {
+                label: "5h".into(),
+                used_percent: 62.0,
+                status: Some("allowed".into()),
+                resets_at: Some("epoch:1770000000".into()),
+            })]
+        );
+        // Rejected emits an error notice + 100% window.
+        let rej = m.feed(&json!({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "rejected",
+                "rateLimitType": "seven_day",
+                "resetsAt": 1770100000
+            }
+        }));
+        assert!(matches!(&rej[0], CliOut::Notice(Level::Error, msg) if msg.contains("7d")));
+        assert!(matches!(
+            &rej[1],
+            CliOut::RateLimit(QuotaWindow {
+                label,
+                used_percent,
+                ..
+            }) if label == "7d" && (*used_percent - 100.0).abs() < 0.01
+        ));
+    }
+
+    #[test]
+    fn every_quota_window_of_a_rate_limit_event_is_read() {
+        // Shape of CLI 2.1.354.
+        let windows = parse_rate_limit(&json!({"type":"rate_limit_event","rate_limit_info":{
+            "status":"allowed","resetsAt":1797936000,"rateLimitType":"five_hour",
+            "unifiedWindows":{"five_hour":{"utilization":0.79,"resetsAt":1797936000,"status":"allowed"},
+                              "seven_day":{"utilization":0.11,"resetsAt":1798390800,"status":"allowed"}}}}));
+        let seen: Vec<(&str, u32)> = windows
+            .iter()
+            .map(|w| (w.label.as_str(), w.used_percent.round() as u32))
+            .collect();
+        assert_eq!(seen, [("5h", 79), ("7d", 11)]);
+    }
+
+    #[test]
+    fn only_the_main_agent_starts_a_turn() {
+        assert!(starts_turn(
+            r#"{"type":"system","subtype":"status","status":"requesting"}"#
+        ));
+        assert!(starts_turn(
+            r#"{"type":"stream_event","event":{},"parent_tool_use_id":null}"#
+        ));
+        for other in [
+            r#"{"type":"assistant","message":{},"parent_tool_use_id":"toolu_1"}"#,
+            r#"{"type":"system","subtype":"init"}"#,
+            r#"{"type":"system","subtype":"task_progress","description":"\"assistant\""}"#,
+            "not json \"assistant\"",
+        ] {
+            assert!(!starts_turn(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn real_background_subagents_are_tracked_as_tasks() {
+        let (_, out) = run(include_str!(
+            "../tests/fixtures/claude_subagent_async.jsonl"
+        ));
+        let lists: Vec<&Vec<TaskInfo>> = out
+            .iter()
+            .filter_map(|o| match o {
+                CliOut::Tasks(t) => Some(t),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            lists
+                .iter()
+                .any(|l| l.iter().filter(|t| t.running()).count() == 2)
+        );
+        let last = lists.last().unwrap();
+        assert_eq!(last.len(), 2);
+        assert!(last.iter().all(|t| t.status == TaskStatus::Completed
+            && t.background
+            && t.call_id.is_some()
+            && t.ended_at.is_some()));
+        assert_eq!((last[0].tool_uses, last[0].tokens), (1, 17931));
     }
 
     /// Asks the installed `claude` for its models (`initialize` only: no model call, no cost).

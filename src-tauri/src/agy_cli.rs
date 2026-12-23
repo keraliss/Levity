@@ -10,7 +10,10 @@
 //! - `agy models` lists available `<slug>  <Display Name>` pairs on the user's account.
 
 use crate::chat::{Level, ToolStatus};
-use crate::cli::{CliModel, CliOut, one_line, rel};
+use crate::platform::HostEnv;
+use crate::cli::{
+    AgentUsage, CliModel, CliOut, QuotaWindow, format_reset_value, now_ms, one_line, rel,
+};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -48,21 +51,75 @@ pub fn args(o: &AgyOptions) -> Vec<String> {
     args
 }
 
+/// Known fallback context window for Antigravity models when not reported in usage.
+pub fn fallback_context_window(model: &str) -> u64 {
+    let lower = model.to_lowercase();
+    if lower.contains("claude") {
+        200_000
+    } else if lower.contains("gpt") {
+        272_000
+    } else {
+        1_000_000
+    }
+}
+
+fn configured_default_model() -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    for rel in [
+        ".gemini/antigravity/settings.json",
+        ".antigravity/settings.json",
+    ] {
+        let Ok(bytes) = std::fs::read(home.join(rel)) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+            continue;
+        };
+        for key in ["defaultModel", "model", "selectedModel", "default_model"] {
+            if let Some(m) = v.get(key).and_then(Value::as_str).map(str::trim)
+                && !m.is_empty()
+            {
+                return Some(m.to_owned());
+            }
+        }
+    }
+    None
+}
+
+fn make_default_entry(models: &[CliModel], configured: Option<&str>) -> CliModel {
+    let matched = configured.and_then(|slug| models.iter().find(|m| m.value == slug));
+    let label = match (matched, configured) {
+        (Some(m), _) => format!("Default ({})", m.label),
+        (None, Some(slug)) => format!("Default ({slug})"),
+        (None, None) => "Default (CLI default)".into(),
+    };
+    let description = match configured {
+        Some(slug) => Some(format!("Antigravity CLI default ({slug})")),
+        None => Some("Antigravity CLI default model".into()),
+    };
+    CliModel {
+        value: String::new(),
+        label,
+        description,
+        efforts: vec![],
+        default_effort: None,
+        context_window: matched
+            .and_then(|m| m.context_window)
+            .or_else(|| configured.map(fallback_context_window)),
+        resolved_model: configured.map(str::to_owned),
+    }
+}
+
 pub fn fallback_models() -> Vec<CliModel> {
-    vec![
-        CliModel {
-            value: String::new(),
-            label: "Default".into(),
-            description: Some("Antigravity CLI default model".into()),
-            efforts: vec![],
-            default_effort: None,
-        },
+    let listed = vec![
         CliModel {
             value: "gemini-4-neon-medium".into(),
             label: "Gemini 4 Neon (Medium)".into(),
             description: None,
             efforts: vec![],
             default_effort: None,
+            context_window: Some(1_000_000),
+            resolved_model: None,
         },
         CliModel {
             value: "gemini-4-neon-high".into(),
@@ -70,6 +127,8 @@ pub fn fallback_models() -> Vec<CliModel> {
             description: None,
             efforts: vec![],
             default_effort: None,
+            context_window: Some(1_000_000),
+            resolved_model: None,
         },
         CliModel {
             value: "claude-sonnet-5-5-medium".into(),
@@ -77,6 +136,8 @@ pub fn fallback_models() -> Vec<CliModel> {
             description: None,
             efforts: vec![],
             default_effort: None,
+            context_window: Some(200_000),
+            resolved_model: None,
         },
         CliModel {
             value: "claude-opus-5-5-high".into(),
@@ -84,19 +145,19 @@ pub fn fallback_models() -> Vec<CliModel> {
             description: None,
             efforts: vec![],
             default_effort: None,
+            context_window: Some(200_000),
+            resolved_model: None,
         },
-    ]
+    ];
+    let configured = configured_default_model();
+    let mut out = vec![make_default_entry(&listed, configured.as_deref())];
+    out.extend(listed);
+    out
 }
 
 /// Parses the stdout of `agy models` (`<slug>   <Display Name>` per line, ignoring spinner CRs).
 pub fn parse_models_output(raw: &str) -> Vec<CliModel> {
-    let mut out = vec![CliModel {
-        value: String::new(),
-        label: "Default".into(),
-        description: Some("Antigravity CLI default model".into()),
-        efforts: vec![],
-        default_effort: None,
-    }];
+    let mut listed = Vec::new();
     let mut seen = HashSet::new();
     for line in raw.lines() {
         // Spinner frames end with '\r' before the final text on the same line.
@@ -115,15 +176,258 @@ pub fn parse_models_output(raw: &str) -> Vec<CliModel> {
         if slug.is_empty() || label.is_empty() || !seen.insert(slug.to_owned()) {
             continue;
         }
-        out.push(CliModel {
+        listed.push(CliModel {
             value: slug.to_owned(),
             label: label.to_owned(),
             description: None,
             efforts: vec![],
             default_effort: None,
+            context_window: Some(fallback_context_window(slug)),
+            resolved_model: None,
         });
     }
+    let configured = configured_default_model();
+    let mut out = vec![make_default_entry(&listed, configured.as_deref())];
+    out.extend(listed);
     out
+}
+
+/// Parses the stdout of `agy usage --json` (or plain-text fallback) into [`AgentUsage`].
+pub fn parse_usage_output(raw: &str) -> AgentUsage {
+    let cleaned: String = raw
+        .lines()
+        .map(|l| l.rsplit('\r').next().unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut windows = Vec::new();
+    let mut plan: Option<String> = None;
+
+    if let Some(start) = cleaned.find(['{', '['])
+        && let Ok(v) = serde_json::from_str::<Value>(&cleaned[start..])
+    {
+        plan = v
+            .get("plan")
+            .or_else(|| v.get("tier"))
+            .or_else(|| v.get("planName"))
+            .or_else(|| v.get("plan_name"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        let parse_item = |item: &Value, fallback_name: Option<&str>| -> Option<QuotaWindow> {
+            if !item.is_object() {
+                return None;
+            }
+            let used_percent = if let Some(u) = item
+                .get("usedPercent")
+                .or_else(|| item.get("used_percent"))
+                .and_then(Value::as_f64)
+            {
+                u
+            } else if let Some(u) = item
+                .get("usedFraction")
+                .or_else(|| item.get("used_fraction"))
+                .or_else(|| item.get("utilization"))
+                .and_then(Value::as_f64)
+            {
+                if u <= 1.0 && u >= 0.0 { u * 100.0 } else { u }
+            } else if let Some(rem) = item
+                .get("remainingPercent")
+                .or_else(|| item.get("remaining_percent"))
+                .and_then(Value::as_f64)
+            {
+                100.0 - rem
+            } else if let Some(rem) = item
+                .get("remainingFraction")
+                .or_else(|| item.get("remaining_fraction"))
+                .or_else(|| item.get("remaining"))
+                .and_then(Value::as_f64)
+            {
+                if rem <= 1.0 && rem >= 0.0 {
+                    (1.0 - rem) * 100.0
+                } else {
+                    100.0 - rem
+                }
+            } else {
+                return None;
+            }
+            .clamp(0.0, 100.0);
+
+            let label = ["displayName", "display_name", "label", "model", "name", "id"]
+                .into_iter()
+                .find_map(|k| {
+                    item.get(k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|t| !t.is_empty())
+                })
+                .or(fallback_name)
+                .unwrap_or("Quota")
+                .to_owned();
+
+            let resets_at = ["resetsAt", "resets_at", "resetTime", "reset_time", "resetAt"]
+                .into_iter()
+                .find_map(|k| item.get(k).and_then(format_reset_value));
+
+            let status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    Some(if used_percent >= 100.0 {
+                        "rejected".into()
+                    } else if used_percent >= 80.0 {
+                        "allowed_warning".into()
+                    } else {
+                        "allowed".into()
+                    })
+                });
+
+            Some(QuotaWindow {
+                label,
+                used_percent,
+                status,
+                resets_at,
+            })
+        };
+
+        let array_candidate = v.as_array().or_else(|| {
+            ["models", "quotas", "buckets", "windows", "items", "entries"]
+                .into_iter()
+                .find_map(|k| v.get(k).and_then(Value::as_array))
+        });
+
+        if let Some(arr) = array_candidate {
+            for item in arr {
+                if let Some(w) = parse_item(item, None) {
+                    windows.push(w);
+                }
+            }
+        } else if let Some(obj) = v.as_object() {
+            if let Some(w) = parse_item(&v, None) {
+                windows.push(w);
+            } else {
+                for (k, val) in obj {
+                    if let Some(w) = parse_item(val, Some(k)) {
+                        windows.push(w);
+                    }
+                }
+            }
+        }
+    }
+
+    // Plain-text fallback if JSON had no windows (e.g. "Gemini 4 Neon  80% remaining").
+    if windows.is_empty() {
+        for line in cleaned.lines() {
+            let line = line.trim();
+            if line.is_empty() || !line.contains('%') {
+                continue;
+            }
+            let Some(pct_idx) = line.find('%') else {
+                continue;
+            };
+            let before = line[..pct_idx].trim_end();
+            let num_start = before
+                .rfind(|c: char| !c.is_ascii_digit() && c != '.')
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let Ok(num) = before[num_start..].parse::<f64>() else {
+                continue;
+            };
+            let label = before[..num_start].trim().trim_end_matches(':').trim();
+            let after = line[pct_idx + 1..].to_lowercase();
+            let used_percent = if after.contains("remaining") || after.contains("left") {
+                (100.0 - num).clamp(0.0, 100.0)
+            } else {
+                num.clamp(0.0, 100.0)
+            };
+            windows.push(QuotaWindow {
+                label: if label.is_empty() {
+                    "Quota".into()
+                } else {
+                    label.to_owned()
+                },
+                used_percent,
+                status: Some(if used_percent >= 100.0 {
+                    "rejected".into()
+                } else if used_percent >= 80.0 {
+                    "allowed_warning".into()
+                } else {
+                    "allowed".into()
+                }),
+                resets_at: None,
+            });
+        }
+    }
+
+    AgentUsage {
+        agent: "agy".into(),
+        note: windows
+            .is_empty()
+            .then(|| "No quota data returned by agy usage".into()),
+        windows,
+        plan,
+        updated_at: now_ms(),
+    }
+}
+
+/// Queries `agy usage --json` for account/model quota usage.
+pub async fn cli_usage(binary: Option<PathBuf>) -> AgentUsage {
+    let Some(binary) = binary else {
+        return AgentUsage {
+            agent: "agy".into(),
+            windows: Vec::new(),
+            plan: None,
+            note: Some("agy CLI not found".into()),
+            updated_at: now_ms(),
+        };
+    };
+    let mut cmd = Command::new(&binary);
+    cmd.host_env()
+        .args(["usage", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for key in crate::cli::scrubbed_variables() {
+        cmd.env_remove(key);
+    }
+    let output = tokio::time::timeout(std::time::Duration::from_secs(15), cmd.output())
+        .await
+        .ok()
+        .and_then(Result::ok);
+    match output {
+        Some(out) if out.status.success() => {
+            parse_usage_output(&String::from_utf8_lossy(&out.stdout))
+        }
+        Some(out) => {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let msg = err
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| one_line(l, 120))
+                .unwrap_or_else(|| "agy usage failed".into());
+            AgentUsage {
+                agent: "agy".into(),
+                windows: Vec::new(),
+                plan: None,
+                note: Some(msg),
+                updated_at: now_ms(),
+            }
+        }
+        None => AgentUsage {
+            agent: "agy".into(),
+            windows: Vec::new(),
+            plan: None,
+            note: Some("agy usage timed out".into()),
+            updated_at: now_ms(),
+        },
+    }
 }
 
 /// Queries `agy models` for the user's live available models, with a fallback list.
@@ -132,7 +436,8 @@ pub async fn cli_models(binary: Option<PathBuf>) -> Vec<CliModel> {
         return fallback_models();
     };
     let mut cmd = Command::new(&binary);
-    cmd.arg("models")
+    cmd.host_env()
+        .arg("models")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -232,13 +537,18 @@ fn extract_usage(u: &Value) -> Option<CliOut> {
         .get("output_tokens")
         .or_else(|| u.get("completion_tokens"))
         .and_then(Value::as_u64);
+    let context_limit = u
+        .get("context_window")
+        .or_else(|| u.get("context_limit"))
+        .or_else(|| u.get("max_context_tokens"))
+        .and_then(Value::as_u64);
     if prompt.is_some() || completion.is_some() {
         Some(CliOut::Usage {
             prompt,
             completion,
             cost_usd: None,
             context: prompt,
-            context_limit: None,
+            context_limit,
         })
     } else {
         None
@@ -521,5 +831,27 @@ mod tests {
             "result repeated plain-text answer: {b:?}"
         );
         assert!(b.contains(&CliOut::TurnDone(None)));
+    }
+
+    #[test]
+    fn parse_usage_handles_json_and_text_formats() {
+        let json_raw = r#"{"plan":"Pro","models":[{"displayName":"Gemini 4 Neon","remainingFraction":0.75,"resetTime":"2026-12-12T18:00:00Z"},{"displayName":"Claude Opus 5.5","usedPercent":40.0}]}"#;
+        let parsed = parse_usage_output(json_raw);
+        assert_eq!(parsed.plan.as_deref(), Some("Pro"));
+        assert_eq!(parsed.windows.len(), 2);
+        assert_eq!(parsed.windows[0].label, "Gemini 4 Neon");
+        assert!((parsed.windows[0].used_percent - 25.0).abs() < 0.01);
+        assert_eq!(
+            parsed.windows[0].resets_at.as_deref(),
+            Some("2026-12-12T18:00:00Z")
+        );
+        assert_eq!(parsed.windows[1].label, "Claude Opus 5.5");
+        assert!((parsed.windows[1].used_percent - 40.0).abs() < 0.01);
+
+        let text_raw = "Gemini 4 Neon: 80% remaining\nClaude Opus 5.5: 35% used\n";
+        let text_parsed = parse_usage_output(text_raw);
+        assert_eq!(text_parsed.windows.len(), 2);
+        assert!((text_parsed.windows[0].used_percent - 20.0).abs() < 0.01);
+        assert!((text_parsed.windows[1].used_percent - 35.0).abs() < 0.01);
     }
 }

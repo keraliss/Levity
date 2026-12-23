@@ -1,0 +1,15 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "active": true,
+    "targets": ["appimage", "deb"],
+    "category": "DeveloperTool",
+    "shortDescription": "Desktop workspace for coding agents",
+    "linux": {
+      "deb": {
+        "depends": ["git", "xdg-utils"],
+        "recommends": ["libnotify-bin", "ripgrep", "zenity"]
+      }
+    }
+  }
+}

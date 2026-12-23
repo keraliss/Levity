@@ -324,6 +324,42 @@ function list(rows: string[], start: number, key: string): [ReactNode, number] {
   ];
 }
 
+/** Splits at blank lines outside code fences, where no block can continue. */
+export function chunks(text: string): string[] {
+  const out: string[] = [];
+  let current: string[] = [];
+  let closing: RegExp | null = null;
+  for (const line of text.replace(/\r\n?/g, "\n").split("\n")) {
+    if (closing) {
+      if (closing.test(line)) closing = null;
+    } else {
+      const open = line.match(fence);
+      if (open)
+        closing = new RegExp(`^\\s*${open[1][0]}{${open[1].length},}\\s*$`);
+      else if (!line.trim()) {
+        if (current.length) out.push(current.join("\n"));
+        current = [];
+        continue;
+      }
+    }
+    current.push(line);
+  }
+  if (current.length) out.push(current.join("\n"));
+  return out;
+}
+
+const Chunk = memo(function Chunk({ text }: { text: string }) {
+  return <>{blocks(text)}</>;
+});
+
+/** While an answer streams only its last chunk changes, so only that one is
+ * parsed and highlighted again. */
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
-  return <div className="md">{blocks(text)}</div>;
+  return (
+    <div className="md">
+      {chunks(text).map((c, i) => (
+        <Chunk key={i} text={c} />
+      ))}
+    </div>
+  );
 });
