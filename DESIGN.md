@@ -231,8 +231,9 @@ Levity calls the `git` command (not libgit2). That keeps behaviour identical to 
 - **Status:** `git status --porcelain=v2 --branch -z`, refreshed on file-watch events (debounced) and after every git action. It shows the branch, upstream, ahead/behind count, staged and unstaged sections, and conflicts.
 - **Diff:** `git diff --no-color --no-ext-diff [-- path]` (and `--cached` for staged), parsed into hunks. Unified view by default, split view as a toggle. Untracked files show as all-added.
 - **Actions:** stage/unstage a file or a hunk, discard changes to a file (with a confirm, since it can't be undone), commit (message box; ⌘Enter commits), amend (checkbox), push, pull (`--ff-only` by default), and switching branches from a simple branch list.
+- **Conflicts:** a merge, rebase, cherry-pick or revert that stopped shows on top of the list with its files, *Finish* and *Cancel*. A file opens in a conflict view: yours, theirs, both or your own text at every spot, one whole version for binary and deleted files, or *Ask agent*. Merges start from the branch list, or from Pull when both sides have new commits. Files with conflict markers cannot be staged or committed.
 - **No repo:** if the folder isn't a git repo, the panel offers *Initialise repository*.
-- **Errors** from git (failing hooks, rejected push, auth) are shown in full in a panel, never swallowed. For anything unusual (rebase, merge conflicts, interactive commands) the answer is the terminal.
+- **Errors** from git (failing hooks, rejected push, auth) are shown in full in a panel, never swallowed. For anything unusual (starting a rebase, interactive commands) the answer is the terminal.
 - **Ask an agent:** a button in the diff view sends "Review these changes" with the diff to the current agent tab, and the commit box has a *Draft message* button that asks the current agent for a commit message.
 
 ## 9. Terminal

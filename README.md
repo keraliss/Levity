@@ -36,6 +36,10 @@ Diffs with the changed words marked, side by side if you like. Stage whole files
 
 ![A diff of a Rust file with buttons to stage each hunk](docs/images/diff.png)
 
+### Resolve merge conflicts
+
+Merge a branch from the branch list, or let Pull offer it when both sides have new commits. Files that changed on both sides are listed on top of the changes: keep your version, theirs, both or your own text at every spot, or hand them to an agent and check its work. Nothing is committed until you finish, and cancelling brings everything back.
+
 ### Make it yours
 
 Graphite, Obsidian Aurora, Tokyo Dusk, Emerald Noir, Warm Ember and Porcelain Light, because if you're going to stare at it all day, it should look like yours.
@@ -140,7 +144,7 @@ npm run desktop
 
 ## Honest status
 
-Levity is in beta — first built in December 2026, used daily by its author, still rough in places. The Linux version is new and has not been used on many machines. There is no UI for merge conflicts yet. The local agent's security is relaxed on purpose for now: absolute paths allowed, no sandbox. [Issues](https://github.com/keraliss/Levity/issues) and PRs welcome; tell me what breaks.
+Levity is in beta — first built in December 2026, used daily by its author, still rough in places. The Linux version is new and has not been used on many machines. The local agent's security is relaxed on purpose for now: absolute paths allowed, no sandbox. [Issues](https://github.com/keraliss/Levity/issues) and PRs welcome; tell me what breaks.
 
 ## License
 

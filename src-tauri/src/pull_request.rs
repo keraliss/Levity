@@ -269,7 +269,8 @@ async fn check_ready(dir: &Path) -> Result<(), String> {
             );
         }
     }
-    Ok(())
+    // Like after `git stash pop`, where nothing is in progress.
+    crate::git_merge::refuse_unmerged(dir)
 }
 
 fn check_files(dir: &Path, files: &[String]) -> Result<(), String> {
@@ -978,6 +979,24 @@ esac
             };
             open(&self.dir, Some(&self.gh), &req).await
         }
+    }
+
+    #[tokio::test]
+    async fn conflicts_of_a_stash_stop_a_pull_request() {
+        let f = Fixture::new("WRITE");
+        std::fs::write(f.dir.join("a.txt"), "stashed\n").unwrap();
+        run(&f.dir, &["stash", "-q"]);
+        std::fs::write(f.dir.join("a.txt"), "two\n").unwrap();
+        run(&f.dir, &["commit", "-q", "-am", "second"]);
+        check_ready(&f.dir).await.unwrap();
+        let pop = std::process::Command::new("git")
+            .args(["stash", "pop"])
+            .current_dir(&f.dir)
+            .output()
+            .unwrap();
+        assert!(!pop.status.success());
+        let error = check_ready(&f.dir).await.unwrap_err();
+        assert!(error.contains("a.txt"), "{error}");
     }
 
     #[tokio::test]

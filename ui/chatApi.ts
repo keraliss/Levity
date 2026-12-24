@@ -377,6 +377,47 @@ export const gitCheckout = (
     create,
     ...(projectPath ? { projectPath } : {}),
   });
+export type MergeKind = "merge" | "rebase" | "cherry-pick" | "revert" | "other";
+export type MergeState = {
+  kind: MergeKind;
+  /** The branch or commit that is merged in. */
+  other: string | null;
+  conflicts: { path: string; code: string }[];
+  /** Conflicts in the repository outside the open folder. */
+  outside: number;
+};
+export type ConflictFile = {
+  path: string;
+  code: string;
+  /** Null when the file is not text, or is gone. */
+  text: string | null;
+  hasOurs: boolean;
+  hasTheirs: boolean;
+};
+const inProject = (projectPath?: string) =>
+  projectPath ? { projectPath } : {};
+/** The merge, rebase or other unfinished work in the project, if any. */
+export const gitMergeState = (projectPath?: string) =>
+  call<MergeState | null>("git_merge_state", inProject(projectPath));
+export const gitConflictFile = (path: string, projectPath?: string) =>
+  call<ConflictFile>("git_conflict_file", { path, ...inProject(projectPath) });
+export const gitConflictResolve = (args: {
+  path: string;
+  how: "ours" | "theirs" | "text";
+  text?: string;
+  baseSha256?: string;
+  projectPath?: string;
+}) => call<null>("git_conflict_resolve", args);
+/** Merges a branch, or without one the new commits of the remote branch. */
+export const gitMergeStart = (branch?: string, projectPath?: string) =>
+  call<{ conflicts: boolean; message: string }>("git_merge_start", {
+    ...(branch ? { branch } : {}),
+    ...inProject(projectPath),
+  });
+export const gitMergeFinish = (projectPath?: string) =>
+  call<string>("git_merge_finish", inProject(projectPath));
+export const gitMergeAbort = (projectPath?: string) =>
+  call<string>("git_merge_abort", inProject(projectPath));
 export type RemoteEntry = { name: string; url: string };
 export type GitRemoteInfo = {
   remotes: RemoteEntry[];

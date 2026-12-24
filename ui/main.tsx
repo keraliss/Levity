@@ -25,6 +25,7 @@ import {
   Folder as FolderIcon,
   FolderOpen,
   GitBranch,
+  GitMerge,
   GitPullRequest,
   GitCommitHorizontal,
   GitPullRequestArrow,
@@ -61,6 +62,10 @@ import {
   gitCheckout,
   gitFileDiff,
   gitPublishGithub,
+  gitMergeAbort,
+  gitMergeFinish,
+  gitMergeStart,
+  gitMergeState,
   gitRemoteInfo,
   gitStageHunk,
   onFsChanged,
@@ -76,8 +81,11 @@ import {
   type FileDiff,
   type GhStatus,
   type GitRemoteInfo,
+  type MergeState,
   type RecentFolder,
 } from "./chatApi";
+import { ConflictView, Conflicts, resolvePrompt } from "./ConflictView";
+import type { ConflictWork } from "./conflicts";
 import { DiffView } from "./DiffView";
 import { ImageView, isImage, isTextImage } from "./ImageView";
 import type { Location as DefinitionLocation } from "./definitions";
@@ -144,6 +152,9 @@ type Viewer = {
   version?: number;
   /** Shows the text of a picture that is text (SVG). */
   asText?: boolean;
+  /** Shows the conflict view of the file, with the choices made so far. */
+  conflict?: boolean;
+  work?: ConflictWork;
   jumpTo?: { line: number; column?: number; matchLength?: number; seq: number };
 };
 const viewerKey = (
@@ -153,6 +164,8 @@ const viewerKey = (
   staged = false,
 ) =>
   `${projectPath ?? ""}::${diff ? (staged ? "diff-staged" : "diff-unstaged") : "file"}::${path}`;
+const conflictKey = (projectPath: string | undefined, path: string) =>
+  `${projectPath ?? ""}::conflict::${path}`;
 const agentOf = (kind: Tab["kind"]) =>
   kind === "Antigravity"
     ? "agy"
@@ -741,7 +754,7 @@ function App() {
         (t) => !t.projectPath || t.projectPath === projectPath,
       );
       const pViewers = viewersRef.current.filter(
-        (v) => !v.projectPath || v.projectPath === projectPath,
+        (v) => !v.conflict && (!v.projectPath || v.projectPath === projectPath),
       );
       const effActive =
         sel?.active ??
@@ -821,11 +834,21 @@ function App() {
     () => localStorage.setItem("levity.layout", JSON.stringify(layout)),
     [layout],
   );
+  /** The unfinished merge or rebase of the project at `path`. */
+  const [merge, setMerge] = useState<{
+    path: string;
+    state: MergeState;
+  } | null>(null);
+  const mergeState = merge && merge.path === folder?.path ? merge.state : null;
+  /** Counts the status runs, so an open conflict looks at its file again. */
+  const [statusRun, setStatusRun] = useState(0);
   /** Projects with a status run in flight; true when it must run once more. */
   const statusRuns = useRef(new Map<string, boolean>());
   const loadStatus = useCallback(() => {
     const targetPath = folder?.path;
+    setStatusRun((n) => n + 1);
     if (!targetPath) {
+      setMerge(null);
       gitStatusGen.current++;
       setBranch("");
       setAheadBehind({ ahead: 0, behind: 0 });
@@ -854,6 +877,8 @@ function App() {
           setAheadBehind({ ahead: s.ahead, behind: s.behind });
           setChanges(s.changes);
           setGitError("");
+          const state = await gitMergeState(targetPath).catch(() => null);
+          if (current()) setMerge(state && { path: targetPath, state });
           const info = await gitRemoteInfo(targetPath).catch(() => null);
           if (current()) setRemoteInfo(info);
         }
@@ -864,6 +889,7 @@ function App() {
           setAheadBehind({ ahead: 0, behind: 0 });
           setChanges([]);
           setRemoteInfo(null);
+          setMerge(null);
         }
       }
       const again = runs.get(targetPath);
@@ -980,6 +1006,7 @@ function App() {
           }
           if (
             !v.diff &&
+            !v.conflict &&
             !v.dirty &&
             v.projectPath === watchProject &&
             touchedSet.has(v.path)
@@ -1720,6 +1747,80 @@ function App() {
       );
     }
   };
+  const openConflict = (path: string, projectPath?: string) => {
+    const targetProject = projectPath ?? folderRef.current?.path;
+    const key = conflictKey(targetProject, path);
+    setViewers((items) =>
+      items.some((item) => item.key === key)
+        ? items
+        : [
+            ...items,
+            {
+              key,
+              path,
+              projectPath: targetProject,
+              text: "",
+              diff: false,
+              conflict: true,
+            },
+          ],
+    );
+    setActiveView(key);
+  };
+  /** Merges `name`, or without it the new commits on the remote. */
+  const startMerge = async (name?: string) => {
+    if (!folder) return;
+    const ok = await confirm(
+      name ? `Merge ${name}?` : "Merge the new commits?",
+      name
+        ? `This brings the commits of "${name}" into "${branch}". If both changed the same lines, you choose what to keep.`
+        : `"${branch}" and its remote branch both have new commits, so pulling needs a merge. If both changed the same lines, you choose what to keep.`,
+      "Merge",
+    );
+    if (!ok) return;
+    setBranchMenu(false);
+    setBusy(true);
+    try {
+      const { conflicts, message } = await gitMergeStart(name, folder.path);
+      setPublishNotice(conflicts ? null : { text: message });
+    } catch (e) {
+      report(String(e));
+    } finally {
+      setBusy(false);
+      setRefresh((v) => v + 1);
+    }
+  };
+  /** Commits the merge, or goes back to how it was before. */
+  const endMerge = async (finish: boolean) => {
+    if (busy || !folder || !mergeState) return;
+    const path = folder.path;
+    if (
+      !finish &&
+      !(await confirm(
+        `Cancel the ${mergeState.kind}?`,
+        "Everything goes back to how it was before. What you resolved so far is lost.",
+        `Cancel ${mergeState.kind}`,
+      ))
+    )
+      return;
+    setBusy(true);
+    try {
+      const text = await (finish ? gitMergeFinish : gitMergeAbort)(path);
+      setPublishNotice({ text });
+      setViewers((items) =>
+        items.filter((item) => !item.conflict || item.projectPath !== path),
+      );
+    } catch (e) {
+      report(String(e));
+    } finally {
+      setBusy(false);
+      setRefresh((v) => v + 1);
+    }
+  };
+  const askToResolve = (paths: string[], projectPath?: string) => {
+    if (mergeState)
+      toChat(resolvePrompt(mergeState, paths), "send", undefined, projectPath);
+  };
   const openPublishModal = async (defaultTab?: "github" | "remote") => {
     if (!folder) return;
     setPublishError("");
@@ -1844,7 +1945,11 @@ function App() {
       setRefresh((v) => v + 1);
       return true;
     } catch (e) {
-      report(String(e));
+      const message = String(e);
+      // Both sides have new commits: git pulls that only with a merge.
+      if (act === "pull" && /fast-forward|diverg/i.test(message))
+        void startMerge();
+      else report(message);
       return false;
     } finally {
       setBusy(false);
@@ -2220,8 +2325,10 @@ function App() {
     projectTabs.filter((t) => touched[t.id]?.includes(path));
   const touchedAll = new Set(projectTabs.flatMap((t) => touched[t.id] ?? []));
   const shared = [...touchedAll].filter((p) => touchedBy(p).length >= 2);
-  const staged = changes.filter((c) => c.x !== " " && c.x !== "?");
-  const unstaged = changes.filter((c) => c.y !== " " || c.x === "?");
+  const conflicted = new Set(mergeState?.conflicts.map((c) => c.path));
+  const settled = changes.filter((c) => !conflicted.has(c.path));
+  const staged = settled.filter((c) => c.x !== " " && c.x !== "?");
+  const unstaged = settled.filter((c) => c.y !== " " || c.x === "?");
   const filesPanel = (
     <section className="panel files-panel">
       <div className="panel-heading">
@@ -2493,15 +2600,27 @@ function App() {
                       </div>
                     ) : (
                       branches.map((b) => (
-                        <button
-                          key={b}
-                          className={b === branch ? "current" : ""}
-                          onClick={() => void switchBranch(b)}
-                        >
-                          <GitBranch size={12} />
-                          <span>{b}</span>
-                          {b === branch && <Check size={12} />}
-                        </button>
+                        <div className="branch-row" key={b}>
+                          <button
+                            className={b === branch ? "current" : ""}
+                            onClick={() => void switchBranch(b)}
+                          >
+                            <GitBranch size={12} />
+                            <span>{b}</span>
+                            {b === branch && <Check size={12} />}
+                          </button>
+                          {b !== branch && !mergeState && (
+                            <button
+                              className="branch-merge"
+                              title={`Merge ${b} into ${branch}`}
+                              aria-label={`Merge ${b} into ${branch}`}
+                              disabled={busy}
+                              onClick={() => void startMerge(b)}
+                            >
+                              <GitMerge size={12} />
+                            </button>
+                          )}
+                        </div>
                       ))
                     )}
                   </div>
@@ -2592,6 +2711,18 @@ function App() {
                 </div>
               </div>
             )}
+            {mergeState && (
+              <Conflicts
+                state={mergeState}
+                busy={busy}
+                onOpen={openConflict}
+                onAsk={() =>
+                  askToResolve(mergeState.conflicts.map((c) => c.path))
+                }
+                onFinish={() => void endMerge(true)}
+                onAbort={() => void endMerge(false)}
+              />
+            )}
             <div className="section-label">
               <ChevronDown size={12} />
               Staged <small>{staged.length}</small>
@@ -2625,7 +2756,7 @@ function App() {
               )}
             </div>
             {changeRows(unstaged, false)}
-            {!unstaged.length && (
+            {!unstaged.length && !mergeState && (
               <div className="clean">
                 <GitPullRequestArrow size={23} />
                 <p>All caught up</p>
@@ -3149,14 +3280,16 @@ function App() {
                   title={item.path}
                   onClick={() => setActiveView(item.key)}
                 >
-                  {item.diff ? (
+                  {item.conflict ? (
+                    <GitMerge size={12} />
+                  ) : item.diff ? (
                     <GitBranch size={12} />
                   ) : (
                     <FileIcon path={item.path} size={12} />
                   )}
                   <span>
                     {item.path.split("/").pop()}
-                    {item.diff ? " · diff" : ""}
+                    {item.diff ? " · diff" : item.conflict ? " · conflict" : ""}
                     {item.dirty ? " •" : ""}
                   </span>
                 </button>
@@ -3310,6 +3443,40 @@ function App() {
                 busy={busy}
                 {...diffActions}
               />
+            ) : viewer?.conflict ? (
+              <ConflictView
+                key={viewer.key}
+                path={viewer.path}
+                projectPath={viewer.projectPath}
+                state={mergeState}
+                version={statusRun}
+                work={viewer.work}
+                onWork={(work) =>
+                  setViewers((items) =>
+                    items.map((item) =>
+                      item.key === viewer.key
+                        ? { ...item, work, dirty: Boolean(work) }
+                        : item,
+                    ),
+                  )
+                }
+                onAsk={() => askToResolve([viewer.path], viewer.projectPath)}
+                onSource={() =>
+                  void openFile(viewer.path, {
+                    projectPath: viewer.projectPath,
+                  })
+                }
+                onEditor={diffActions.onEditor}
+                onResolved={() => {
+                  const next = mergeState?.conflicts.find(
+                    (c) => c.path !== viewer.path,
+                  );
+                  closeViewer(viewer.key, true);
+                  if (next) openConflict(next.path, viewer.projectPath);
+                  setRefresh((v) => v + 1);
+                }}
+                onClose={diffActions.onClose}
+              />
             ) : viewer &&
               isImage(viewer.path) &&
               !viewer.asText &&
@@ -3349,7 +3516,9 @@ function App() {
                   drafts: () =>
                     new Map(
                       projectViewers
-                        .filter((v) => !v.diff && !v.error && v.dirty)
+                        .filter(
+                          (v) => !v.diff && !v.conflict && !v.error && v.dirty,
+                        )
                         .map((v) => [v.path, v.draft ?? v.text]),
                     ),
                   jump: (origin, target) => {
