@@ -9,6 +9,7 @@ import {
 } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  Download,
   ArrowDown,
   ArrowUp,
   ArrowUpRight,
@@ -53,6 +54,7 @@ import { useConfirmation } from "./useConfirmation";
 import { ChatPanel, type ChatHandle } from "./chat/ChatPanel";
 import { HistoryModal } from "./chat/HistoryModal";
 import { ModelSettings } from "./ModelSettings";
+import { UpdateDialog, UpdateSettings, useUpdates } from "./Updates";
 import { hasModifier, isMac, shortcut } from "./keys";
 import {
   formatGb,
@@ -717,6 +719,11 @@ function App() {
   const [recents, setRecents] = useState<RecentFolder[]>([]);
   const [folderMenu, setFolderMenu] = useState(false);
   const [windows, setWindows] = useState<WindowInfo[]>([]);
+  const updates = useUpdates();
+  const updateShown = Boolean(updates.found);
+  useEffect(() => {
+    if (updateShown) loadWindows();
+  }, [updateShown]);
   const folderRef = useRef(folder);
   folderRef.current = folder;
   const projectsRef = useRef(projects);
@@ -2314,6 +2321,17 @@ function App() {
       if (viewer) closeViewer(viewer.key);
     },
   });
+  /** What restarting for an update would interrupt. */
+  const updateWarnings = () => {
+    const working = runningWork(tabs, chatStates, sessionStates);
+    return [
+      working && `${working.reason}. Updating stops ${working.them}.`,
+      viewers.some((v) => v.dirty) &&
+        "You have unsaved file edits, which would be lost.",
+      windows.length > 1 &&
+        "Other Levity windows close too, with their agents and unsaved edits.",
+    ].filter((text): text is string => Boolean(text));
+  };
   /** "Claude 2", or the conversation title. */
   const tabLabel = (tab: Tab) =>
     tab.title ??
@@ -3207,6 +3225,16 @@ function App() {
               </>
             )}
           </div>
+          {updates.news && (
+            <button
+              className="update-button"
+              title={`Levity ${updates.news.version} is out. See what is new.`}
+              onClick={updates.show}
+            >
+              <Download size={13} />
+              Update
+            </button>
+          )}
           <button
             className="palette-trigger"
             title={`Command palette (${shortcut("⌘K")})`}
@@ -4365,6 +4393,16 @@ function App() {
                 run: () => setTheme(t.id),
               })),
               {
+                id: "check-updates",
+                category: "View",
+                label: "Check for updates",
+                run: () => {
+                  setSettingsTab("layout");
+                  setSettings(true);
+                  void updates.check();
+                },
+              },
+              {
                 id: "open-settings",
                 category: "View",
                 label: "Open Settings (Models & Layout)",
@@ -4469,6 +4507,7 @@ function App() {
                   </label>
                   <kbd>{shortcut("⌘ J")}</kbd>
                 </div>
+                <UpdateSettings updates={updates} />
                 <div className="theme-note">
                   Dark theme · System WebView · Rust core
                 </div>
@@ -4476,6 +4515,15 @@ function App() {
             )}
           </section>
         </div>
+      )}
+      {updates.found && (
+        <UpdateDialog
+          update={updates.found}
+          warnings={updateWarnings()}
+          onBefore={() => projects.forEach((p) => flushWorkspaceState(p.path))}
+          onSkip={updates.skip}
+          onClose={updates.close}
+        />
       )}
       {history && (
         <HistoryModal

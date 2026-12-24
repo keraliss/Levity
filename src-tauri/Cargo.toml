@@ -24,6 +24,7 @@ libc = "0.2"
 base64 = "0.23"
 notify-debouncer-mini = "0.7.0"
 sha2 = "0.10"
+tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "system-proxy"] }
 
 [dev-dependencies]
 tempfile = "3"

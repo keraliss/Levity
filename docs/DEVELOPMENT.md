@@ -59,6 +59,14 @@ Merging to `main` does not always make a release. Every merged pull request adds
 
 A label added after merging counts from the next run. The workflow runs after every merge and once a day, and its summary shows the points so far. `node scripts/release-plan.mjs` shows them locally, without looking at labels.
 
+### Updates in the app
+
+The app reads `latest.json` of the newest release when it starts and every six hours, unless that is switched off in the settings. A newer version only shows a button; downloading starts when the user chooses **Update and restart** in the window that says what is new.
+
+- `scripts/release-notes.mjs` writes what is new from the titles and labels of the merged pull requests, for the release page and for the app, so write titles that make sense to users.
+- Updates are signed with a key that belongs to the maintainer and is stored in the repository secrets `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`. `src-tauri/tauri.conf.json` holds the public half. Installed apps refuse anything signed with another key, so a lost key means that everyone has to download the app again.
+- Local builds need no key: only the release workflow sets `createUpdaterArtifacts`. A developer build does not update itself.
+
 ### README pictures
 
 The pictures in the README come from the real interface with a made-up project. Take them again after a visible change:

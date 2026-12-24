@@ -60,6 +60,7 @@ Get the file for your computer from the [latest release](https://github.com/kera
 | Other Linux | `Levity_…_amd64.AppImage`, or `…_aarch64.AppImage` for ARM |
 
 - **macOS** blocks the first launch, because the app is not notarized by Apple. Try to open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**.
+- **Updates:** an **Update** button appears in the top bar when a new version is out. It shows what is new first, and nothing is downloaded or installed until you choose to. You can skip a version or switch the check off in the settings.
 - **AppImage:** make it executable with `chmod +x`, then start it. If it complains about FUSE, start it with `APPIMAGE_EXTRACT_AND_RUN=1` in front.
 
 You also need at least one agent, installed and signed in with its own login:
