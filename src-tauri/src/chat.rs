@@ -4641,8 +4641,9 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
         bridge.shutdown();
     }
 
+    // Longer than the 4 seconds the app gives a host name lookup.
     async fn wait_for(mut done: impl FnMut() -> bool) {
-        for _ in 0..100 {
+        for _ in 0..300 {
             if done() {
                 return;
             }
