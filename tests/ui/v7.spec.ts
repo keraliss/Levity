@@ -84,7 +84,14 @@ test("publishes a local repository without a remote to GitHub", async ({
   const dialog = page.getByRole("dialog", { name: "Publish repository" });
   await expect(dialog).toBeVisible();
   await expect(dialog).toContainText("Signed in to GitHub as octocat");
-  await dialog.getByRole("radio", { name: "Public" }).click();
+  // Public every time the dialog opens, whatever was chosen before.
+  const isPublic = dialog.getByRole("radio", { name: "Public" });
+  await expect(isPublic).toBeChecked();
+  await dialog.getByRole("radio", { name: "Private" }).click();
+  await expect(isPublic).not.toBeChecked();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await publishBtn.click();
+  await expect(isPublic).toBeChecked();
   await dialog.getByRole("button", { name: /Create & push/ }).click();
 
   await expect(dialog).toHaveCount(0);

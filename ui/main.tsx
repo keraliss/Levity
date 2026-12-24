@@ -620,7 +620,7 @@ function App() {
   const [repoName, setRepoName] = useState("");
   const [repoDesc, setRepoDesc] = useState("");
   const [repoVisibility, setRepoVisibility] = useState<"private" | "public">(
-    "private",
+    "public",
   );
   const [remoteName, setRemoteName] = useState("origin");
   const [remoteUrl, setRemoteUrl] = useState("");
@@ -1695,7 +1695,7 @@ function App() {
         .replace(/^-+|-+$/g, "") || "repo";
     setRepoName(sanitized);
     setRepoDesc("");
-    setRepoVisibility("private");
+    setRepoVisibility("public");
     const existingOrigin = remoteInfo?.remotes.find((r) => r.name === "origin");
     setRemoteName("origin");
     setRemoteUrl(existingOrigin?.url ?? "");
@@ -4382,17 +4382,6 @@ function App() {
                     <button
                       type="button"
                       role="radio"
-                      aria-checked={repoVisibility === "private"}
-                      className={repoVisibility === "private" ? "on" : ""}
-                      disabled={publishBusy}
-                      onClick={() => setRepoVisibility("private")}
-                    >
-                      <Lock size={13} />
-                      Private
-                    </button>
-                    <button
-                      type="button"
-                      role="radio"
                       aria-checked={repoVisibility === "public"}
                       className={repoVisibility === "public" ? "on" : ""}
                       disabled={publishBusy}
@@ -4400,6 +4389,17 @@ function App() {
                     >
                       <Globe size={13} />
                       Public
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={repoVisibility === "private"}
+                      className={repoVisibility === "private" ? "on" : ""}
+                      disabled={publishBusy}
+                      onClick={() => setRepoVisibility("private")}
+                    >
+                      <Lock size={13} />
+                      Private
                     </button>
                   </div>
                 </div>
