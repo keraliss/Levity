@@ -46,6 +46,7 @@ import { hasModifier, shortcut } from "./keys";
 import {
   ArrowUpRight,
   Check,
+  Image as ImageIcon,
   WrapText,
   WandSparkles,
   Minus,
@@ -149,6 +150,7 @@ export function CodeEditor({
   projectPath,
   memory,
   memoryKey,
+  onPicture,
   gitVersion,
   newFile,
   agents,
@@ -170,6 +172,8 @@ export function CodeEditor({
   projectPath?: string;
   memory: Map<string, EditorMemory>;
   memoryKey: string;
+  /** Shows the file as a picture instead (SVG). */
+  onPicture?: () => void;
   gitVersion: number;
   newFile: boolean;
   agents: string[];
@@ -555,6 +559,11 @@ export function CodeEditor({
               </button>
             ))}
           </div>
+        )}
+        {onPicture && (
+          <button title="Show as picture" onClick={onPicture}>
+            <ImageIcon size={14} />
+          </button>
         )}
         <div
           className="segmented editor-size"

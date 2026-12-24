@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import type { DiffHunk, DiffLine, FileDiff } from "./chatApi";
 import { languageOf, useHighlighter } from "./highlight";
+import { isImage, Picture } from "./ImageView";
 import { escapeHtml, hunkWordRanges, markHtml } from "./wordDiff";
 
 type Hl = { hl: ReturnType<typeof useHighlighter>; lang: string };
@@ -165,6 +166,8 @@ const Split = memo(function Split({ hunk, hl, lang }: { hunk: DiffHunk } & Hl) {
 
 export const DiffView = memo(function DiffView({
   path,
+  projectPath,
+  version,
   staged,
   diff,
   error,
@@ -177,6 +180,9 @@ export const DiffView = memo(function DiffView({
   onClose,
 }: {
   path: string;
+  projectPath?: string;
+  /** Changes when the picture in the diff changed on disk. */
+  version?: number;
   staged: boolean;
   diff?: FileDiff;
   error?: string;
@@ -268,9 +274,20 @@ export const DiffView = memo(function DiffView({
         ) : !diff ? (
           <div className="viewer-message">Loading diff…</div>
         ) : status === "binary" ? (
-          <div className="viewer-message">
-            Binary file — no text diff to show.
-          </div>
+          isImage(path) ? (
+            <div className="image-body">
+              <Picture
+                path={path}
+                projectPath={projectPath}
+                version={version}
+                failure="Binary file — no text diff to show."
+              />
+            </div>
+          ) : (
+            <div className="viewer-message">
+              Binary file — no text diff to show.
+            </div>
+          )
         ) : !diff.hunks.length ? (
           <div className="viewer-message">
             No {staged ? "staged" : "unstaged"} changes in this file.

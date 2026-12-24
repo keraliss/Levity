@@ -79,6 +79,7 @@ import {
   type RecentFolder,
 } from "./chatApi";
 import { DiffView } from "./DiffView";
+import { ImageView, isImage, isTextImage } from "./ImageView";
 import type { Location as DefinitionLocation } from "./definitions";
 import { FileIcon } from "./EditorNavigation";
 import { CodeEditor, type EditorMemory } from "./CodeEditor";
@@ -139,6 +140,10 @@ type Viewer = {
   staged?: boolean;
   fileDiff?: FileDiff;
   error?: string;
+  /** Changes when a picture has to be loaded again. */
+  version?: number;
+  /** Shows the text of a picture that is text (SVG). */
+  asText?: boolean;
   jumpTo?: { line: number; column?: number; matchLength?: number; seq: number };
 };
 const viewerKey = (
@@ -961,6 +966,19 @@ function App() {
         touchedSet.forEach((path) => changedPaths.add(path));
         for (const v of viewersRef.current) {
           if (
+            isImage(v.path) &&
+            v.projectPath === watchProject &&
+            touchedSet.has(v.path)
+          ) {
+            const version = Date.now();
+            setViewers((items) =>
+              items.map((item) =>
+                item.key === v.key ? { ...item, version } : item,
+              ),
+            );
+            if (!isTextImage(v.path)) continue;
+          }
+          if (
             !v.diff &&
             !v.dirty &&
             v.projectPath === watchProject &&
@@ -1586,7 +1604,7 @@ function App() {
         if (jump) {
           setViewers((items) =>
             items.map((item) =>
-              item.key === key ? { ...item, jumpTo: jump } : item,
+              item.key === key ? { ...item, jumpTo: jump, asText: true } : item,
             ),
           );
         }
@@ -1621,6 +1639,17 @@ function App() {
         setActiveView(key);
       }
     };
+    if (isImage(path) && !isTextImage(path)) {
+      applyResult({
+        key,
+        path,
+        projectPath: targetProject,
+        text: "",
+        diff: false,
+        version: Date.now(),
+      });
+      return;
+    }
     try {
       const text = await call<string>("read_file", {
         path,
@@ -1635,6 +1664,8 @@ function App() {
         baseSha256: sha256Hex(text),
         diff: false,
         jumpTo: jump,
+        version: Date.now(),
+        asText: Boolean(jump),
       });
     } catch (e) {
       applyResult({
@@ -1647,6 +1678,10 @@ function App() {
       });
     }
   };
+  const showAsText = (key: string, asText: boolean) =>
+    setViewers((items) =>
+      items.map((item) => (item.key === key ? { ...item, asText } : item)),
+    );
   const openDiff = async (
     path: string,
     staged: boolean,
@@ -3267,11 +3302,36 @@ function App() {
               <DiffView
                 key={viewer.key}
                 path={viewer.path}
+                projectPath={viewer.projectPath}
+                version={viewer.version}
                 staged={Boolean(viewer.staged)}
                 diff={viewer.fileDiff}
                 error={viewer.error}
                 busy={busy}
                 {...diffActions}
+              />
+            ) : viewer &&
+              isImage(viewer.path) &&
+              !viewer.asText &&
+              !viewer.dirty ? (
+              <ImageView
+                key={viewer.key}
+                path={viewer.path}
+                projectPath={viewer.projectPath}
+                version={viewer.version}
+                onSource={
+                  isTextImage(viewer.path)
+                    ? () => showAsText(viewer.key, true)
+                    : undefined
+                }
+                onRefresh={() =>
+                  void openFile(viewer.path, {
+                    projectPath: viewer.projectPath,
+                    forceReload: true,
+                  })
+                }
+                onEditor={diffActions.onEditor}
+                onClose={diffActions.onClose}
               />
             ) : viewer ? (
               <CodeEditor
@@ -3280,6 +3340,11 @@ function App() {
                 projectPath={viewer.projectPath}
                 memory={editorMemory.current}
                 memoryKey={viewer.key}
+                onPicture={
+                  isImage(viewer.path) && !viewer.dirty
+                    ? () => showAsText(viewer.key, false)
+                    : undefined
+                }
                 navigation={{
                   drafts: () =>
                     new Map(

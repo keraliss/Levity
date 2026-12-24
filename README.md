@@ -32,7 +32,7 @@ When Claude asks a question, shows a plan or needs a permission, a card opens ab
 
 ### See what changed, commit what you want
 
-Diffs with the changed words marked, side by side if you like. Stage whole files or single hunks, let an agent review the changes or draft the commit message, then commit, push, pull and switch branches. A dot shows which agent touched a file, with a warning when two of them did.
+Diffs with the changed words marked, side by side if you like. Stage whole files or single hunks, let an agent review the changes or draft the commit message, then commit, push, pull and switch branches. Pictures open as pictures, in a tab or in their diff. A dot shows which agent touched a file, with a warning when two of them did.
 
 ![A diff of a Rust file with buttons to stage each hunk](docs/images/diff.png)
 

@@ -222,7 +222,7 @@ No limit on the number of tabs. Each Claude process uses roughly 100–300 MB, a
 - Git status colours on names (modified, added, untracked, deleted), shared with the Changes panel.
 - Context menu: *Open in viewer*, *Open in editor* (`$VISUAL`/`$EDITOR` or the system default), *Reveal in Finder*, *Copy path*, *Copy relative path*, *Mention in chat* (inserts `@path` into the current agent's message box).
 - ⌘P quick-open: fuzzy search over the non-ignored file list.
-- The viewer is CodeMirror 6, read-only, with syntax highlighting. Files over 2 MB or binary files show a placeholder.
+- The viewer is CodeMirror 6, read-only, with syntax highlighting. Files over 2 MB or binary files show a placeholder. Pictures up to 25 MB open as pictures with zoom, SVG files also as text.
 
 ## 8. Changes panel (git)
 

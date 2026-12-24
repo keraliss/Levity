@@ -710,11 +710,16 @@ fn preview_image_in(base: &Path, path: &str) -> Reply<String> {
         "webp" => "webp",
         "svg" => "svg+xml",
         "avif" => "avif",
+        "bmp" => "bmp",
+        "ico" => "x-icon",
+        "tif" | "tiff" => "tiff",
+        "heic" => "heic",
+        "heif" => "heif",
         _ => return Err("Unsupported image".into()),
     };
     let meta = path.metadata().map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.len() > 8_000_000 {
-        return Err("Preview requires an image under 8 MB".into());
+    if !meta.is_file() || meta.len() > 25_000_000 {
+        return Err("Only pictures under 25 MB can be shown here".into());
     }
     let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
@@ -3168,6 +3173,35 @@ mod tests {
         let found = search_with_rg(&rg, dir.path(), &pattern, 50, &AtomicBool::new(false)).unwrap();
         assert_eq!(found.matches.len(), 1);
         assert!(!found.truncated);
+    }
+
+    #[test]
+    fn pictures_are_read_by_type_and_only_inside_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        for (name, mime) in [
+            ("a.PNG", "png"),
+            ("b.jpg", "jpeg"),
+            ("c.svg", "svg+xml"),
+            ("d.ico", "x-icon"),
+        ] {
+            std::fs::write(base.join(name), "abc").unwrap();
+            assert_eq!(
+                preview_image_in(&base, name).unwrap(),
+                format!("data:image/{mime};base64,YWJj")
+            );
+        }
+        std::fs::write(base.join("notes.txt"), "abc").unwrap();
+        assert!(preview_image_in(&base, "notes.txt").is_err());
+        assert!(preview_image_in(&base, "missing.png").is_err());
+        assert!(preview_image_in(&base, "../a.png").is_err());
+        let large = std::fs::File::create(base.join("large.png")).unwrap();
+        large.set_len(25_000_001).unwrap();
+        assert!(
+            preview_image_in(&base, "large.png")
+                .unwrap_err()
+                .contains("25 MB")
+        );
     }
 
     #[test]
