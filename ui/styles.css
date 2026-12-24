@@ -1184,6 +1184,40 @@ footer > span {
   border-color: #5a3f3d;
   background: #261f20;
 }
+/* pictures */
+.image-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  padding: 20px;
+}
+.picture {
+  margin: auto;
+  flex-shrink: 0;
+  cursor: zoom-in;
+  /* A checkerboard shows which parts are transparent. */
+  background: repeating-conic-gradient(#8883 0 25%, #8881 0 50%) 0 0 / 16px 16px;
+}
+.picture.fit {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+.picture.pixels {
+  image-rendering: pixelated;
+}
+.diff-body .image-body {
+  height: 100%;
+  box-sizing: border-box;
+}
+.diff-body .picture {
+  cursor: default;
+}
+.image-meta {
+  color: #919191;
+  font-size: 11px;
+}
 /* diff viewer */
 .diff-bar {
   gap: 10px;
