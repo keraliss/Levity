@@ -836,7 +836,8 @@ export async function mockDesktop(
                   memoryBytes: 5.9 * GB,
                   modelBytes: size,
                 }),
-              300,
+              // Long enough for a slow computer to see "Loading…".
+              1500,
             );
             return null;
           }
