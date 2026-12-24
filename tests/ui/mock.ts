@@ -616,6 +616,10 @@ export async function mockDesktop(
             }${w.__test.untracked ? "?? new.ts\0" : ""}`;
           }
           if (command === "git_merge_state") return w.__test.merge ?? null;
+          if (command === "update_check") {
+            if (w.__test.updateFails) throw new Error(w.__test.updateFails);
+            return w.__test.update ?? null;
+          }
           if (command === "git_remote_info") return w.__test.remoteInfo;
           if (command === "auto_pr_get")
             return (w.__test.autoPr ??= {})[args.projectPath] ?? false;

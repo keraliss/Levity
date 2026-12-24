@@ -82,12 +82,16 @@ jobs:
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Build Tauri macOS DMG
+      - name: Build Tauri macOS DMG and update
+        env:
+          # Installed apps only take updates that are signed with this key.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           npx tauri build \
             --target "${{ matrix.target }}" \
-            --bundles dmg \
-            --config "{\"version\":\"${{ needs.prepare.outputs.version }}\"}"
+            --bundles app,dmg \
+            --config "{\"version\":\"${{ needs.prepare.outputs.version }}\",\"bundle\":{\"createUpdaterArtifacts\":true}}"
 
       # macOS calls a downloaded app with a broken signature damaged and refuses to open it.
       - name: Check the signature of the app
@@ -97,11 +101,22 @@ jobs:
           codesign --verify --deep --strict --verbose=2 "$RUNNER_TEMP/dmg/Levity.app"
           hdiutil detach "$RUNNER_TEMP/dmg"
 
-      - name: Upload DMG artifact
+      # Both architectures call it Levity.app.tar.gz.
+      - name: Name the update after its architecture
+        working-directory: src-tauri/target/${{ matrix.target }}/release/bundle/macos
+        run: |
+          name="Levity_${{ needs.prepare.outputs.version }}_${{ matrix.arch }}.app.tar.gz"
+          mv Levity.app.tar.gz "$name"
+          mv Levity.app.tar.gz.sig "$name.sig"
+
+      - name: Upload DMG and update
         uses: actions/upload-artifact@v4
         with:
-          name: levity-${{ matrix.arch }}-dmg
-          path: src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+          name: levity-mac-${{ matrix.arch }}
+          path: |
+            src-tauri/target/${{ matrix.target }}/release/bundle/dmg/*.dmg
+            src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz
+            src-tauri/target/${{ matrix.target }}/release/bundle/macos/*.app.tar.gz.sig
           if-no-files-found: error
           retention-days: 7
 
@@ -150,9 +165,12 @@ jobs:
         env:
           # The bundling tools are AppImages themselves, and the runner has no FUSE.
           APPIMAGE_EXTRACT_AND_RUN: "1"
+          # Installed apps only take updates that are signed with this key.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
           npx tauri build \
-            --config "{\"version\":\"${{ needs.prepare.outputs.version }}\"}"
+            --config "{\"version\":\"${{ needs.prepare.outputs.version }}\",\"bundle\":{\"createUpdaterArtifacts\":true}}"
 
       - name: Upload Linux packages
         uses: actions/upload-artifact@v4
@@ -160,7 +178,9 @@ jobs:
           name: levity-linux-${{ matrix.arch }}
           path: |
             src-tauri/target/release/bundle/appimage/*.AppImage
+            src-tauri/target/release/bundle/appimage/*.AppImage.sig
             src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/deb/*.deb.sig
           if-no-files-found: error
           retention-days: 7
 
@@ -169,22 +189,38 @@ jobs:
     needs: [prepare, build, build-linux]
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout with history and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
       - name: Download build artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
-      # The Linux artifacts hold their files in appimage/ and deb/.
+      # The artifacts hold their files in folders like dmg/ and appimage/.
       - name: Collect the files in one folder
         working-directory: release-assets
         run: |
           find . -mindepth 2 -type f -exec mv {} . \;
           find . -mindepth 1 -type d -empty -delete
 
+      - name: Write what is new and the update information
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: node scripts/release-notes.mjs release-assets
+
       - name: Generate SHA-256 checksums
         working-directory: release-assets
-        run: sha256sum *.dmg *.AppImage *.deb > SHA256SUMS.txt
+        run: sha256sum *.dmg *.app.tar.gz *.AppImage *.deb > SHA256SUMS.txt
 
       - name: Create GitHub Release
         env:
@@ -192,23 +228,22 @@ jobs:
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          NOTES=$(cat <<EOF
-          ### Downloads (macOS)
+          cat >> release-notes.md <<EOF
+
+          ## Downloads for Mac
           - **Apple Silicon (M1/M2/M3/M4):** \`Levity_${VERSION}_aarch64.dmg\`
           - **Intel Mac:** \`Levity_${VERSION}_x64.dmg\`
 
           > **First launch:** Levity is not notarized by Apple, so macOS blocks it the first time. Try to open it once, then go to **System Settings → Privacy & Security** and click **Open Anyway**. Or run \`xattr -cr /Applications/Levity.app\`.
 
-          ### Downloads (Linux)
+          ## Downloads for Linux
           - **Any distribution:** \`Levity_${VERSION}_amd64.AppImage\`, or \`Levity_${VERSION}_aarch64.AppImage\` for ARM. Make it executable and start it.
           - **Debian and Ubuntu:** \`Levity_${VERSION}_amd64.deb\`, or \`Levity_${VERSION}_arm64.deb\` for ARM.
           EOF
-          )
 
           gh release create "${TAG}" release-assets/* \
             --repo "${GITHUB_REPOSITORY}" \
             --target "${GITHUB_SHA}" \
             --title "Levity ${TAG} Beta" \
-            --notes "${NOTES}" \
-            --generate-notes \
+            --notes-file release-notes.md \
             --latest

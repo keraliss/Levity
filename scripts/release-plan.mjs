@@ -137,14 +137,18 @@ export function mergesSince(tag, labelsOf) {
   const log = run("git", [
     "log",
     "--first-parent",
-    "--format=%H %ct %s",
+    "--format=%H%x1f%ct%x1f%s%x1f%b%x1e",
     range,
   ]);
   return log
-    .split("\n")
+    .split("\x1e")
+    .map((entry) => entry.trim())
     .filter(Boolean)
-    .map((line) => {
-      const [sha, seconds, ...title] = line.split(" ");
+    .map((entry) => {
+      const [sha, seconds, subject, body] = entry.split("\x1f");
+      // GitHub puts the title of a pull request below its own line.
+      const number = subject.match(/^Merge pull request #(\d+) from /)?.[1];
+      const title = (number && body.trim().split("\n")[0]) || subject;
       const files = run("git", [
         "show",
         "-m",
@@ -158,7 +162,8 @@ export function mergesSince(tag, labelsOf) {
         .split("\0")
         .filter(Boolean);
       return {
-        title: title.join(" "),
+        title,
+        number,
         files,
         labels: labelsOf(sha),
         mergedAt: Number(seconds) * 1000,
@@ -166,7 +171,7 @@ export function mergesSince(tag, labelsOf) {
     });
 }
 
-function labelsFromGitHub(sha) {
+export function labelsFromGitHub(sha) {
   const repository = process.env.GITHUB_REPOSITORY;
   if (!repository) return [];
   // Only the pull request that produced this commit, not others that contain it.

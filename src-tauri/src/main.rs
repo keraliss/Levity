@@ -13,6 +13,7 @@ mod pull_request;
 mod runtime;
 mod settings;
 mod tools;
+mod update;
 mod workspace;
 
 use chat::{ChatConfig, ChatEvent, ChatManager, Conversation, ConversationSummary, EventSink};
@@ -2306,6 +2307,8 @@ fn main() {
         .filter(|p| p.is_dir());
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .manage(update::Updates::default())
         .manage(Workspace {
             roots: Mutex::new(
                 initial
@@ -2418,6 +2421,8 @@ fn main() {
             workspace_state_set,
             recent_folders,
             open_url,
+            update::update_check,
+            update::update_install,
             notify,
             terminal_open,
             terminal_write,

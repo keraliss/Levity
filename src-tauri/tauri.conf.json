@@ -39,5 +39,14 @@
       "signingIdentity": "-",
       "hardenedRuntime": false
     }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDUzNEU0NTNGRTlCNzFGODcKUldTSEg3ZnBQMFZPVTAvZjFNSGJuanR4bU1BbFlyQktFd3JxTGpoR3ZoMUVXeXc1blhPSit0OUUK",
+      "endpoints": [
+        "https://github.com/keraliss/Levity/releases/latest/download/latest.json"
+      ],
+      "requireSignedVersion": true
+    }
   }
 }

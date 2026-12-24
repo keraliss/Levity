@@ -72,7 +72,7 @@ jobs:
           cache: npm
 
       - name: Test the release rules
-        run: node --test scripts/release-plan.test.mjs
+        run: node --test scripts/release-plan.test.mjs scripts/release-notes.test.mjs
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
