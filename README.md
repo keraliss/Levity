@@ -140,7 +140,7 @@ npm run desktop
 
 ## Honest status
 
-Levity is young — first built in December 2026, used daily by its author, still rough in places. The Linux version is new and has not been used on many machines. There is no UI for merge conflicts yet. The local agent's security is relaxed on purpose for now: absolute paths allowed, no sandbox. [Issues](https://github.com/keraliss/Levity/issues) and PRs welcome; tell me what breaks.
+Levity is in beta — first built in December 2026, used daily by its author, still rough in places. The Linux version is new and has not been used on many machines. There is no UI for merge conflicts yet. The local agent's security is relaxed on purpose for now: absolute paths allowed, no sandbox. [Issues](https://github.com/keraliss/Levity/issues) and PRs welcome; tell me what breaks.
 
 ## License
 

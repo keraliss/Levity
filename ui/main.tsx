@@ -2825,7 +2825,7 @@ function App() {
           <div className="brand-mark">
             l<span>↗</span>
           </div>
-          levity<span className="alpha">PREVIEW</span>
+          levity<span className="alpha">BETA</span>
         </div>
         <div className="workspace-menu">
           <button
