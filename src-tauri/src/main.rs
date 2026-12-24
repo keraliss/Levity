@@ -5,6 +5,7 @@ mod cli;
 mod codex_cli;
 mod fs_safe;
 mod git_diff;
+mod git_merge;
 mod mcp;
 mod platform;
 mod providers;
@@ -347,6 +348,8 @@ async fn slow_in(program: &Path, dir: PathBuf, args: &[&str]) -> Reply<String> {
         .stdin(std::process::Stdio::null())
         .env("PATH", augmented_path())
         .env("GIT_TERMINAL_PROMPT", "0")
+        // Nobody could see or close an editor here: take the prepared message as it is.
+        .env("GIT_EDITOR", "true")
         .kill_on_drop(true);
     platform::ask_with_dialog(&mut command);
     // SAFETY: setsid is async-signal-safe; it detaches git from any controlling terminal.
@@ -1322,6 +1325,9 @@ async fn git_action(
 /// The quick, local actions. `dir` may be a subfolder of the repository: nothing outside it is
 /// touched, just as the status list shows nothing outside it.
 fn git_index_action(dir: &Path, action: &str, path: Option<String>) -> Reply<String> {
+    if action != "init" {
+        git_merge::check_index_action(dir, action, path.as_deref())?;
+    }
     let has_commits = || git_in(dir, &["rev-parse", "--verify", "HEAD"]).is_ok();
     let path = || {
         let path = path.ok_or("Missing path")?;
@@ -1342,6 +1348,7 @@ fn git_index_action(dir: &Path, action: &str, path: Option<String>) -> Reply<Str
 }
 /// Makes the index hold what the status list of `dir` promises to commit.
 fn prepare_commit(dir: &Path, amend: bool) -> Reply<()> {
+    git_merge::refuse_unmerged(dir)?;
     let prefix = repo_prefix(dir)?;
     // A commit takes the whole index. While merging that is what the user wants; otherwise do
     // not slip in files that the list for this subfolder leaves out.
@@ -1377,8 +1384,9 @@ fn prepare_commit(dir: &Path, amend: bool) -> Reply<()> {
             ));
         }
     }
-    if !amend {
-        // Like VS Code's smart commit: with nothing staged, commit every change.
+    if !amend && !merging() {
+        // Like VS Code's smart commit: with nothing staged, commit every change. A merge that was
+        // resolved to our side has nothing staged either, and must not take unrelated files along.
         let nothing_staged = git_command(dir)
             .args(["diff", "--cached", "--quiet"])
             .status()
@@ -2394,6 +2402,12 @@ fn main() {
             git_branches,
             git_checkout,
             git_action,
+            git_merge::git_merge_state,
+            git_merge::git_conflict_file,
+            git_merge::git_conflict_resolve,
+            git_merge::git_merge_start,
+            git_merge::git_merge_finish,
+            git_merge::git_merge_abort,
             git_remote_info,
             auto_pr_get,
             auto_pr_set,
