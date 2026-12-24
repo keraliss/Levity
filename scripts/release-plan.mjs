@@ -4,8 +4,24 @@ import { execFileSync } from "node:child_process";
 import { appendFileSync, readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
-export const CHANGES_PER_RELEASE = 5;
-export const RELEASE_LABEL = "release";
+export const POINTS_PER_RELEASE = 5;
+export const PAUSE_HOURS = 48;
+export const LONGEST_WAIT_DAYS = 14;
+
+// Labels of a pull request. Without one of them a change to the app is a small improvement.
+export const UNLABELLED_POINTS = 1;
+export const LABEL_POINTS = {
+  internal: 0,
+  bug: 2,
+  performance: 2,
+  enhancement: 3,
+  major: 4,
+  critical: 5,
+};
+// These release right after merging, without the pause.
+export const RELEASE_NOW = ["critical", "release"];
+
+const HOUR = 60 * 60 * 1000;
 
 // Files that never reach the people who use the app.
 const NOT_IN_APP = [
@@ -39,11 +55,32 @@ export function nextVersion(lastVersion, configVersion) {
   return isNewer(configVersion, next) ? configVersion : next;
 }
 
-// merges: everything merged since the last release, as { title, files, labels }.
-export function plan({ merges, manual, lastVersion, configVersion }) {
-  const waiting = merges.filter((merge) => changesApp(merge.files));
-  const labelled = merges.find((merge) => merge.labels.includes(RELEASE_LABEL));
-  const count = `${waiting.length} of ${CHANGES_PER_RELEASE} changes`;
+// What a merged pull request adds towards the next release. Of several labels the highest counts.
+export function pointsOf({ files, labels }) {
+  if (!changesApp(files)) return 0;
+  const points = labels.map((label) => LABEL_POINTS[label] ?? -1);
+  const highest = Math.max(-1, ...points);
+  return highest < 0 ? UNLABELLED_POINTS : highest;
+}
+
+const day = (time) =>
+  new Date(time).toISOString().slice(0, 16).replace("T", " ");
+
+// merges: everything merged since the last release, as { title, files, labels, mergedAt }.
+// Times are in milliseconds; releasedAt is empty before the first release.
+export function plan({
+  merges,
+  manual,
+  lastVersion,
+  configVersion,
+  releasedAt,
+  now,
+}) {
+  const waiting = merges
+    .map((merge) => ({ ...merge, points: pointsOf(merge) }))
+    .filter((merge) => merge.points > 0);
+  const total = waiting.reduce((sum, merge) => sum + merge.points, 0);
+  const count = `${total} of ${POINTS_PER_RELEASE} points`;
   const decide = (release, reason) => ({
     release,
     reason,
@@ -53,12 +90,30 @@ export function plan({ merges, manual, lastVersion, configVersion }) {
 
   if (merges.length === 0)
     return decide(false, "Nothing was merged since the last release.");
-  if (manual) return decide(true, `Started by hand with ${count} waiting.`);
-  if (labelled)
-    return decide(true, `"${labelled.title}" has the ${RELEASE_LABEL} label.`);
-  if (waiting.length >= CHANGES_PER_RELEASE)
-    return decide(true, `${count} are waiting.`);
-  return decide(false, `${count} are waiting, so there is no release yet.`);
+  if (manual) return decide(true, `Started by hand with ${count}.`);
+  for (const label of RELEASE_NOW) {
+    const urgent = merges.find((merge) => merge.labels.includes(label));
+    if (urgent)
+      return decide(true, `"${urgent.title}" has the ${label} label.`);
+  }
+
+  const oldest = Math.min(...waiting.map((merge) => merge.mergedAt));
+  const waitedLong = now - oldest >= LONGEST_WAIT_DAYS * 24 * HOUR;
+  if (total < POINTS_PER_RELEASE && !waitedLong)
+    return decide(false, `${count}, so there is no release yet.`);
+
+  const pauseEnds = releasedAt ? releasedAt + PAUSE_HOURS * HOUR : 0;
+  if (now < pauseEnds)
+    return decide(
+      false,
+      `${count}, but the last release is less than ${PAUSE_HOURS} hours old. The first daily check after ${day(pauseEnds)} UTC releases it.`,
+    );
+  return decide(
+    true,
+    total >= POINTS_PER_RELEASE
+      ? `${count}.`
+      : `${count}, and a change has waited ${LONGEST_WAIT_DAYS} days.`,
+  );
 }
 
 const run = (command, args) =>
@@ -79,12 +134,17 @@ export function lastRelease() {
 // Follows only the first parent, so a merged pull request is one entry, not one per commit.
 export function mergesSince(tag, labelsOf) {
   const range = tag ? `${tag}..HEAD` : "HEAD";
-  const log = run("git", ["log", "--first-parent", "--format=%H %s", range]);
+  const log = run("git", [
+    "log",
+    "--first-parent",
+    "--format=%H %ct %s",
+    range,
+  ]);
   return log
     .split("\n")
     .filter(Boolean)
     .map((line) => {
-      const sha = line.slice(0, 40);
+      const [sha, seconds, ...title] = line.split(" ");
       const files = run("git", [
         "show",
         "-m",
@@ -97,7 +157,12 @@ export function mergesSince(tag, labelsOf) {
       ])
         .split("\0")
         .filter(Boolean);
-      return { title: line.slice(41), files, labels: labelsOf(sha) };
+      return {
+        title: title.join(" "),
+        files,
+        labels: labelsOf(sha),
+        mergedAt: Number(seconds) * 1000,
+      };
     });
 }
 
@@ -114,6 +179,16 @@ function labelsFromGitHub(sha) {
       query,
     ]),
   );
+}
+
+// When the release was published. Without GitHub, the time of its commit comes close.
+function releaseTime(tag) {
+  if (!tag) return undefined;
+  const repository = process.env.GITHUB_REPOSITORY;
+  if (!repository)
+    return Number(run("git", ["log", "-1", "--format=%ct", tag])) * 1000;
+  const path = `repos/${repository}/releases/tags/${tag}`;
+  return Date.parse(run("gh", ["api", path, "--jq", ".published_at"]));
 }
 
 function main() {
@@ -133,6 +208,8 @@ function main() {
     manual,
     lastVersion: tag,
     configVersion,
+    releasedAt: releaseTime(tag),
+    now: Date.now(),
   });
 
   const summary = [
@@ -140,9 +217,9 @@ function main() {
     "",
     result.reason,
     "",
-    `Changes to the app since ${tag ?? "the beginning"}:`,
+    `Points since ${tag ?? "the beginning"}:`,
     ...(result.waiting.length
-      ? result.waiting.map((merge) => `- ${merge.title}`)
+      ? result.waiting.map((merge) => `- ${merge.points}: ${merge.title}`)
       : ["- none"]),
   ].join("\n");
   console.log(summary);

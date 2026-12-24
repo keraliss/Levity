@@ -37,12 +37,27 @@ sudo apt install build-essential libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev
 
 ### Releases
 
-Merging to `main` does not always make a release. A new version goes out when 5 merged pull requests have changed the app since the last one; documentation, tests and build files do not count. Two ways to release sooner, with everything that is waiting:
+Merging to `main` does not always make a release. Every merged pull request adds points, and a new version goes out at **5 points**. The label of the pull request decides how many it adds:
 
-- Put the `release` label on a pull request before merging it.
-- Start the **Release** workflow by hand on GitHub's Actions page.
+| Label | Points |
+|---|---|
+| Only documentation, tests or build files (no label needed) | 0 |
+| `internal`: nothing a user notices, such as refactoring | 0 |
+| No label: small improvement | 1 |
+| `bug`: normal bug fix | 2 |
+| `performance`: faster or lighter | 2 |
+| `enhancement`: new feature | 3 |
+| `major`: important improvement | 4 |
+| `critical`: serious bug or security fix | 5, released right away |
+| `release` | Released right away |
 
-The summary of each Release run shows how many changes are waiting. `node scripts/release-plan.mjs` shows the same locally, without looking at labels.
+- With several labels, the highest one counts.
+- A normal release comes at least 48 hours after the last one.
+- A change that users notice waits at most 14 days, even with fewer than 5 points.
+- `critical`, `release` and starting the **Release** workflow by hand on the Actions page skip the 48 hours and take everything that is waiting along.
+- `critical` and `release` publish a version, so only the maintainer decides to add them.
+
+A label added after merging counts from the next run. The workflow runs after every merge and once a day, and its summary shows the points so far. `node scripts/release-plan.mjs` shows them locally, without looking at labels.
 
 ### README pictures
 
