@@ -22,7 +22,6 @@ jobs:
       release: ${{ steps.meta.outputs.release }}
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
-      short_sha: ${{ steps.meta.outputs.short_sha }}
     steps:
       - name: Checkout with history and tags
         uses: actions/checkout@v4
@@ -38,9 +37,7 @@ jobs:
         id: meta
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "short_sha=${GITHUB_SHA:0:7}" >> "$GITHUB_OUTPUT"
-          node scripts/release-plan.mjs
+        run: node scripts/release-plan.mjs
 
   build:
     name: Build macOS (${{ matrix.label }})
@@ -191,7 +188,6 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
-          SHORT_SHA: ${{ needs.prepare.outputs.short_sha }}
         run: |
           NOTES=$(cat <<EOF
           ### Downloads (macOS)
@@ -209,7 +205,7 @@ jobs:
           gh release create "${TAG}" release-assets/* \
             --repo "${GITHUB_REPOSITORY}" \
             --target "${GITHUB_SHA}" \
-            --title "Levity ${TAG} (${SHORT_SHA})" \
+            --title "Levity ${TAG} Beta" \
             --notes "${NOTES}" \
             --generate-notes \
             --latest
