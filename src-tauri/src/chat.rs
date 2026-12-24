@@ -5760,6 +5760,88 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
 
     #[tokio::test]
     #[ignore]
+    async fn real_codex_asks_agy() {
+        real_agent_asks(Agent::Codex, "", "agy").await;
+    }
+    #[tokio::test]
+    #[ignore]
+    async fn real_codex_asks_claude() {
+        real_agent_asks(Agent::Codex, "read-only", "claude").await;
+    }
+    #[tokio::test]
+    #[ignore]
+    async fn real_claude_asks_agy() {
+        real_agent_asks(Agent::Claude, "", "agy").await;
+    }
+    #[tokio::test]
+    #[ignore]
+    async fn real_claude_asks_codex() {
+        real_agent_asks(Agent::Claude, "", "codex").await;
+    }
+
+    /// One agent asks another through the bridge and passes the answer on.
+    async fn real_agent_asks(agent: Agent, sandbox: &str, target: &str) {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().canonicalize().unwrap();
+        let manager = ChatManager::new(data.path());
+        let delegate = crate::mcp::CliAgentDelegate::new(Arc::new(Settings::default), None);
+        let bridge = crate::mcp::McpBridge::start(Arc::new(delegate))
+            .await
+            .unwrap();
+        manager.set_mcp_bridge(bridge.clone());
+        let config = ChatConfig {
+            agent,
+            sandbox: sandbox.into(),
+            ..Default::default()
+        };
+        let id = manager.start(config, None).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let prompt = format!(
+            "Call the levity ask_agent tool once with agent \"{target}\" and the prompt \"Reply with only the word mango spelled backwards.\" Then reply with only its answer. If the tool fails, reply with the exact error."
+        );
+        manager
+            .send(&id, prompt, Vec::new(), Some(dir), Arc::new(Collect(tx)))
+            .unwrap();
+        let mut asked = None;
+        let mut events = Vec::new();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(150), async {
+            while let Some(event) = rx.recv().await {
+                let done = matches!(event, ChatEvent::TurnEnd { .. });
+                events.push(event);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await;
+        bridge.shutdown();
+        for event in &events {
+            match event {
+                ChatEvent::ToolCall { name, call_id, .. } if name.contains("ask_agent") => {
+                    asked = Some(call_id.clone());
+                }
+                ChatEvent::ToolResult {
+                    call_id,
+                    output,
+                    status,
+                    ..
+                } if Some(call_id) == asked.as_ref() => {
+                    println!("tool: {status:?} {output}");
+                    assert_eq!(*status, ToolStatus::Ok);
+                }
+                ChatEvent::Notice { text, .. } => println!("notice: {text}"),
+                _ => {}
+            }
+        }
+        println!("{}", said(&events));
+        assert!(ended.is_ok(), "timed out");
+        assert!(asked.is_some(), "the tool was not called");
+        assert!(said(&events).to_lowercase().contains("ognam"));
+    }
+
+    #[tokio::test]
+    #[ignore]
     async fn real_claude_question_and_background_agent() {
         let mut chat = ClaudeChat::new(ChatConfig {
             model: "haiku".into(),

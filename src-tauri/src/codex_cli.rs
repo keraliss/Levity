@@ -54,10 +54,16 @@ pub fn bridge_args(url: &str, headers: &[(String, String)], sandbox: &str) -> Ve
         format!("tool_timeout_sec={}", crate::mcp::MAX_TIMEOUT_SECS + 60),
     ];
     // `codex exec` cannot ask, so it refuses every tool that is not approved up front.
-    if sandbox != "read-only" {
-        for tool in [crate::pull_request::OPEN_PR, crate::pull_request::MERGE_PR] {
-            options.push(format!("tools.{tool}.approval_mode=\"approve\""));
-        }
+    let mut tools = vec![crate::mcp::LIST_AGENTS, crate::mcp::ASK_AGENT];
+    let mut headers = headers.to_vec();
+    if sandbox == "read-only" {
+        // The bridge then refuses `allow_edits`, so asking is no way around the sandbox.
+        headers.push((crate::mcp::READ_ONLY_HEADER.into(), "1".into()));
+    } else {
+        tools.extend([crate::pull_request::OPEN_PR, crate::pull_request::MERGE_PR]);
+    }
+    for tool in tools {
+        options.push(format!("tools.{tool}.approval_mode=\"approve\""));
     }
     if !headers.is_empty() {
         let pairs: Vec<String> = headers
@@ -860,12 +866,16 @@ mod tests {
         );
         assert!(
             with_mcp.contains(
-                "-c mcp_servers.levity.http_headers={\"Authorization\"=\"Bearer secret\",\"X-Levity-Caller\"=\"codex\"}"
+                "-c mcp_servers.levity.http_headers={\"Authorization\"=\"Bearer secret\",\"X-Levity-Caller\"=\"codex\",\"X-Levity-Read-Only\"=\"1\"}"
             ),
             "{with_mcp}"
         );
-        // A read-only tab may not publish anything.
-        assert!(!with_mcp.contains("approval_mode"), "{with_mcp}");
+        // A read-only tab may ask other agents, but not publish anything.
+        assert!(
+            with_mcp.contains("tools.ask_agent.approval_mode=\"approve\""),
+            "{with_mcp}"
+        );
+        assert!(!with_mcp.contains("_pr.approval_mode"), "{with_mcp}");
         let writes = args(&ExecOptions {
             thread: None,
             sandbox: "",
@@ -878,7 +888,10 @@ mod tests {
             guidelines: Some("Line \"one\"\ntwo"),
         })
         .join(" ");
+        assert!(!writes.contains("Read-Only"), "{writes}");
         for part in [
+            "-c mcp_servers.levity.tools.list_agents.approval_mode=\"approve\"",
+            "-c mcp_servers.levity.tools.ask_agent.approval_mode=\"approve\"",
             "-c mcp_servers.levity.tools.open_pr.approval_mode=\"approve\"",
             "-c mcp_servers.levity.tools.merge_pr.approval_mode=\"approve\"",
             r#"-c developer_instructions="Line \"one\"\ntwo""#,

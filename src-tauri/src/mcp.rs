@@ -32,6 +32,10 @@ use tokio::{
     sync::{oneshot, watch},
 };
 
+pub const LIST_AGENTS: &str = "list_agents";
+pub const ASK_AGENT: &str = "ask_agent";
+/// Sent by a caller that may not change files itself.
+pub const READ_ONLY_HEADER: &str = "X-Levity-Read-Only";
 pub const MAX_DELEGATION_DEPTH: u32 = 1;
 const DEFAULT_TIMEOUT_SECS: u64 = 180;
 const MIN_TIMEOUT_SECS: u64 = 15;
@@ -363,14 +367,22 @@ async fn collect_mapped(
     }
 }
 
+const AGY_ANSWER_DIRECTLY: &str = "Another agent asks you the following and only sees your final message. Read and search files with your file tools as needed, but change nothing and do not run commands: a refused command ends your turn without an answer. If you need the output of a command, say which one. Put the complete answer in that message; do not write an implementation plan or any other file, and do not ask for approval.";
+
 async fn run_agy_once(bin: &Path, req: &DelegateRequest) -> Result<String, String> {
     let mode = if req.allow_edits {
         "accept-edits"
     } else {
         "plan"
     };
+    // Plan mode keeps it from editing, but left alone it answers with a plan file to approve.
+    let prompt = if req.allow_edits {
+        req.prompt.clone()
+    } else {
+        format!("{AGY_ANSWER_DIRECTLY}\n\n{}", req.prompt)
+    };
     let args = agy_cli::args(&agy_cli::AgyOptions {
-        prompt: &req.prompt,
+        prompt: &prompt,
         conversation: None,
         model: "",
         auto_approve: req.allow_edits,
@@ -378,10 +390,26 @@ async fn run_agy_once(bin: &Path, req: &DelegateRequest) -> Result<String, Strin
     });
     let proc = CliProcess::spawn(bin, &args, &req.cwd)?;
     let mut mapper = AgyMapper::new(&req.cwd, "mcp");
-    collect_mapped("Antigravity", proc, req, false, |line| {
+    let mut refused = false;
+    let reply = collect_mapped("Antigravity", proc, req, false, |line| {
+        refused |= was_refused(line);
         mapper.feed_line(line)
     })
-    .await
+    .await?;
+    if reply.is_empty() && refused {
+        return Err("Antigravity gave no answer: it tried something it may not do while read-only, such as running a command. Put what it needs (for example the output of git diff) in the prompt and ask again.".into());
+    }
+    Ok(reply)
+}
+
+/// True for the last line of an `agy` turn in which a tool was refused.
+fn was_refused(line: &str) -> bool {
+    line.contains("denied_actions")
+        && serde_json::from_str::<Value>(line).is_ok_and(|v| {
+            v["result"]["denied_actions"]
+                .as_array()
+                .is_some_and(|denied| !denied.is_empty())
+        })
 }
 
 async fn run_codex_once(bin: &Path, req: &DelegateRequest) -> Result<String, String> {
@@ -647,7 +675,7 @@ fn tool_definitions(local: bool) -> Value {
     }
     json!([
         {
-            "name": "list_agents",
+            "name": LIST_AGENTS,
             "description": format!("List coding agents available through Levity ({names}) and whether each is installed."),
             "inputSchema": {
                 "type": "object",
@@ -656,7 +684,7 @@ fn tool_definitions(local: bool) -> Value {
             }
         },
         {
-            "name": "ask_agent",
+            "name": ASK_AGENT,
             "description": format!("Delegate a question, code review, research task, or edit to another coding agent managed by Levity (claude, agy/Antigravity, codex{local_name}). Runs in read-only plan mode by default unless allow_edits is true. Antigravity callers must pass `cwd` (an absolute path)."),
             "inputSchema": {
                 "type": "object",
@@ -964,7 +992,7 @@ async fn dispatch_tool(
     headers: &HashMap<String, String>,
 ) -> Value {
     match name {
-        "list_agents" => {
+        LIST_AGENTS => {
             let agents = bridge.delegate.list_agents();
             let text = serde_json::to_string_pretty(&agents).unwrap_or_else(|_| "[]".into());
             json!({
@@ -972,7 +1000,7 @@ async fn dispatch_tool(
                 "isError": false
             })
         }
-        "ask_agent" => {
+        ASK_AGENT => {
             let target = args
                 .get("agent")
                 .and_then(Value::as_str)
@@ -987,6 +1015,11 @@ async fn dispatch_tool(
                 .get("allow_edits")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            if allow_edits && headers.contains_key(&READ_ONLY_HEADER.to_ascii_lowercase()) {
+                return tool_error(
+                    "You are read-only, so the agent you ask is too. Call the tool again without allow_edits.".into(),
+                );
+            }
             let timeout_secs = args
                 .get("timeout_seconds")
                 .and_then(Value::as_u64)
@@ -1265,6 +1298,36 @@ mod tests {
             assert!(!seen[0].allow_edits);
         }
 
+        // A read-only caller may ask, but not have files edited for it.
+        for (allow_edits, refused) in [(true, true), (false, false)] {
+            let reply: Value = client
+                .post(bridge.url())
+                .header("Authorization", format!("Bearer {}", bridge.token()))
+                .header("X-Levity-Cwd", dir.path().to_string_lossy().as_ref())
+                .header(READ_ONLY_HEADER, "1")
+                .json(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 6,
+                    "method": "tools/call",
+                    "params": {
+                        "name": ASK_AGENT,
+                        "arguments": {
+                            "agent": "agy",
+                            "prompt": "Fix it",
+                            "allow_edits": allow_edits
+                        }
+                    }
+                }))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(reply["result"]["isError"], refused, "{reply}");
+        }
+        assert_eq!(fake.seen.lock().unwrap().len(), 2);
+
         // Depth limit blocks recursive delegation.
         let blocked: Value = client
             .post(bridge.url())
@@ -1319,6 +1382,46 @@ mod tests {
         assert!(nested.to_string().contains("delegated agent"));
 
         bridge.shutdown();
+    }
+
+    #[tokio::test]
+    async fn read_only_antigravity_answers_directly_or_says_why_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("agy");
+        let result = |response: &str, denied: &str| {
+            format!(
+                "#!/bin/sh\necho \"$2\" > prompt\necho \"$*\" > args\necho '{{\"event\":\"result\",\"result\":{{\"status\":\"SUCCESS\",\"response\":\"{response}\",\"denied_actions\":[{denied}]}}}}'\n"
+            )
+        };
+        let install = |script: String| {
+            // A new file each time: a running script cannot be overwritten on Linux.
+            let _ = std::fs::remove_file(&bin);
+            std::fs::write(&bin, script).unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let mut req = DelegateRequest {
+            target: "agy".into(),
+            prompt: "Review calc.py".into(),
+            cwd: dir.path().to_owned(),
+            allow_edits: false,
+            timeout: Duration::from_secs(20),
+            caller: None,
+            depth: 0,
+        };
+        let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
+
+        install(result("", "{\"action\":\"command\"}"));
+        let refused = run_agy_once(&bin, &req).await.unwrap_err();
+        assert!(refused.contains("read-only"), "{refused}");
+        assert!(read("prompt").contains("do not write an implementation plan"));
+        assert!(read("prompt").trim_end().ends_with("Review calc.py"));
+        assert!(!read("args").contains("--dangerously-skip-permissions"));
+
+        req.allow_edits = true;
+        install(result("", ""));
+        assert_eq!(run_agy_once(&bin, &req).await.unwrap(), "");
+        assert_eq!(read("prompt").trim_end(), "Review calc.py");
     }
 
     #[test]
