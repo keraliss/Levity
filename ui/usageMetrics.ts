@@ -1,0 +1,274 @@
+import type { AgentUsage } from "./chatApi";
+export const agents = {
+  claude: "Claude",
+  codex: "Codex",
+  agy: "Gemini",
+  local: "Local",
+};
+export type Turn = {
+  session: string;
+  project: string | null;
+  agent: keyof typeof agents;
+  model: string;
+  ended: number;
+  ms: number;
+  input: number | null;
+  cached: number | null;
+  output: number | null;
+  apiEstimate: number | null;
+};
+export const projectName = (t: Turn) => t.project ?? "No folder";
+export const agentName = (t: Turn) => agents[t.agent];
+export const modelName = (t: Turn) => t.model || agentName(t) + " default";
+export const count = (n: number | null) => n?.toLocaleString() ?? "—";
+export function sum(
+  rows: Turn[],
+  ...keys: ("input" | "output" | "cached" | "apiEstimate" | "ms")[]
+) {
+  let total: number | null = null;
+  for (const t of rows)
+    for (const k of keys) if (t[k] != null) total = (total ?? 0) + t[k];
+  return total;
+}
+export const tokens = (rows: Turn[]) => sum(rows, "input", "output");
+export function duration(rows: Turn[]) {
+  const s = Math.round((sum(rows, "ms") ?? 0) / 1000);
+  return s >= 3600
+    ? Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m"
+    : s >= 60
+      ? Math.floor(s / 60) + "m " + (s % 60) + "s"
+      : s + "s";
+}
+export function dollars(rows: Turn[]) {
+  const n = sum(rows, "apiEstimate");
+  return n == null ? "—" : n > 0 && n < 0.01 ? "<$0.01" : "$" + n.toFixed(2);
+}
+export function group(rows: Turn[], key: (t: Turn) => string) {
+  const groups = new Map<string, Turn[]>();
+  for (const row of rows) {
+    const k = key(row);
+    if (!groups.has(k)) groups.set(k, []);
+    groups.get(k)!.push(row);
+  }
+  return [...groups];
+}
+export const ranges = ["Today", "7 days", "30 days", "All"] as const;
+export function chart(
+  rows: Turn[],
+  range: (typeof ranges)[number],
+  now = new Date(),
+) {
+  const hourly = range === "Today",
+    monthly = range === "All";
+  const start = new Date(now);
+  start.setHours(0, 0, 0, 0);
+  if (monthly) {
+    start.setDate(1);
+    const first = new Date(rows.at(-1)?.ended ?? now.getTime());
+    start.setFullYear(first.getFullYear(), first.getMonth());
+  } else
+    start.setDate(
+      start.getDate() - (range === "7 days" ? 6 : range === "30 days" ? 29 : 0),
+    );
+  const filtered = rows.filter((t) => t.ended >= +start && t.ended <= +now);
+  // Compare the same elapsed part of each period in local calendar time.
+  const days = hourly ? 1 : range === "7 days" ? 7 : 30;
+  function shift(date: Date, delta: number) {
+    const d = new Date(date);
+    d.setDate(d.getDate() + delta);
+    return d;
+  }
+  const before = shift(start, -days),
+    until = shift(now, -days);
+  const previous = monthly
+    ? []
+    : rows.filter((t) => t.ended >= +before && t.ended <= +until);
+  const buckets = new Map<number, Turn[]>();
+  const key = (d: Date) =>
+    hourly
+      ? d.getHours()
+      : monthly
+        ? d.getFullYear() * 12 + d.getMonth()
+        : d.getMonth() * 32 + d.getDate();
+  const labels = new Map<number, string>();
+  for (
+    const d = new Date(start);
+    d <= now;
+    monthly ? d.setMonth(d.getMonth() + 1) : d.setDate(d.getDate() + 1)
+  ) {
+    for (let h = 0; h < (hourly ? 24 : 1); h++) {
+      const k = hourly ? h : key(d);
+      buckets.set(k, []);
+      labels.set(
+        k,
+        hourly
+          ? h + ":00"
+          : d.toLocaleDateString(
+              undefined,
+              monthly
+                ? { month: "short", year: "numeric" }
+                : { month: "short", day: "numeric" },
+            ),
+      );
+    }
+  }
+  for (const t of filtered) buckets.get(key(new Date(t.ended)))?.push(t);
+  const baseline = new Map<number, Turn[]>();
+  for (const t of previous) {
+    const k = key(shift(new Date(t.ended), days));
+    if (!baseline.has(k)) baseline.set(k, []);
+    baseline.get(k)!.push(t);
+  }
+  return {
+    filtered,
+    previous,
+    before,
+    until,
+    bars: [...buckets].map(([k, items]) => ({
+      label: labels.get(k),
+      value: tokens(items),
+      prior: tokens(baseline.get(k) ?? []),
+      empty: !items.length,
+    })),
+  };
+}
+
+export function change(current: number | null, prior: number | null) {
+  if (current == null || prior == null) return "—";
+  if (prior === 0) return current === 0 ? "Unchanged" : "From zero";
+  const delta = (current - prior) / prior;
+  return delta === 0
+    ? "Unchanged"
+    : (delta > 0 ? "↑ " : "↓ ") +
+        Math.abs(delta * 100).toLocaleString(undefined, {
+          maximumFractionDigits: 1,
+        }) +
+        "%";
+}
+
+export function usageCsv(rows: Turn[]) {
+  function cell(value: string | number | null) {
+    if (value == null) return "";
+    if (typeof value === "number") return String(value);
+    // Keep user-controlled names literal when opened in a spreadsheet.
+    const safe = /^[\s\u0000-\u001f]*[=+@-]|^[\t\r\n]/.test(value)
+      ? "'" + value
+      : value;
+    return '"' + safe.replaceAll('"', '""') + '"';
+  }
+  return (
+    [
+      "ended_utc,session,project,agent,model,duration_ms,input_tokens,cached_input_tokens,output_tokens,estimated_api_usd",
+      ...rows.map((t) =>
+        [
+          new Date(t.ended).toISOString(),
+          t.session,
+          t.project,
+          agentName(t),
+          t.model,
+          t.ms,
+          t.input,
+          t.cached,
+          t.output,
+          t.apiEstimate,
+        ]
+          .map(cell)
+          .join(","),
+      ),
+    ].join("\r\n") + "\r\n"
+  );
+}
+
+export type Limits = { menu: boolean; quota: number; budget: number };
+export type Quotas = Record<string, AgentUsage | null>;
+export const providers = ["claude", "codex", "agy"] as const;
+export function currentWindows(
+  q: AgentUsage | null | undefined,
+  now = new Date(),
+) {
+  if (!q) return [];
+  return q.windows.filter((w) => {
+    const reset = w.resetsAt?.startsWith("epoch:")
+      ? Number(w.resetsAt.slice(6)) * 1000
+      : Date.parse(w.resetsAt ?? "");
+    return (
+      Number.isFinite(w.usedPercent) &&
+      (Number.isFinite(reset) ? reset > +now : +now - q.updatedAt < 3600000)
+    );
+  });
+}
+
+// Keep an active warning through a temporary outage. Re-arm when usage recovers.
+export function alertTransition(
+  previous: string[],
+  alerts: Record<string, string>,
+  unknown: string[],
+) {
+  const active = Object.keys(alerts);
+  return {
+    fresh: active.filter((k) => !previous.includes(k)).map((k) => alerts[k]),
+    next: [
+      ...active,
+      ...previous.filter(
+        (k) => unknown.includes(k.split("|")[0]) && !active.includes(k),
+      ),
+    ],
+  };
+}
+
+export function summary(
+  rows: Turn[],
+  quotas: Quotas,
+  limits: Limits,
+  now = new Date(),
+) {
+  const start = new Date(now.getFullYear(), now.getMonth(), 1);
+  const month = rows.filter((t) => t.ended >= +start && t.ended <= +now);
+  const today = new Date(now).setHours(0, 0, 0, 0);
+  const used = tokens(month.filter((t) => t.ended >= today));
+  const spend = sum(month, "apiEstimate");
+  const alerts: Record<string, string> = {};
+  const unknown: string[] = [];
+  const lines = ["Today · " + count(used) + " reported tokens"];
+  let lowest: number | null = null;
+  for (const a of providers) {
+    const q = quotas[a];
+    const windows = currentWindows(q, now);
+    const w = windows.sort((x, y) => y.usedPercent - x.usedPercent)[0];
+    if (!w) {
+      if (limits.quota > 0) unknown.push(a);
+      lines.push(agents[a] + " · quota unavailable");
+      continue;
+    }
+    const left = Math.max(0, 100 - w.usedPercent);
+    lowest = Math.min(lowest ?? 100, left);
+    const line = agents[a] + " · " + left.toFixed(1) + "% left · " + w.label;
+    lines.push(line);
+    if (limits.quota > 0 && left <= limits.quota)
+      alerts[[a, w.label, w.resetsAt ?? "", limits.quota].join("|")] = line;
+  }
+  const budget =
+    "Monthly API estimate · " +
+    dollars(month) +
+    (limits.budget ? " of $" + limits.budget.toFixed(2) : "");
+  lines.push(budget);
+  const ratio =
+    limits.budget > 0 && spend != null ? spend / limits.budget : null;
+  if (ratio != null && ratio >= 0.8) {
+    const level = ratio >= 1 ? 100 : 80;
+    alerts["budget|" + +start + "|" + limits.budget + "|" + level] =
+      level + "% budget reached · " + budget;
+  }
+  const warning = Object.keys(alerts).length > 0;
+  return {
+    alerts,
+    unknown,
+    lines,
+    ratio,
+    budget,
+    title:
+      (warning ? "⚠ " : "") +
+      "AI " +
+      (lowest == null ? "—" : Math.floor(lowest) + "%"),
+  };
+}

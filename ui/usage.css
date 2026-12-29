@@ -107,3 +107,26 @@
   overflow-wrap: anywhere;
   max-width: 175px;
 }
+.usage-bars .usage-prior {
+  background: var(--text-muted);
+  opacity: 0.55;
+}
+.usage-controls input[type="number"] {
+  width: 80px;
+  border: 1px solid var(--island-border);
+  background: var(--island-surface);
+  color: inherit;
+  padding: 6px;
+  border-radius: 5px;
+}
+.usage progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--accent);
+}
+.usage [role="alert"] {
+  color: var(--warn);
+}
+.usage-comparison {
+  color: var(--text-muted);
+}

@@ -13,6 +13,7 @@ mod runtime;
 mod settings;
 mod tools;
 mod usage;
+mod usage_desktop;
 mod workspace;
 
 use chat::{ChatConfig, ChatEvent, ChatManager, Conversation, ConversationSummary, EventSink};
@@ -2360,6 +2361,9 @@ fn main() {
             cli_models,
             cli_usage,
             usage_history,
+            usage_desktop::export_usage,
+            #[cfg(target_os = "macos")]
+            usage_desktop::usage_menu,
             local_models,
             runtime_status,
             runtime_load,
@@ -2423,6 +2427,7 @@ fn main() {
                     eprintln!("levity: {e}");
                 }
             }
+            "show-usage" => usage_desktop::show_usage(app),
             "quit" => quit(app),
             _ => {}
         })

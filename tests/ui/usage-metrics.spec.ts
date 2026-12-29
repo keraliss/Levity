@@ -1,0 +1,114 @@
+import { expect, test } from "@playwright/test";
+import {
+  alertTransition,
+  chart,
+  change,
+  summary,
+  usageCsv,
+  type Turn,
+} from "../../ui/usageMetrics";
+
+const now = new Date(2026, 2, 1, 12);
+const turn: Turn = {
+  agent: "claude",
+  session: "abc",
+  project: "/a",
+  model: "haiku",
+  ended: +now,
+  ms: 1000,
+  input: 150,
+  cached: 100,
+  output: 50,
+  apiEstimate: null,
+};
+const limits = { menu: true, quota: 20, budget: 10 };
+
+test("trends align local periods and exclude the remainder of yesterday", () => {
+  const earlier = { ...turn, ended: +new Date(2026, 1, 28, 12), input: 50 };
+  const rows = [turn, { ...earlier, ended: earlier.ended + 1 }, earlier];
+  const { bars, previous } = chart(rows, "Today", now);
+  expect(previous).toEqual([earlier]);
+  expect(bars[12]).toMatchObject({ value: 200, prior: 100 });
+  expect(change(200, 100)).toBe("↑ 100%");
+  expect(change(200, null)).toBe("—");
+  expect(chart(rows, "All", now).previous).toEqual([]);
+  for (const days of [7, 30] as const) {
+    const prior = new Date(now);
+    prior.setDate(now.getDate() - days);
+    const data = chart(
+      [turn, { ...earlier, ended: +prior }],
+      days === 7 ? "7 days" : "30 days",
+      now,
+    );
+    expect(data.bars).toHaveLength(days);
+    expect(data.bars.at(-1)).toMatchObject({ prior: 100, value: 200 });
+  }
+});
+
+test("only this month's reported API costs contribute to budget warnings", () => {
+  const old = { ...turn, ended: +new Date(2026, 1, 28), apiEstimate: 50 };
+  const check = (apiEstimate: number | null) =>
+    summary([old, turn, { ...turn, apiEstimate }], {}, limits, now);
+  expect(check(null).ratio).toBeNull();
+  expect(check(7.99).alerts).toEqual({});
+  expect(Object.values(check(8).alerts)[0]).toContain("80%");
+  expect(Object.values(check(11).alerts)[0]).toContain("100%");
+  expect(check(11).ratio).toBe(1.1);
+  expect(
+    summary([{ ...turn, apiEstimate: 11 }], {}, { ...limits, budget: 0 }, now)
+      .alerts,
+  ).toEqual({});
+});
+
+test("menu reports the tightest current window and skips expired quotas", () => {
+  const q = {
+    agent: "codex",
+    updatedAt: +now,
+    windows: [
+      {
+        label: "weekly",
+        usedPercent: 99,
+        resetsAt: "epoch:" + (+now / 1000 - 1),
+      },
+      { label: "daily", usedPercent: 80 },
+      { label: "other", usedPercent: 25 },
+    ],
+  };
+  const status = summary([turn], { codex: q }, limits, now);
+  expect(status.title).toBe("⚠ AI 20%");
+  expect(Object.values(status.alerts)).toEqual(["Codex · 20.0% left · daily"]);
+  expect(
+    summary([], { codex: { ...q, updatedAt: +now - 3600001 } }, limits, now)
+      .title,
+  ).toBe("AI —");
+  expect(
+    summary([], { codex: q }, { ...limits, quota: 0 }, now).alerts,
+  ).toEqual({});
+});
+
+test("CSV preserves unavailable costs and protects spreadsheet cells", () => {
+  const csv = usageCsv([
+    { ...turn, project: '/foo,"x"', model: " =1+1" },
+    { ...turn, apiEstimate: 0 },
+  ]);
+  expect(csv).toContain('"/foo,""x"""');
+  expect(csv).toContain('"\' =1+1",1000,150,100,50,\r\n');
+  expect(csv).toContain("1000,150,100,50,0\r\n");
+});
+
+test("warnings fire once until recovery or a new budget milestone", () => {
+  const alerts = { "codex|daily": "Low", "budget|80": "80%" };
+  const first = alertTransition([], alerts, []);
+  expect(first.fresh).toEqual(["Low", "80%"]);
+  const offline = alertTransition(first.next, { "budget|80": "80%" }, [
+    "codex",
+  ]);
+  expect(alertTransition(offline.next, alerts, []).fresh).toEqual([]);
+  expect(
+    alertTransition(first.next, { "budget|100": "100%" }, []).fresh,
+  ).toEqual(["100%"]);
+  const recovered = alertTransition(first.next, {}, []);
+  expect(alertTransition(recovered.next, alerts, []).fresh).toEqual(
+    first.fresh,
+  );
+});

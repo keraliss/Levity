@@ -51,6 +51,7 @@ import { Terminal, type SessionStatus } from "./Terminal";
 import { useConfirmation } from "./useConfirmation";
 import { ChatPanel, type ChatHandle } from "./chat/ChatPanel";
 import { HistoryModal } from "./chat/HistoryModal";
+import { useUsage } from "./useUsage";
 import { Usage } from "./Usage";
 import { ModelSettings } from "./ModelSettings";
 import { hasModifier, isMac, shortcut } from "./keys";
@@ -604,6 +605,11 @@ function App() {
   const [settingsTab, setSettingsTab] = useState<"layout" | "models" | "usage">(
     "layout",
   );
+  const openUsage = useCallback(() => {
+    setSettingsTab("usage");
+    setSettings(true);
+  }, []);
+  const usage = useUsage(settings && settingsTab === "usage", openUsage);
   const [history, setHistory] = useState(false);
   const [chatStates, setChatStates] = useState<Record<number, ChatState>>({});
   const chatHandles = useRef(new Map<number, ChatHandle>());
@@ -3095,14 +3101,7 @@ function App() {
           >
             {focusMode ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
           </button>
-          <button
-            onClick={() => {
-              setSettingsTab("usage");
-              setSettings(true);
-            }}
-          >
-            Usage
-          </button>
+          <button onClick={openUsage}>Usage</button>
           <button
             title="Layout settings"
             onClick={() => {
@@ -4281,7 +4280,7 @@ function App() {
               </button>
             </div>
             {settingsTab === "usage" ? (
-              <Usage />
+              <Usage {...usage} />
             ) : settingsTab === "models" ? (
               <ModelSettings onError={report} />
             ) : (

@@ -35,6 +35,19 @@ test("Usage separates account quotas and API estimates from project activity", a
   await expect(totals).toHaveText(["300", "1", "1m 0s", "—"]);
   await expect(page.locator(".usage table tbody tr")).toHaveCount(1);
   await expect(page.getByText(/58.0% left/)).toHaveCount(3);
+  await page.getByRole("button", { name: "Export CSV" }).click();
+  await expect(page.getByText("Exported 2 turns.")).toBeVisible();
+  const csv = await page.evaluate(
+    () =>
+      (window as any).__test.calls.find(
+        (c: any) => c.command === "export_usage",
+      ).args.csv,
+  );
+  expect(csv).toContain('"/a"');
+  expect(csv).not.toContain('"/b"');
+  await page.getByLabel("API budget ($)").fill("0.50");
+  await page.getByRole("button", { name: "Save alerts" }).click();
+  await expect(page.getByText(/80% budget reached/)).toBeVisible();
   await page.getByRole("button", { name: "30 days" }).click();
   await expect(totals).toHaveText(["450", "1", "1m 30s", "—"]);
   await expect(page.locator(".usage-bars div")).toHaveCount(30);
