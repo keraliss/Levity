@@ -6,8 +6,33 @@ test("Usage separates account quotas and API estimates from project activity", a
 }) => {
   await mockDesktop(page);
   await page.goto("/");
+  await page.evaluate(() => {
+    const updatedAt = Date.now();
+    (window as any).__test.cliUsage = {
+      codex: {
+        updatedAt,
+        windows: [
+          { label: "5h", usedPercent: 27 },
+          { label: "7d", usedPercent: 5 },
+        ],
+      },
+      agy: {
+        updatedAt,
+        windows: [],
+        note: "https://accounts.google.com/signin?private",
+      },
+      claude: { updatedAt, windows: [] },
+    };
+  });
   await page.getByRole("button", { name: "Usage", exact: true }).click();
-  await expect(page.getByText(/No turns recorded/)).toBeVisible();
+  await expect(
+    page.getByRole("meter", { name: "Codex 5-hour limit remaining" }),
+  ).toHaveAttribute("aria-valuenow", "73");
+  await expect(page.getByText("95% left")).toBeVisible();
+  await expect(page.getByText(/Sign in to Antigravity/)).toBeVisible();
+  await expect(page.locator(".usage")).not.toContainText("accounts.google.com");
+  await expect(page.locator(".usage")).not.toContainText("budget");
+  await expect(page.getByText(/Your activity chart/)).toBeVisible();
   await page.evaluate(() => {
     const row = {
       agent: "claude",
@@ -30,11 +55,11 @@ test("Usage separates account quotas and API estimates from project activity", a
   });
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   const totals = page.locator(".usage strong");
-  await expect(totals).toHaveText(["450", "2", "1m 30s", "$0.42"]);
+  await expect(totals).toHaveText(["450", "2", "1m 30s"]);
   await page.getByLabel("Usage project").selectOption("/a");
-  await expect(totals).toHaveText(["300", "1", "1m 0s", "—"]);
+  await expect(totals).toHaveText(["300", "1", "1m 0s"]);
   await expect(page.locator(".usage table tbody tr")).toHaveCount(1);
-  await expect(page.getByText(/58.0% left/)).toHaveCount(3);
+
   await page.getByRole("button", { name: "Export CSV" }).click();
   await expect(page.getByText("Exported 2 turns.")).toBeVisible();
   const csv = await page.evaluate(
@@ -45,10 +70,12 @@ test("Usage separates account quotas and API estimates from project activity", a
   );
   expect(csv).toContain('"/a"');
   expect(csv).not.toContain('"/b"');
-  await page.getByLabel("API budget ($)").fill("0.50");
-  await page.getByRole("button", { name: "Save alerts" }).click();
-  await expect(page.getByText(/80% budget reached/)).toBeVisible();
   await page.getByRole("button", { name: "30 days" }).click();
-  await expect(totals).toHaveText(["450", "1", "1m 30s", "—"]);
+  await expect(totals).toHaveText(["450", "1", "1m 30s"]);
   await expect(page.locator(".usage-bars div")).toHaveCount(30);
+  await page.getByRole("button", { name: "API costs", exact: true }).click();
+  await expect(totals).toHaveText(["150", "1", "30s", "$0.42"]);
+  await page.getByLabel(/API budget/).fill("0.50");
+  await page.getByRole("button", { name: "Save budget" }).click();
+  await expect(page.getByText(/80% budget reached/)).toBeVisible();
 });

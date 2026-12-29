@@ -63,7 +63,7 @@
 .usage-line {
   margin-top: 6px;
 }
-.usage-line span {
+.usage-grid:not(.plan-cards) .usage-line span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -77,6 +77,8 @@
   border-bottom: 1px solid var(--island-border-strong);
 }
 .usage-bars div {
+  position: relative;
+  justify-content: center;
   flex: 1;
   display: flex;
   align-items: end;
@@ -87,6 +89,7 @@
 .usage-bars span {
   background: var(--accent);
   width: 100%;
+  max-width: 52px;
   border-radius: 3px 3px 0 0;
 }
 .usage-axis,
@@ -127,6 +130,130 @@
 .usage [role="alert"] {
   color: var(--warn);
 }
-.usage-comparison {
+.usage-nav button:last-child {
+  margin-left: auto;
+}
+.usage-nav button:not(:last-child) {
+  font-weight: 600;
+  padding: 8px 16px;
+}
+.usage .plan-cards h4 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 15px;
+  margin: 0;
+}
+.plan-cards h4 i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.plan-cards h4 small {
+  text-transform: capitalize;
+  margin: 0;
+  background: var(--bg-active);
+  padding: 3px 7px;
+  border-radius: 8px;
+  color: var(--text-secondary);
+}
+.plan-cards time {
+  margin-left: auto;
+  font-size: 11px;
   color: var(--text-muted);
+  font-weight: 400;
+}
+.plan-cards.one-plan {
+  grid-template-columns: 1.3fr 1fr;
+  grid-template-rows: auto auto;
+}
+.one-plan > div:first-child {
+  grid-row: span 2;
+}
+.usage .plan-cards > div,
+.api-total {
+  padding: 16px;
+  background: var(--island-surface);
+  border-radius: 10px;
+  border: 1px solid var(--island-border);
+}
+.plan-cards p {
+  margin: 8px 0 0;
+  line-height: 1.5;
+}
+.plan-limit {
+  margin-top: 14px;
+}
+.plan-limit b,
+.api-total b {
+  font-size: 18px;
+  color: var(--text-primary);
+}
+.plan-track {
+  height: 9px;
+  margin: 5px 0;
+  background: var(--bg-active);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.plan-track > div {
+  height: 100%;
+  border-radius: inherit;
+}
+.usage summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  padding: 12px 0;
+}
+.usage summary:hover {
+  color: var(--text-primary);
+}
+.usage-activity {
+  border-top: 1px solid var(--island-border-strong);
+}
+.usage-activity > h4 {
+  font-size: 14px;
+}
+.usage-activity > p {
+  margin: 0;
+  line-height: 1.6;
+}
+.usage-controls select {
+  max-width: 30%;
+}
+.usage .chart-title {
+  margin: 18px 0 22px;
+}
+.usage-bars {
+  height: 104px;
+  margin-bottom: 26px;
+  background: repeating-linear-gradient(
+    to bottom,
+    var(--island-border) 0 1px,
+    transparent 1px 25%
+  );
+}
+.usage-bars small {
+  position: absolute;
+  top: 100%;
+  white-space: nowrap;
+}
+.usage-bars div:first-child small {
+  left: 0;
+}
+.usage-bars div:last-child small {
+  right: 0;
+}
+.usage-axis {
+  margin-bottom: 0;
+}
+.usage-bars b {
+  position: absolute;
+  font-size: 11px;
+  padding: 0 0 2px;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.usage-controls button:disabled {
+  opacity: 0.5;
 }

@@ -251,7 +251,7 @@ export function summary(
     "Monthly API estimate · " +
     dollars(month) +
     (limits.budget ? " of $" + limits.budget.toFixed(2) : "");
-  lines.push(budget);
+  if (limits.budget || spend != null) lines.push(budget);
   const ratio =
     limits.budget > 0 && spend != null ? spend / limits.budget : null;
   if (ratio != null && ratio >= 0.8) {

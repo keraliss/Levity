@@ -4253,32 +4253,29 @@ function App() {
                 <X size={16} />
               </button>
             </div>
-            <div className="modal-tabs" role="tablist">
-              <button
-                role="tab"
-                aria-selected={settingsTab === "layout"}
-                className={settingsTab === "layout" ? "on" : ""}
-                onClick={() => setSettingsTab("layout")}
-              >
-                Layout
-              </button>
-              <button
-                role="tab"
-                aria-selected={settingsTab === "models"}
-                className={settingsTab === "models" ? "on" : ""}
-                onClick={() => setSettingsTab("models")}
-              >
-                Models &amp; agents
-              </button>
-              <button
-                role="tab"
-                aria-selected={settingsTab === "usage"}
-                className={settingsTab === "usage" ? "on" : ""}
-                onClick={() => setSettingsTab("usage")}
-              >
-                Usage
-              </button>
-            </div>
+            {settingsTab !== "usage" && (
+              <div className="modal-tabs" role="tablist">
+                <button
+                  role="tab"
+                  aria-selected={settingsTab === "layout"}
+                  className={settingsTab === "layout" ? "on" : ""}
+                  onClick={() => setSettingsTab("layout")}
+                >
+                  Layout
+                </button>
+                <button
+                  role="tab"
+                  aria-selected={settingsTab === "models"}
+                  className={settingsTab === "models" ? "on" : ""}
+                  onClick={() => setSettingsTab("models")}
+                >
+                  Models &amp; agents
+                </button>
+                <button role="tab" aria-selected={false} onClick={openUsage}>
+                  Usage
+                </button>
+              </div>
+            )}
             {settingsTab === "usage" ? (
               <Usage {...usage} />
             ) : settingsTab === "models" ? (
