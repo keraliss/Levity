@@ -778,6 +778,14 @@ export async function mockDesktop(
             if (w.__test.cliModelsFail) throw new Error("claude not found");
             return cliModels[args.agent] ?? [];
           }
+          if (command === "usage_menu") return null;
+          if (command === "export_usage") return true;
+          if (command === "usage_privacy") {
+            if(args.clear) w.__test.usageHistory=[];
+            if(args.next) w.__test.policy=args.next;
+            return {enabled:true,days:0,location:"/demo/usage.jsonl",...w.__test.policy};
+          }
+          if (command === "usage_history") return w.__test.usageHistory ?? [];
           if (command === "cli_usage") {
             return (
               w.__test.cliUsage?.[args.agent] ?? {
@@ -787,7 +795,7 @@ export async function mockDesktop(
                     label: "5h",
                     usedPercent: 42,
                     status: "allowed",
-                    resetsAt: "epoch:1770000000",
+                    resetsAt: new Date(Date.now() + 3600000).toISOString(),
                   },
                 ],
                 plan: "pro",

@@ -1,0 +1,129 @@
+import { expect, test } from "@playwright/test";
+import { mockDesktop } from "./mock";
+
+test("Usage separates account quotas and API estimates from project activity", async ({
+  page,
+}) => {
+  await mockDesktop(page);
+  await page.goto("/");
+  await page.evaluate(() => {
+    const updatedAt = Date.now();
+    (window as any).__test.cliUsage = {
+      codex: {
+        updatedAt,
+        windows: [
+          { label: "5h", usedPercent: 27 },
+          { label: "7d", usedPercent: 5 },
+        ],
+      },
+      agy: {
+        updatedAt,
+        windows: [],
+        note: "https://accounts.google.com/signin?private",
+      },
+      claude: { updatedAt, windows: [] },
+    };
+  });
+  await page.getByRole("button", { name: "Usage", exact: true }).click();
+  await expect(
+    page.getByRole("meter", { name: "Codex 5-hour limit remaining" }),
+  ).toHaveAttribute("aria-valuenow", "73");
+  await expect(page.getByText("95% left")).toBeVisible();
+  await expect(page.getByText(/Sign in to Antigravity/)).toBeVisible();
+  await expect(page.locator(".usage")).not.toContainText("accounts.google.com");
+  await expect(page.locator(".usage")).not.toContainText("budget");
+  await page.getByRole("button", { name: "Insights", exact: true }).click();
+  await expect(page.getByText(/Your activity chart/)).toBeVisible();
+  await page.evaluate(() => {
+    const row = {
+      agent: "claude",
+      session: "chat",
+      project: "/a",
+      model: "haiku",
+      ended: Date.now(),
+      ms: 30000,
+      input: 120,
+      cached: 80,
+      output: 30,
+      apiEstimate: null,
+    };
+    (window as any).__test.usageHistory = [
+      row,
+      row,
+      { ...row, session: "other", project: "/b", apiEstimate: 0.42 },
+      { ...row, ended: Date.now() - 15 * 86400000 },
+    ];
+  });
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  const totals = page.locator(".usage strong");
+  await expect(totals).toHaveText(["450", "3", "2", "1m 30s", "$0.42"]);
+  const help = page.getByRole("button", { name: "About Reported tokens" });
+  await help.hover();
+  await expect(page.getByRole("tooltip")).toContainText("small pieces of text");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+  await page.getByRole("button", { name: "About Models" }).focus();
+  await expect(page.getByRole("tooltip")).toContainText("AI engines");
+  await page.keyboard.press("Escape");
+  await expect(page.locator(".insight-item").first()).toContainText("67%");
+  await page.getByText(/Label sessions across dates/).click();
+  await page.locator(".usage-activity details select").selectOption("plan");
+  await page.getByRole("button", { name: "Plan", exact: true }).click();
+  await expect(totals).toHaveText(["300", "2", "1", "1m 0s"]);
+  await page.getByLabel("Usage project").selectOption("/a");
+  await expect(totals).toHaveText(["300", "2", "1", "1m 0s"]);
+  await expect(page.locator(".request-toggle")).not.toBeVisible();
+  await page.getByText("Technical details", { exact: true }).click();
+  await expect(page.locator(".usage table tbody tr")).toHaveCount(1);
+  await page.locator(".request-toggle").click();
+  await expect(page.locator(".request-record")).toHaveCount(2);
+  await expect(page.locator(".request-record").first()).toContainText(
+    "Cached input · 80 tokens",
+  );
+  await expect(page.locator(".request-record").first()).toContainText(
+    "plan (your label)",
+  );
+
+  await page.getByRole("button", { name: "Export CSV" }).click();
+  await page.getByRole("button", { name: "Save full CSV" }).click();
+  await expect(page.getByText("Exported 2 turns.")).toBeVisible();
+  const csv = await page.evaluate(
+    () =>
+      (window as any).__test.calls.find(
+        (c: any) => c.command === "export_usage",
+      ).args.csv,
+  );
+  expect(csv).toContain('"/a"');
+  expect(csv).not.toContain('"/b"');
+  await page.getByRole("button", { name: "30 days" }).click();
+  await expect(totals).toHaveText(["450", "3", "1", "1m 30s"]);
+  await expect(page.locator(".usage-bars div")).toHaveCount(30);
+  await page.getByRole("button", { name: "API costs", exact: true }).click();
+  await expect(totals).toHaveText(["150", "1", "1", "30s", "$0.42"]);
+  await page.getByLabel(/API budget/).fill("0.50");
+  await page.getByRole("button", { name: "Save budget" }).click();
+  await expect(page.getByText(/80% budget reached/)).toBeVisible();
+});
+
+test("History defaults on and lets users stop, limit and erase recording", async ({
+  page,
+}) => {
+  await mockDesktop(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Usage", exact: true }).click();
+  await page.getByText(/Local history on/).click();
+  const record = page.getByLabel("Record usage on this device");
+  await expect(record).toBeChecked();
+  await record.uncheck();
+  await expect(page.getByText(/Recording is off/)).toBeVisible();
+  await page.getByLabel("Keep history").selectOption("7");
+  await page.getByRole("button", { name: "Apply limit" }).click();
+  await expect(page.getByLabel("Keep history")).toHaveValue("7");
+  await page.getByRole("button", { name: "Delete history" }).click();
+  await page
+    .getByRole("alertdialog")
+    .getByRole("button", { name: "Delete history" })
+    .click();
+  await expect(page.getByText("Usage history deleted.")).toBeVisible();
+  await expect(record).not.toBeChecked();
+});

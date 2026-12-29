@@ -406,17 +406,17 @@ pub async fn cli_usage(binary: Option<PathBuf>) -> AgentUsage {
         }
         Some(out) => {
             let err = String::from_utf8_lossy(&out.stderr);
-            let msg = err
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .map(|l| one_line(l, 120))
-                .unwrap_or_else(|| "agy usage failed".into());
+            // Authentication failures may contain private sign-in URLs.
+            let msg = if err.contains("accounts.google.com") {
+                "Sign in to Antigravity, then refresh."
+            } else {
+                "Gemini limits are unavailable. Try refreshing later."
+            };
             AgentUsage {
                 agent: "agy".into(),
                 windows: Vec::new(),
                 plan: None,
-                note: Some(msg),
+                note: Some(msg.into()),
                 updated_at: now_ms(),
             }
         }
@@ -544,6 +544,7 @@ fn extract_usage(u: &Value) -> Option<CliOut> {
         .and_then(Value::as_u64);
     if prompt.is_some() || completion.is_some() {
         Some(CliOut::Usage {
+            cached: u["cached_input_tokens"].as_u64(),
             prompt,
             completion,
             cost_usd: None,

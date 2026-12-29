@@ -723,6 +723,10 @@ impl ClaudeMapper {
         match s(v, "type") {
             "system" => match s(v, "subtype") {
                 "init" => {
+                    out.push(CliOut::ClaudeInit {
+                        model: s(v, "model").to_owned(),
+                        api_key: s(v, "apiKeySource") == "ANTHROPIC_API_KEY",
+                    });
                     if !s(v, "session_id").is_empty() {
                         out.push(CliOut::Session(s(v, "session_id").to_owned()));
                     }
@@ -856,6 +860,7 @@ impl ClaudeMapper {
                             .max()
                     });
                 out.push(CliOut::Usage {
+                    cached: n("cache_read_input_tokens"),
                     prompt: prompt_size(usage).filter(|p| *p > 0),
                     completion: n("output_tokens").filter(|c| *c > 0),
                     cost_usd: v.get("total_cost_usd").and_then(Value::as_f64),
@@ -1192,6 +1197,21 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn only_explicit_api_key_turns_are_eligible_for_cost_estimates() {
+        for source in ["none", "", "ANTHROPIC_API_KEY"] {
+            let mut mapper = ClaudeMapper::new(Path::new("/work"));
+            let events = mapper.feed(&json!({
+                "type": "system", "subtype": "init", "apiKeySource": source,
+                "model": "haiku"
+            }));
+            assert!(events.contains(&CliOut::ClaudeInit {
+                model: "haiku".into(),
+                api_key: source == "ANTHROPIC_API_KEY",
+            }));
+        }
     }
 
     #[test]

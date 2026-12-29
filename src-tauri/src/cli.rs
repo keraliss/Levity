@@ -155,7 +155,12 @@ pub enum CliOut {
     },
     /// The CLI's own conversation id (Claude session id / Codex thread id).
     Session(String),
+    ClaudeInit {
+        model: String,
+        api_key: bool,
+    },
     Usage {
+        cached: Option<u64>,
         prompt: Option<u64>,
         completion: Option<u64>,
         cost_usd: Option<f64>,

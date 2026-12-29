@@ -1,0 +1,359 @@
+.modal.usage-modal {
+  width: min(920px, 95vw);
+  background: var(--island-bg-strong);
+  color: var(--text-primary);
+}
+.usage {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.usage-controls,
+.usage-line,
+.usage-axis {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.usage-controls {
+  margin: 16px 0;
+  flex-wrap: wrap;
+}
+.usage-controls select {
+  max-width: 45%;
+  margin-right: auto;
+  background: var(--island-surface);
+  color: inherit;
+  border: 1px solid var(--island-border);
+  padding: 6px;
+}
+.usage-controls button {
+  padding: 6px 9px;
+}
+.usage-controls button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.usage-grid {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.usage-grid > div {
+  background: var(--island-surface);
+  border-radius: 8px;
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+.usage strong {
+  display: block;
+  font-size: 20px;
+  color: var(--text-primary);
+  margin-top: 6px;
+}
+.usage h4 {
+  margin: 16px 0 8px;
+  color: var(--text-primary);
+}
+.usage-grid h4 {
+  margin-top: 0;
+}
+.usage-line {
+  margin-top: 6px;
+}
+.usage-grid:not(.plan-cards) .usage-line span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+.usage-bars {
+  height: 88px;
+  display: flex;
+  gap: 3px;
+  border-bottom: 1px solid var(--island-border-strong);
+}
+.usage-bars div {
+  position: relative;
+  justify-content: center;
+  flex: 1;
+  display: flex;
+  align-items: end;
+}
+.usage-bars div:hover {
+  background: var(--bg-hover);
+}
+.usage-bars span {
+  background: var(--accent);
+  width: 100%;
+  max-width: 52px;
+  border-radius: 3px 3px 0 0;
+}
+.usage-axis,
+.usage small {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin: 6px 0 16px;
+}
+.usage table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+.usage td,
+.usage th {
+  padding: 7px;
+  border-top: 1px solid var(--island-border);
+  overflow-wrap: anywhere;
+  max-width: 175px;
+}
+.usage-bars .usage-prior {
+  background: var(--text-muted);
+  opacity: 0.55;
+}
+.usage-controls input[type="number"] {
+  width: 80px;
+  border: 1px solid var(--island-border);
+  background: var(--island-surface);
+  color: inherit;
+  padding: 6px;
+  border-radius: 5px;
+}
+.usage progress {
+  width: 100%;
+  height: 6px;
+  accent-color: var(--accent);
+}
+.usage [role="alert"] {
+  color: var(--warn);
+}
+.usage-nav button:last-child {
+  margin-left: auto;
+}
+.usage-nav button:not(:last-child) {
+  font-weight: 600;
+  padding: 8px 16px;
+}
+.usage .plan-cards h4 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 15px;
+  margin: 0;
+}
+.plan-cards h4 i {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.plan-cards h4 small {
+  text-transform: capitalize;
+  margin: 0;
+  background: var(--bg-active);
+  padding: 3px 7px;
+  border-radius: 8px;
+  color: var(--text-secondary);
+}
+.plan-cards time {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--text-muted);
+  font-weight: 400;
+}
+.plan-cards.one-plan {
+  grid-template-columns: 1.3fr 1fr;
+  grid-template-rows: auto auto;
+}
+.one-plan > div:first-child {
+  grid-row: span 2;
+}
+.usage .plan-cards > div,
+.api-total {
+  padding: 16px;
+  background: var(--island-surface);
+  border-radius: 10px;
+  border: 1px solid var(--island-border);
+}
+.plan-cards p {
+  margin: 8px 0 0;
+  line-height: 1.5;
+}
+.plan-limit {
+  margin-top: 14px;
+}
+.plan-limit b,
+.api-total b {
+  font-size: 18px;
+  color: var(--text-primary);
+}
+.plan-track {
+  height: 9px;
+  margin: 5px 0;
+  background: var(--bg-active);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.plan-track > div {
+  height: 100%;
+  border-radius: inherit;
+}
+.usage summary {
+  cursor: pointer;
+  color: var(--text-secondary);
+  padding: 12px 0;
+}
+.usage summary:hover {
+  color: var(--text-primary);
+}
+.usage-activity {
+  border-top: 1px solid var(--island-border-strong);
+}
+.usage-activity > h4 {
+  font-size: 14px;
+}
+.usage-activity > p {
+  margin: 0;
+  line-height: 1.6;
+}
+.usage-controls select {
+  max-width: 30%;
+}
+.usage .chart-title {
+  margin: 18px 0 22px;
+}
+.usage-bars {
+  height: 104px;
+  margin-bottom: 26px;
+  background: repeating-linear-gradient(
+    to bottom,
+    var(--island-border) 0 1px,
+    transparent 1px 25%
+  );
+}
+.usage-bars small {
+  position: absolute;
+  top: 100%;
+  white-space: nowrap;
+}
+.usage-bars div:first-child small {
+  left: 0;
+}
+.usage-bars div:last-child small {
+  right: 0;
+}
+.usage-axis {
+  margin-bottom: 0;
+}
+.usage-bars b {
+  position: absolute;
+  font-size: 11px;
+  padding: 0 0 2px;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+.usage-controls button:disabled {
+  opacity: 0.5;
+}
+.usage-controls > b {
+  margin-right: auto;
+}
+.usage .view-insights {
+  padding: 10px 0;
+  color: var(--accent);
+}
+.insight-item .usage-line {
+  gap: 6px;
+}
+.insight-item span {
+  margin-right: auto;
+}
+.usage .insight-item small {
+  margin: 0;
+  min-width: 32px;
+  text-align: right;
+}
+.insight-item .plan-track {
+  height: 5px;
+  margin: 5px 0 12px;
+}
+.insight-item .plan-track > div {
+  background: var(--accent);
+}
+.insight-ranks > div {
+  max-height: 228px;
+  overflow: auto;
+}
+.usage-activity details label {
+  margin-bottom: 8px;
+}
+.usage-activity details select {
+  color: var(--text-primary);
+  background: var(--island-surface);
+}
+.usage button.usage-help {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  width: 21px;
+  height: 21px;
+  padding: 0;
+  color: var(--text-muted);
+  cursor: help;
+}
+.usage button.usage-help:is(:hover, :focus-visible) {
+  color: var(--accent);
+}
+.usage-tip {
+  position: fixed;
+  z-index: 10000;
+  pointer-events: none;
+  max-width: min(440px, calc(100vw - 24px));
+  background: var(--island-bg-strong);
+  color: var(--text-primary);
+  box-shadow: var(--island-shadow);
+  border: 1px solid var(--island-border-strong);
+  border-radius: 7px;
+  padding: 8px 11px;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+}
+.usage .request-toggle {
+  text-align: left;
+  color: var(--accent);
+  padding: 3px;
+}
+.request-details {
+  max-height: 300px;
+  overflow: auto;
+  padding: 0 12px;
+  background: var(--island-surface);
+}
+.request-record {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px 16px;
+  border-top: 1px solid var(--island-border);
+  padding: 10px 0;
+}
+.usage .usage-privacy > summary {
+  padding: 4px 0 10px;
+  color: var(--text-secondary);
+}
+.usage-privacy,
+.usage-export {
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.usage-privacy select {
+  max-width: none;
+}
+.usage-export button {
+  padding: 6px 10px;
+  background: var(--island-surface);
+  margin-right: 6px;
+}

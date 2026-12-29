@@ -360,6 +360,14 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_file(path, bytes, true)
+}
+
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_file(path, bytes, false)
+}
+
+fn write_file(path: &Path, bytes: &[u8], preserve: bool) -> Result<(), String> {
     use std::io::Write as _;
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
@@ -385,7 +393,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.to_string());
     }
-    if let Some(mode) = existing_mode
+    if preserve
+        && let Some(mode) = existing_mode
         && let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(mode))
     {
         drop(file);
@@ -597,6 +606,10 @@ pub fn with_network_hint(agent: Agent, error: String) -> String {
 /// Per-turn mutable state shared between the running loop and cleanup after cancel/error.
 #[derive(Default)]
 struct TurnProgress {
+    cached: Option<u64>,
+    api_key: bool,
+    plan_window: bool,
+    model: String,
     open_assistant: Option<String>,
     partial: String,
     prompt_tokens: Option<u64>,
@@ -1040,7 +1053,13 @@ impl Turn {
                     Agent::Local => {}
                 }
             }
+            CliOut::ClaudeInit { model, api_key } => {
+                let mut progress = lock(&self.progress);
+                progress.model = model;
+                progress.api_key = api_key;
+            }
             CliOut::Usage {
+                cached,
                 prompt,
                 completion,
                 cost_usd,
@@ -1048,6 +1067,7 @@ impl Turn {
                 context_limit,
             } => {
                 let mut progress = lock(&self.progress);
+                add(&mut progress.cached, cached);
                 add(&mut progress.prompt_tokens, prompt);
                 add(&mut progress.completion_tokens, completion);
                 if let Some(cost) = cost_usd {
@@ -1061,6 +1081,9 @@ impl Turn {
                 }
             }
             CliOut::RateLimit(window) => {
+                if agent == Agent::Claude && matches!(window.label.as_str(), "5h" | "7d") {
+                    lock(&self.progress).plan_window = true;
+                }
                 let agent_key = match self.data().config.agent {
                     Agent::Claude => "claude",
                     Agent::Codex => "codex",
@@ -1127,6 +1150,9 @@ pub struct ChatManager {
 
 impl ChatManager {
     pub fn new(app_data_dir: &Path) -> Self {
+        if let Err(e) = crate::usage::maintain(&app_data_dir.join("conversations")) {
+            eprintln!("levity: usage privacy settings: {e}");
+        }
         let settings_path = app_data_dir.join("settings.json");
         let settings = Settings::load(&settings_path);
         let runtime = LlamaRuntime::default();
@@ -1272,8 +1298,8 @@ impl ChatManager {
     }
 
     pub fn set_settings(&self, settings: Settings) -> Result<(), String> {
-        let settings = settings.normalized();
-        settings.save(&self.settings_path)?;
+        let mut settings = settings.normalized();
+        crate::credentials::save(&self.settings_path, &self.settings(), &mut settings)?;
         self.runtime
             .set_idle(RuntimeConfig::from_settings(&settings).idle);
         *lock(&self.settings) = settings;
@@ -1305,6 +1331,10 @@ impl ChatManager {
             .get(id)
             .cloned()
             .ok_or_else(|| "Chat session is not open".into())
+    }
+
+    pub fn usage_history(&self) -> Result<Vec<crate::usage::Record>, String> {
+        crate::usage::history(&self.dir).map_err(|e| e.to_string())
     }
 
     fn path(&self, id: &str) -> PathBuf {
@@ -1828,7 +1858,45 @@ fn finish_turn(turn: &Turn, outcome: Result<(), Option<String>>, started: Instan
             SessionState::Error
         }
     };
+    let record = {
+        let data = turn.data();
+        crate::usage::Record {
+            session: data.id.clone(),
+            project: turn
+                .has_folder
+                .then(|| turn.cwd.to_string_lossy().into_owned()),
+            agent,
+            model: if progress.model.is_empty() {
+                data.config.model.clone()
+            } else {
+                progress.model
+            },
+            ended: now_ms(),
+            ms: started.elapsed().as_millis() as u64,
+            input: progress.prompt_tokens,
+            cached: progress.cached,
+            output: progress.completion_tokens,
+            billing: if progress.api_key {
+                crate::usage::Billing::Api
+            } else if progress.plan_window {
+                crate::usage::Billing::Plan
+            } else {
+                crate::usage::Billing::Unknown
+            },
+            // Claude reports a dollar equivalent even for subscription turns.
+            api_estimate: if progress.api_key {
+                progress.cost_usd
+            } else {
+                None
+            },
+        }
+    };
     save(turn, path);
+    if let Some(dir) = path.parent()
+        && let Err(e) = crate::usage::append(dir, &record)
+    {
+        turn.notice(Level::Error, format!("Could not save usage: {e}"));
+    }
     *lock(&turn.session.turn) = None;
     let context_limit = progress.context_limit.or_else(|| {
         progress.context_tokens?;
@@ -1855,7 +1923,7 @@ fn finish_turn(turn: &Turn, outcome: Result<(), Option<String>>, started: Instan
     turn.emit(ChatEvent::TurnEnd {
         prompt_tokens: progress.prompt_tokens,
         completion_tokens: progress.completion_tokens,
-        ms: started.elapsed().as_millis() as u64,
+        ms: record.ms,
         cost_usd: progress.cost_usd,
         context_tokens: progress.context_tokens,
         context_limit,
@@ -3711,6 +3779,7 @@ pub(crate) mod tests {
             name: "Fake".into(),
             kind: ProviderKind::Openai,
             base_url,
+            key_ref: None,
             api_key: None,
         });
         manager.set_settings(settings).unwrap();
@@ -4433,6 +4502,11 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
         );
         let json = serde_json::to_value(&events[6]).unwrap();
         assert_eq!(json["costUsd"], 0.01);
+        let rows = ChatManager::new(data.path()).usage_history().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].session, id);
+        assert_eq!(rows[0].cached, Some(10));
+        assert_eq!(rows[0].api_estimate, None);
         assert_eq!(
             lock(&manager.session(&id).unwrap().data)
                 .claude_session
@@ -5975,6 +6049,7 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
             name: "Fake Ollama".into(),
             kind: ProviderKind::Ollama,
             base_url: base.trim_end_matches("/v1").to_owned(),
+            key_ref: None,
             api_key: None,
         });
         manager.set_settings(settings).unwrap();

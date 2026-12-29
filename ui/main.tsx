@@ -53,6 +53,8 @@ import { Terminal, type SessionStatus } from "./Terminal";
 import { useConfirmation } from "./useConfirmation";
 import { ChatPanel, type ChatHandle } from "./chat/ChatPanel";
 import { HistoryModal } from "./chat/HistoryModal";
+import { useUsage } from "./useUsage";
+import { Usage } from "./Usage";
 import { ModelSettings } from "./ModelSettings";
 import { UpdateDialog, UpdateSettings, useUpdates } from "./Updates";
 import { hasModifier, isMac, shortcut } from "./keys";
@@ -615,7 +617,14 @@ function App() {
   const [newRepoGit, setNewRepoGit] = useState(true);
   const [newRepoReadme, setNewRepoReadme] = useState(true);
   const [creatingRepo, setCreatingRepo] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"layout" | "models">("layout");
+  const [settingsTab, setSettingsTab] = useState<"layout" | "models" | "usage">(
+    "layout",
+  );
+  const openUsage = useCallback(() => {
+    setSettingsTab("usage");
+    setSettings(true);
+  }, []);
+  const usage = useUsage(settings && settingsTab === "usage", openUsage);
   const [history, setHistory] = useState(false);
   const [chatStates, setChatStates] = useState<Record<number, ChatState>>({});
   const chatHandles = useRef(new Map<number, ChatHandle>());
@@ -3251,9 +3260,13 @@ function App() {
           >
             {focusMode ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
           </button>
+          <button onClick={openUsage}>Usage</button>
           <button
             title="Layout settings"
-            onClick={() => setSettings((s) => !s)}
+            onClick={() => {
+              setSettingsTab("layout");
+              setSettings((s) => !s);
+            }}
           >
             <Settings2 size={16} />
           </button>
@@ -4429,37 +4442,50 @@ function App() {
       {settings && (
         <div className="modal-backdrop" onClick={() => setSettings(false)}>
           <section
-            className={`modal ${settingsTab === "models" ? "modal-wide" : ""}`}
+            className={`modal ${settingsTab === "usage" ? "modal-wide usage-modal" : settingsTab === "models" ? "modal-wide" : ""}`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="modal-title">
-              Make room for your workflow
+              {settingsTab === "usage"
+                ? "AI usage"
+                : "Make room for your workflow"}
               <button
-                title="Close layout settings"
+                title={
+                  settingsTab === "usage"
+                    ? "Close usage"
+                    : "Close layout settings"
+                }
                 onClick={() => setSettings(false)}
               >
                 <X size={16} />
               </button>
             </div>
-            <div className="modal-tabs" role="tablist">
-              <button
-                role="tab"
-                aria-selected={settingsTab === "layout"}
-                className={settingsTab === "layout" ? "on" : ""}
-                onClick={() => setSettingsTab("layout")}
-              >
-                Layout
-              </button>
-              <button
-                role="tab"
-                aria-selected={settingsTab === "models"}
-                className={settingsTab === "models" ? "on" : ""}
-                onClick={() => setSettingsTab("models")}
-              >
-                Models &amp; agents
-              </button>
-            </div>
-            {settingsTab === "models" ? (
+            {settingsTab !== "usage" && (
+              <div className="modal-tabs" role="tablist">
+                <button
+                  role="tab"
+                  aria-selected={settingsTab === "layout"}
+                  className={settingsTab === "layout" ? "on" : ""}
+                  onClick={() => setSettingsTab("layout")}
+                >
+                  Layout
+                </button>
+                <button
+                  role="tab"
+                  aria-selected={settingsTab === "models"}
+                  className={settingsTab === "models" ? "on" : ""}
+                  onClick={() => setSettingsTab("models")}
+                >
+                  Models &amp; agents
+                </button>
+                <button role="tab" aria-selected={false} onClick={openUsage}>
+                  Usage
+                </button>
+              </div>
+            )}
+            {settingsTab === "usage" ? (
+              <Usage {...usage} />
+            ) : settingsTab === "models" ? (
               <ModelSettings onError={report} />
             ) : (
               <>

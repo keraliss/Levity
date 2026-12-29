@@ -128,11 +128,39 @@ fn error_message(v: &Value) -> Option<String> {
     }
 }
 
-fn authorized(provider: &Provider, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-    match provider.api_key() {
-        Some(key) => request.bearer_auth(key),
+fn secure_key_destination(base: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base) else {
+        return false;
+    };
+    url.scheme() == "https"
+        || (url.scheme() == "http"
+            && url.host_str().is_some_and(|host| {
+                host == "localhost"
+                    || host
+                        .trim_matches(['[', ']'])
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|ip| ip.is_loopback())
+            }))
+}
+
+#[test]
+fn remote_keys_require_https() {
+    assert!(secure_key_destination("https://example.org/v1"));
+    assert!(secure_key_destination("http://127.0.0.1:11434"));
+    assert!(secure_key_destination("http://[::1]:11434"));
+    assert!(!secure_key_destination("http://localhost.example.org"));
+    assert!(!secure_key_destination("http://example.org/v1"));
+}
+
+async fn authorized(
+    provider: &Provider,
+    request: reqwest::RequestBuilder,
+) -> Result<reqwest::RequestBuilder, String> {
+    Ok(match crate::credentials::lookup(provider).await? {
+        Some(key) if secure_key_destination(provider.base()) => request.bearer_auth(key),
+        Some(_) => return Err("Use HTTPS to send a provider key outside this device.".into()),
         None => request,
-    }
+    })
 }
 
 pub async fn list_models(
@@ -144,6 +172,7 @@ pub async fn list_models(
         ProviderKind::Openai | ProviderKind::Managed => format!("{}/models", provider.base()),
     };
     let response = authorized(provider, client.get(url))
+        .await?
         .timeout(std::time::Duration::from_secs(15))
         .send()
         .await
@@ -573,7 +602,10 @@ async fn stream_chat_with(
         idle.between
     };
     let first_deadline = Instant::now() + idle.first_token;
-    let send = authorized(provider, client.post(url)).json(&body).send();
+    let send = authorized(provider, client.post(url))
+        .await?
+        .json(&body)
+        .send();
     let response = timeout_at(first_deadline, send)
         .await
         .map_err(|_| silent(idle.first_token))?

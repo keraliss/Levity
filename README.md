@@ -107,7 +107,10 @@ Projects open with the tabs and conversations you left. You get a notification w
 
 - Levity has no account, no telemetry and no online service of its own.
 - What you write goes to the agent you picked, through its own CLI, or to the model server you set up.
-- Conversations and settings are files on your computer. That includes the API key of a provider you add yourself, which is stored as plain text.
+- Conversations and settings stay on your computer. Authenticated remote providers require HTTPS. Custom provider keys use macOS Keychain or Linux Secret Service (install `libsecret-tools` and unlock your keyring). Levity migrates existing keys on launch after verifying the keyring copy. If migration fails, the original file remains. Check **Models & agents** for a warning and retry. Older backups and exports may still contain sensitive data.
+- Usage history is local and on by default. It records project paths, session identifiers, agents, models, timing, billing type, token counts and available cost estimates. It excludes messages and keys. Provider quota checks can contact the provider through its CLI. If Codex cannot return limits, Levity looks for quota information in recent local Codex logs.
+- **Usage → Privacy & data** lets you stop recording, delete all usage records, view the file location or choose 7, 30 or 90 days instead of keeping history indefinitely. Expiry runs on launch and when history is accessed. Chats and exports are separate. Short retention can reduce monthly budget totals.
+- Usage preferences, alert state and manual labels are stored locally in the app. Private CSV uses numbered project and session aliases. Full CSV includes project paths and session IDs. Both contain usage metadata, so check the destination before saving.
 
 ## Local agent and chat
 

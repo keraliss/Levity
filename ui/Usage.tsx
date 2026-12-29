@@ -1,0 +1,798 @@
+import { UsageHelp } from "./UsageHelp";
+import { UsagePrivacy } from "./UsagePrivacy";
+import { labelKey } from "./useUsage";
+import { Fragment, useState, useEffect } from "react";
+import type { useUsage } from "./useUsage";
+import { isMac } from "./keys";
+import { formatResetTime } from "./chat/ComposerMenu";
+import { call } from "./ipc";
+import "./usage.css";
+
+import {
+  agents,
+  providers,
+  type Turn,
+  projectName,
+  folderName,
+  agentName,
+  modelName,
+  count,
+  tokens,
+  ranges,
+  sum,
+  duration,
+  dollars,
+  group,
+  chart,
+  usageCsv,
+  change,
+  currentWindows,
+  billingOf,
+  classify,
+  displayValue,
+  metrics,
+  ranking,
+  type Billing,
+  type Metric,
+} from "./usageMetrics";
+type UsageData = ReturnType<typeof useUsage>;
+
+function Plans({ quota, limits, save }: UsageData) {
+  const cards = providers
+    .map((agent) => ({
+      agent,
+      q: quota[agent],
+      windows: currentWindows(quota[agent]),
+    }))
+    .sort((a, b) => Number(!!b.windows.length) - Number(!!a.windows.length));
+  return (
+    <>
+      <h4>
+        Plan limits across all projects <UsageHelp topic="Plan limits" />
+      </h4>
+      <div
+        className={
+          "usage-grid plan-cards" +
+          (cards.filter((c) => c.windows.length).length === 1
+            ? " one-plan"
+            : "")
+        }
+      >
+        {cards.map(({ agent, q, windows }) => (
+          <div key={agent}>
+            <h4>
+              <i style={{ background: "var(--dot-" + agent + ")" }} />
+              {agents[agent]} {q?.plan && <small>{q.plan}</small>}
+              {q && windows.length > 0 && (
+                <time title={new Date(q.updatedAt).toLocaleString()}>
+                  As of{" "}
+                  {new Date(q.updatedAt).toLocaleTimeString(undefined, {
+                    hour: "numeric",
+                    minute: "2-digit",
+                  })}
+                </time>
+              )}
+            </h4>
+            {windows.length ? (
+              windows.map((w, i) => {
+                const left = Math.max(0, Math.min(100, 100 - w.usedPercent));
+                const label = w.label
+                  .replace(/^5h\b/, "5-hour limit")
+                  .replace(/^7d\b/, "Weekly limit");
+                return (
+                  <div className="plan-limit" key={i}>
+                    <div className="usage-line">
+                      <span>{label}</span>
+                      <b>{+left.toFixed(1)}% left</b>
+                    </div>
+                    <div
+                      className="plan-track"
+                      role="meter"
+                      aria-label={agents[agent] + " " + label + " remaining"}
+                      aria-valuenow={left}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div
+                        style={{
+                          width: left + "%",
+                          background:
+                            left <= 10
+                              ? "var(--err)"
+                              : left <= 25
+                                ? "var(--warn)"
+                                : "var(--ok)",
+                        }}
+                      />
+                    </div>
+                    {w.resetsAt && (
+                      <small>Resets {formatResetTime(w.resetsAt)}</small>
+                    )}
+                  </div>
+                );
+              })
+            ) : (
+              <p>
+                {q === undefined
+                  ? "Checking plan…"
+                  : agent === "claude"
+                    ? "Send a message to Claude to check your limits."
+                    : agent === "agy" &&
+                        /accounts\.google\.com|sign in/i.test(q?.note ?? "")
+                      ? "Sign in to Antigravity, then refresh."
+                      : agent === "agy" && q?.note === "agy CLI not found"
+                        ? "Install Antigravity to check Gemini limits."
+                        : "Limits unavailable. Try refreshing later."}
+              </p>
+            )}
+          </div>
+        ))}
+      </div>
+      <details className="plan-options">
+        <summary>Low quota alerts{isMac ? " & menu bar" : ""}</summary>
+        <form
+          className="usage-controls"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const data = new FormData(e.currentTarget);
+            save({
+              ...limits,
+              quota: Number(data.get("quota")),
+              menu: data.has("menu"),
+            });
+            e.currentTarget.closest("details")?.removeAttribute("open");
+          }}
+        >
+          <label>
+            Notify me when{" "}
+            <input
+              type="number"
+              name="quota"
+              min="0"
+              max="100"
+              placeholder="Off"
+              defaultValue={limits.quota || ""}
+            />{" "}
+            % remains
+          </label>
+          {isMac && (
+            <label>
+              <input type="checkbox" name="menu" defaultChecked={limits.menu} />{" "}
+              Show lowest remaining quota in menu bar
+            </label>
+          )}
+          <button>Save alerts</button>
+        </form>
+      </details>
+    </>
+  );
+}
+
+function ApiCosts({ status, limits, save, rows, error, loaded }: UsageData) {
+  const month = new Date();
+  month.setDate(1);
+  month.setHours(0, 0, 0, 0);
+  const billed = rows.filter(
+    (t) => t.apiEstimate != null && t.ended >= +month && t.ended <= Date.now(),
+  );
+  return (
+    <>
+      <h4>
+        Estimated API costs this month · all projects{" "}
+        <UsageHelp topic="API costs" />
+      </h4>
+      {!loaded || error ? null : (
+        <div className="api-total">
+          <b>{billed.length ? dollars(billed) : "No API costs reported"}</b>
+          {status.ratio != null && (
+            <>
+              <span> of ${limits.budget.toFixed(2)} budget</span>
+              <progress
+                aria-label="Monthly API budget used"
+                max={1}
+                value={status.ratio}
+              />
+            </>
+          )}
+          <p>
+            Only Claude sessions with an explicit API key and a reported
+            estimate count here. Subscription usage is excluded.
+          </p>
+          {group(billed, projectName).map(([name, list]) => (
+            <div key={name} className="usage-line">
+              <span>{folderName(name)}</span>
+              {dollars(list)}
+            </div>
+          ))}
+        </div>
+      )}
+      <form
+        className="usage-controls"
+        onSubmit={(e) => {
+          e.preventDefault();
+          save({
+            ...limits,
+            budget: Number(new FormData(e.currentTarget).get("budget")),
+          });
+        }}
+      >
+        <label>
+          Monthly API budget ($){" "}
+          <input
+            type="number"
+            name="budget"
+            min="0"
+            step="0.01"
+            placeholder="Off"
+            defaultValue={limits.budget || ""}
+          />
+        </label>
+        <span>Alerts at 80% and 100% · Leave blank to turn off</span>
+        <button>Save budget</button>
+      </form>
+    </>
+  );
+}
+
+function SessionLabels({
+  rows,
+  labels,
+  update,
+}: {
+  rows: Turn[];
+  labels: Record<string, Billing>;
+  update: (labels: Record<string, Billing>) => void;
+}) {
+  const groups = group(
+    rows.filter((t) => billingOf(t) === "unknown"),
+    (t) => t.session,
+  );
+  if (!groups.length) return null;
+  return (
+    <details>
+      <summary>
+        Label sessions across dates ·{" "}
+        {groups.filter(([id]) => !labels[id]).length} unknown
+      </summary>
+      <p>
+        Labels apply to unidentified requests in the same session, including
+        future requests. They never add costs.
+      </p>
+      {groups.map(([id, list]) => (
+        <label className="usage-line" key={id}>
+          <span>
+            {agentName(list[0])} · {folderName(projectName(list[0]))} ·{" "}
+            {new Date(list[0].ended).toLocaleString()}
+          </span>
+          <select
+            value={labels[id] ?? "unknown"}
+            onChange={(e) => {
+              const next = { ...labels };
+              if (e.target.value === "unknown") delete next[id];
+              else next[id] = e.target.value as Billing;
+              localStorage.setItem(labelKey, JSON.stringify(next));
+              update(next);
+            }}
+          >
+            <option value="unknown">Unknown</option>
+            <option value="plan">Plan</option>
+            <option value="api">API</option>
+          </select>
+        </label>
+      ))}
+    </details>
+  );
+}
+function Rankings({ rows, metric }: { rows: Turn[]; metric: Metric }) {
+  return (
+    <div className="usage-grid insight-ranks">
+      {(
+        [
+          ["Projects", projectName],
+          ["Agents", agentName],
+          ["Models", modelName],
+        ] as const
+      ).map(([title, key]) => {
+        const ranked = ranking(rows, key, metric);
+        const names = ranked.map((r) => r.name.split(/[\\/]/).pop());
+        return (
+          <div key={title}>
+            <h4>
+              {title} <UsageHelp topic={title} />
+            </h4>
+            {ranked.map(({ name, value, share }, i) => {
+              const short = names[i];
+              return (
+                <div key={name} className="insight-item">
+                  <div className="usage-line">
+                    <span
+                      title={title === "Projects" ? folderName(name) : name}
+                    >
+                      {title === "Projects" &&
+                      short &&
+                      names.indexOf(short) === names.lastIndexOf(short)
+                        ? short
+                        : title === "Projects"
+                          ? folderName(name) + " · " + (i + 1)
+                          : name}
+                    </span>
+                    <b>{displayValue(value, metric)}</b>
+                    {share != null && (
+                      <small>
+                        {share > 0 && share < 1 ? "<1" : Math.round(share)}%
+                      </small>
+                    )}
+                  </div>
+                  <div className="plan-track">
+                    <div style={{ width: (share ?? 0) + "%" }} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+export function Usage(data: UsageData) {
+  const { rows, warning, refresh, status } = data;
+  const [view, setView] = useState<"Plans" | "Insights" | "API costs">("Plans");
+  const api = view === "API costs";
+  const [labels, setLabels] = useState<Record<string, Billing>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(labelKey) ?? "{}") ?? {};
+    } catch {
+      return {};
+    }
+  });
+  useEffect(() => {
+    if (!data.loaded || data.error) return;
+    const ids = new Set(rows.map((t) => t.session));
+    const kept = Object.entries(labels).filter(([id]) => ids.has(id));
+    if (kept.length === Object.keys(labels).length) return;
+    const next = Object.fromEntries(kept);
+    if (kept.length) localStorage.setItem(labelKey, JSON.stringify(next));
+    else localStorage.removeItem(labelKey);
+    setLabels(next);
+  }, [data.loaded, data.error, rows, labels]);
+  const classified = classify(rows, labels);
+  return (
+    <div className="usage">
+      <div className="usage-controls usage-nav">
+        {(["Plans", "Insights", "API costs"] as const).map((tab) => (
+          <button
+            key={tab}
+            aria-pressed={tab === view}
+            onClick={() => setView(tab)}
+          >
+            {tab}
+          </button>
+        ))}
+        <button onClick={() => refresh({ manual: true })}>Refresh</button>
+      </div>
+      <UsagePrivacy {...data} />
+      {api ? (
+        <ApiCosts {...data} />
+      ) : view === "Plans" ? (
+        <>
+          <Plans {...data} />
+          <button className="view-insights" onClick={() => setView("Insights")}>
+            See usage by project, agent and model →
+          </button>
+        </>
+      ) : null}
+      {Object.entries(status.alerts)
+        .filter(
+          ([key]) => view !== "Insights" && key.startsWith("budget|") === api,
+        )
+        .map(([key, text]) => (
+          <p role="alert" key={key}>
+            {text}
+          </p>
+        ))}
+      {warning && <p role="alert">{warning}</p>}
+      {view !== "Plans" && (
+        <Activity
+          key={view}
+          data={data}
+          api={api}
+          rows={
+            api ? classified.filter((t) => billingOf(t) === "api") : classified
+          }
+          labels={labels}
+          update={setLabels}
+        />
+      )}
+    </div>
+  );
+}
+
+function RequestDetails({ rows }: { rows: Turn[] }) {
+  return (
+    <div className="request-details">
+      <p>
+        Session ID <code>{rows[0].session}</code>
+      </p>
+      {rows.map((t, i) => (
+        <div className="request-record" key={i}>
+          <b>{new Date(t.ended).toISOString()}</b>
+          <span>
+            {agentName(t)} · {t.model || "Default model"} · {count(t.ms)} ms
+          </span>
+          <span>Project · {projectName(t)}</span>
+          <span>
+            Billing · {billingOf(t)}
+            {t.labeled ? " (your label)" : ""}
+          </span>
+          <span>Input · {count(t.input)} tokens</span>
+          <span>Cached input · {count(t.cached)} tokens</span>
+          <span>Output · {count(t.output)} tokens</span>
+          <span>
+            API estimate · {t.apiEstimate == null ? "—" : "$" + t.apiEstimate}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function Activity({
+  data: { error, loaded, rows: original },
+  labels,
+  update,
+  api,
+  rows,
+}: {
+  data: UsageData;
+  labels: Record<string, Billing>;
+  update: (labels: Record<string, Billing>) => void;
+  api: boolean;
+  rows: Turn[];
+}) {
+  const [exporting, setExporting] = useState(false);
+  const [expanded, expand] = useState<string | null>(null);
+  const [result, message] = useState("");
+  const [project, setProject] = useState("");
+  const [range, setRange] = useState<(typeof ranges)[number]>("7 days");
+  const [source, setSource] = useState<"all" | Billing>(api ? "api" : "all");
+  const [choice, choose] = useState<Metric | null>(null);
+  const selected = rows.filter(
+    (t) =>
+      (source === "all" || billingOf(t) === source) &&
+      (!project || projectName(t) === project),
+  );
+  const now = new Date();
+  const initial = chart(selected, range, now);
+  const { filtered, previous, before, until } = initial;
+  const costs = sum(filtered, "apiEstimate") != null;
+  const reported = tokens(filtered);
+  const metric: Metric =
+    choice &&
+    (choice !== "API cost" || costs) &&
+    (choice !== "Tokens" || reported)
+      ? choice
+      : api && costs
+        ? "API cost"
+        : reported
+          ? "Tokens"
+          : "Requests";
+  const measure = metrics[metric];
+  const bars =
+    metric === "Tokens"
+      ? initial.bars
+      : chart(selected, range, now, metric).bars;
+  const peak = Math.max(0, ...bars.map((b) => b.value ?? 0));
+  const scale = Math.max(peak, ...bars.map((b) => b.prior ?? 0)) || 1;
+  const sessions = group(filtered, (t) => t.session);
+  async function exportRows(full: boolean) {
+    setExporting(false);
+    message("");
+    try {
+      if (
+        await call<boolean>("export_usage", { csv: usageCsv(filtered, full) })
+      )
+        message("Exported " + filtered.length + " turns.");
+    } catch (e) {
+      message("Export failed. " + String(e));
+    }
+  }
+  return (
+    <section className="usage-activity">
+      {api ? (
+        <h4>API session history</h4>
+      ) : (
+        <div className="usage-controls">
+          <b>
+            Usage by billing type <UsageHelp topic="Billing type" />
+          </b>
+          {(["all", "plan", "api", "unknown"] as const).map((key, i) => (
+            <button
+              key={key}
+              aria-pressed={key === source}
+              onClick={() => {
+                setSource(key);
+                choose(null);
+                message("");
+              }}
+            >
+              {["All usage", "Plan", "API", "Unknown"][i]}
+            </button>
+          ))}
+        </div>
+      )}
+      {rows.length > 0 && (
+        <div className="usage-controls">
+          <select
+            aria-label="Usage project"
+            value={project}
+            onChange={(e) => setProject(e.target.value)}
+          >
+            <option value="">All projects</option>
+            {group(rows, projectName).map(([p]) => (
+              <option key={p} value={p}>
+                {folderName(p)}
+              </option>
+            ))}
+          </select>
+          {ranges.map((r) => (
+            <button
+              key={r}
+              aria-pressed={range === r}
+              onClick={() => setRange(r)}
+            >
+              {r}
+            </button>
+          ))}
+
+          <button
+            disabled={!!error || !filtered.length}
+            aria-expanded={exporting}
+            onClick={() => setExporting(!exporting)}
+          >
+            Export CSV
+          </button>
+        </div>
+      )}
+      {exporting && filtered.length > 0 && !error && (
+        <div className="usage-export">
+          <p>
+            CSV includes usage, models, timestamps and billing. Private CSV
+            replaces project paths and session IDs with numbers. Full CSV
+            includes both identifiers.
+          </p>
+          <button onClick={() => exportRows(false)}>Save private CSV</button>
+          <button onClick={() => exportRows(true)}>Save full CSV</button>
+          <button onClick={() => setExporting(false)}>Cancel</button>
+        </div>
+      )}
+      {!api && loaded && !error && (
+        <SessionLabels
+          rows={original.filter((t) => !project || projectName(t) === project)}
+          labels={labels}
+          update={update}
+        />
+      )}
+      {result && <p role="status">{result}</p>}
+      {error ? (
+        <p role="alert">Could not read usage history. {error}</p>
+      ) : !loaded ? (
+        <p>Loading history…</p>
+      ) : !filtered.length ? (
+        <p>
+          {rows.length
+            ? "No matching usage. Try another filter or label an unknown session."
+            : api
+              ? "API sessions will appear here. You can label unknown sessions in Insights."
+              : "Send a message to an agent in Levity. Your activity chart will appear after it replies."}
+        </p>
+      ) : (
+        <>
+          <h4>
+            Activity <UsageHelp topic="Activity" />
+          </h4>
+          <div className="usage-grid">
+            {Object.entries({
+              "Reported tokens": count(reported),
+              Requests: filtered.length,
+              Sessions: sessions.length,
+              "Time on requests": duration(filtered),
+              ...(source === "api" || costs
+                ? { "API estimate": dollars(filtered) }
+                : {}),
+            }).map(([label, value]) => (
+              <div key={label}>
+                {label} <UsageHelp topic={label} />
+                <strong>{value}</strong>
+              </div>
+            ))}
+          </div>
+          {!reported && (
+            <p>
+              No tokens reported for this selection. Request counts and time are
+              still available.
+            </p>
+          )}
+          <div className="usage-controls">
+            <b>
+              Usage breakdown <UsageHelp topic="Usage breakdown" />
+            </b>
+            {(Object.keys(metrics) as Metric[])
+              .filter((k) => k !== "API cost" || costs)
+              .map((k) => (
+                <button
+                  key={k}
+                  disabled={k === "Tokens" && !reported}
+                  aria-pressed={metric === k}
+                  onClick={() => choose(k)}
+                >
+                  {k}
+                </button>
+              ))}
+          </div>
+          <Rankings rows={filtered} metric={metric} />
+          {(metric === "Tokens" || metric === "API cost") && (
+            <small>
+              Shares use reported{" "}
+              {metric === "Tokens" ? "tokens" : "API estimates"} only. A dash
+              means unavailable.
+            </small>
+          )}
+          <div className="usage-line chart-title">
+            <b>
+              {metric}{" "}
+              {range === "Today"
+                ? "by hour"
+                : range === "All"
+                  ? "by month"
+                  : "by day"}{" "}
+              <UsageHelp topic="Usage over time" />
+            </b>
+            {previous.length > 0 && (
+              <span
+                title={
+                  before.toLocaleDateString() + " – " + until.toLocaleString()
+                }
+              >
+                {change(measure(filtered), measure(previous))} vs. previous
+                period ({displayValue(measure(previous), metric)})
+              </span>
+            )}
+          </div>
+          <div
+            className="usage-bars"
+            role="group"
+            aria-label={metric + " over time"}
+          >
+            {bars.map(({ label, value, empty, prior }, index) => (
+              <div
+                key={label}
+                title={
+                  label +
+                  " · " +
+                  (empty
+                    ? "No turns"
+                    : displayValue(value, metric) + " " + metric) +
+                  (previous.length
+                    ? " · previous " + displayValue(prior, metric)
+                    : "")
+                }
+              >
+                {bars.length <= 7 && value != null && (
+                  <b
+                    style={{
+                      bottom: (Math.max(value, prior ?? 0) / scale) * 100 + "%",
+                    }}
+                  >
+                    {metric === "API cost" || metric === "Time"
+                      ? displayValue(value, metric)
+                      : value.toLocaleString(undefined, {
+                          notation: "compact",
+                          maximumFractionDigits: 1,
+                        })}
+                  </b>
+                )}
+                {(bars.length <= 7 ||
+                  index % Math.ceil(bars.length / 6) === 0) && (
+                  <small>{label}</small>
+                )}
+                {previous.length > 0 && (
+                  <span
+                    className="usage-prior"
+                    style={{ height: ((prior ?? 0) / scale) * 100 + "%" }}
+                  />
+                )}
+                <span
+                  style={{
+                    height: ((value ?? 0) / scale) * 100 + "%",
+                  }}
+                />
+              </div>
+            ))}
+          </div>
+          <div className="usage-axis">
+            <span>
+              Peak · {displayValue(peak, metric)} {metric}
+            </span>
+            {previous.length > 0 && (
+              <span>Grey bars show the previous period</span>
+            )}
+          </div>
+          <details>
+            <summary>Technical details</summary>
+            <h4>
+              Token counts <UsageHelp topic="Token counts" />
+            </h4>
+            <p>
+              {count(sum(filtered, "input"))} input (including{" "}
+              {count(sum(filtered, "cached"))} cached) ·{" "}
+              {count(sum(filtered, "output"))} output
+            </p>
+            <h4>Sessions</h4>
+            <p>
+              Select a date to see each matching request. Times are local in the
+              summary and UTC in the records. A dash means no data was reported.
+            </p>
+            <table>
+              <thead>
+                <tr>
+                  {[
+                    "Last request",
+                    "Project",
+                    "Agent / model",
+                    "Requests",
+                    "Time",
+                    "Tokens",
+                    ...(source === "api" || costs ? ["API est."] : []),
+                  ].map((h) => (
+                    <th key={h}>{h}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {sessions.map(([id, list]) => (
+                  <Fragment key={id}>
+                    <tr>
+                      <td>
+                        <button
+                          className="request-toggle"
+                          aria-expanded={expanded === id}
+                          onClick={() => expand(expanded === id ? null : id)}
+                        >
+                          {expanded === id ? "▾" : "▸"}{" "}
+                          {new Date(list[0].ended).toLocaleString()}
+                        </button>
+                      </td>
+                      <td>
+                        {group(list, projectName)
+                          .map(([p]) => folderName(p))
+                          .join(", ")}
+                      </td>
+                      <td>
+                        {group(list, (t) => agentName(t) + " / " + modelName(t))
+                          .map(([m]) => m)
+                          .join(", ")}
+                      </td>
+                      <td>{list.length}</td>
+                      <td>{duration(list)}</td>
+                      <td>{count(tokens(list))}</td>
+                      {(source === "api" || costs) && <td>{dollars(list)}</td>}
+                    </tr>
+                    {expanded === id && (
+                      <tr>
+                        <td colSpan={source === "api" || costs ? 7 : 6}>
+                          <RequestDetails rows={list} />
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                ))}
+              </tbody>
+            </table>
+          </details>
+        </>
+      )}
+    </section>
+  );
+}

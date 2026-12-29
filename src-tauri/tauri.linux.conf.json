@@ -8,7 +8,7 @@
     "linux": {
       "deb": {
         "depends": ["git", "xdg-utils"],
-        "recommends": ["libnotify-bin", "ripgrep", "zenity"]
+        "recommends": ["libnotify-bin", "ripgrep", "zenity", "libsecret-tools"]
       }
     }
   }

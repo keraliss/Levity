@@ -24,6 +24,8 @@ pub struct Provider {
     pub kind: ProviderKind,
     pub base_url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub key_ref: Option<String>,
+    #[serde(skip_serializing)]
     pub api_key: Option<String>,
 }
 
@@ -107,6 +109,7 @@ pub fn local_provider() -> Provider {
         name: "Local models".into(),
         kind: ProviderKind::Managed,
         base_url: String::new(),
+        key_ref: None,
         api_key: None,
     }
 }
@@ -117,6 +120,7 @@ pub fn default_providers() -> Vec<Provider> {
         name: name.into(),
         kind,
         base_url: url.into(),
+        key_ref: None,
         api_key: None,
     };
     vec![
@@ -221,11 +225,44 @@ impl Settings {
         self.providers.iter().find(|p| p.id == id)
     }
 
+    fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
+        use std::io::Read;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let mut bytes = Vec::new();
+        let mut file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(bytes),
+            result => result?,
+        };
+        let meta = file.metadata()?;
+        if !meta.is_file() || meta.nlink() != 1 {
+            return Err(std::io::Error::other("Expected a private settings file"));
+        }
+        file.read_to_end(&mut bytes)?;
+        if bytes.windows(6).any(|w| w == b"apiKey")
+            && let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600))
+        {
+            eprintln!("levity: could not restrict legacy settings access: {e}");
+        }
+        Ok(bytes)
+    }
+
     pub fn load(path: &Path) -> Settings {
-        let bytes = std::fs::read(path).unwrap_or_default();
+        let bytes = Self::read_file(path).unwrap_or_default();
         if bytes.trim_ascii().is_empty() {
             return Settings::default().normalized();
         }
+        let bytes = match crate::credentials::migrate(path, &bytes) {
+            Ok(Some(new)) => new,
+            Ok(None) => bytes,
+            Err(e) => {
+                eprintln!("levity: could not migrate legacy API keys: {e}");
+                bytes
+            }
+        };
         serde_json::from_slice::<Settings>(&bytes)
             .unwrap_or_else(|e| {
                 // The next save replaces the file, so keep what the user had.
@@ -235,7 +272,9 @@ impl Settings {
                     e.line(),
                     e.column()
                 );
-                if let Err(e) = keep_backup(path, &bytes) {
+                if !bytes.windows(6).any(|w| w == b"apiKey")
+                    && let Err(e) = keep_backup(path, &bytes)
+                {
                     eprintln!("levity: could not back up the settings: {e}");
                 }
                 Settings::salvage(&bytes)
@@ -266,8 +305,17 @@ impl Settings {
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
+        let bytes = Self::read_file(path).map_err(|e| e.to_string())?;
+        if bytes.windows(6).any(|w| w == b"apiKey")
+            && serde_json::from_slice::<Settings>(&bytes).is_err()
+        {
+            return Err("Repair damaged settings containing provider keys before saving.".into());
+        }
+        if self.providers.iter().any(|p| p.api_key().is_some()) {
+            return Err("Save keys in the system credential store first".into());
+        }
         let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        crate::chat::write_atomic(path, &json)
+        crate::chat::write_private(path, &json)
     }
 }
 
@@ -382,12 +430,13 @@ mod tests {
         assert_eq!(s.approval, Approval::Auto);
         assert_eq!(s.idle_minutes, 10);
         assert_eq!(s.default_provider, "mine");
-        assert_eq!(s.provider("mine").unwrap().api_key(), Some("k"));
+        assert!(s.provider("mine").unwrap().key_ref.is_some());
         assert!(s.provider("bad").is_none());
         // Saving replaces the file; the backup still has everything, readable only by the user.
         s.save(&path).unwrap();
         let backup = dir.path().join("settings.json.bak");
-        assert_eq!(std::fs::read_to_string(&backup).unwrap(), damaged);
+        let sanitized = std::fs::read_to_string(&backup).unwrap();
+        assert!(!sanitized.contains("apiKey") && sanitized.contains("keyRef"));
         assert_eq!(
             backup.metadata().unwrap().permissions().mode() & 0o777,
             0o600
@@ -399,7 +448,7 @@ mod tests {
         for _ in 0..2 {
             assert_eq!(Settings::load(&path), Settings::default());
         }
-        assert_eq!(std::fs::read_to_string(&backup).unwrap(), damaged);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), sanitized);
         let second = dir.path().join("settings.json.bak.2");
         assert_eq!(std::fs::read_to_string(second).unwrap(), "{\"approval\":");
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);

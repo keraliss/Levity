@@ -3,6 +3,7 @@ mod chat;
 mod claude_cli;
 mod cli;
 mod codex_cli;
+mod credentials;
 mod fs_safe;
 mod git_diff;
 mod git_merge;
@@ -12,6 +13,8 @@ mod providers;
 mod pull_request;
 mod runtime;
 mod settings;
+mod usage;
+mod usage_desktop;
 mod tools;
 mod update;
 mod workspace;
@@ -2064,7 +2067,14 @@ impl EventSink for TauriSink {
 }
 #[tauri::command]
 fn settings_get(chat: State<'_, ChatManager>) -> Settings {
-    chat.settings()
+    let mut settings = chat.settings();
+    for p in &mut settings.providers {
+        if p.api_key().is_some() {
+            p.key_ref = Some("migration-pending".into());
+        }
+        p.api_key = None;
+    }
+    settings
 }
 #[tauri::command]
 async fn settings_set(app: tauri::AppHandle, settings: Settings) -> Reply<()> {
@@ -2091,6 +2101,27 @@ async fn cli_models(
 ) -> Reply<Vec<cli::CliModel>> {
     chat.cli_models(&agent, refresh.unwrap_or(false)).await
 }
+#[tauri::command]
+async fn usage_privacy(
+    app: tauri::AppHandle,
+    next: Option<usage::Policy>,
+    clear: bool,
+) -> Reply<serde_json::Value> {
+    let dir = app.state::<AppData>().0.join("conversations");
+    let location = dir.join("usage.jsonl");
+    let policy =
+        blocking(move || usage::privacy(&dir, next, clear).map_err(|e| e.to_string())).await?;
+    if next.is_some() || clear {
+        let _ = app.emit("usage-changed", clear);
+    }
+    Ok(serde_json::json!({"enabled":policy.enabled,"days":policy.days,"location":location}))
+}
+
+#[tauri::command]
+async fn usage_history(app: tauri::AppHandle) -> Reply<Vec<usage::Record>> {
+    blocking(move || app.state::<ChatManager>().usage_history()).await
+}
+
 /// Subscription / account quota usage for `claude` / `codex` / `agy`.
 #[tauri::command]
 async fn cli_usage(
@@ -2364,6 +2395,11 @@ fn main() {
             models_list,
             cli_models,
             cli_usage,
+            usage_history,
+            usage_privacy,
+            usage_desktop::export_usage,
+            #[cfg(target_os = "macos")]
+            usage_desktop::usage_menu,
             local_models,
             runtime_status,
             runtime_load,
@@ -2435,6 +2471,7 @@ fn main() {
                     eprintln!("levity: {e}");
                 }
             }
+            "show-usage" => usage_desktop::show_usage(app),
             "quit" => quit(app),
             _ => {}
         })
