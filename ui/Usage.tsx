@@ -1,5 +1,7 @@
 import { UsageHelp } from "./UsageHelp";
-import { Fragment, useState } from "react";
+import { UsagePrivacy } from "./UsagePrivacy";
+import { labelKey } from "./useUsage";
+import { Fragment, useState, useEffect } from "react";
 import type { useUsage } from "./useUsage";
 import { isMac } from "./keys";
 import { formatResetTime } from "./chat/ComposerMenu";
@@ -11,6 +13,7 @@ import {
   providers,
   type Turn,
   projectName,
+  folderName,
   agentName,
   modelName,
   count,
@@ -197,7 +200,7 @@ function ApiCosts({ status, limits, save, rows, error, loaded }: UsageData) {
           </p>
           {group(billed, projectName).map(([name, list]) => (
             <div key={name} className="usage-line">
-              <span>{name}</span>
+              <span>{folderName(name)}</span>
               {dollars(list)}
             </div>
           ))}
@@ -231,7 +234,6 @@ function ApiCosts({ status, limits, save, rows, error, loaded }: UsageData) {
   );
 }
 
-const labelKey = "levity.usage.sessionBilling";
 function SessionLabels({
   rows,
   labels,
@@ -258,8 +260,8 @@ function SessionLabels({
       </p>
       {groups.map(([id, list]) => (
         <label className="usage-line" key={id}>
-          <span title={id}>
-            {agentName(list[0])} · {projectName(list[0])} ·{" "}
+          <span>
+            {agentName(list[0])} · {folderName(projectName(list[0]))} ·{" "}
             {new Date(list[0].ended).toLocaleString()}
           </span>
           <select
@@ -303,12 +305,16 @@ function Rankings({ rows, metric }: { rows: Turn[]; metric: Metric }) {
               return (
                 <div key={name} className="insight-item">
                   <div className="usage-line">
-                    <span title={name}>
+                    <span
+                      title={title === "Projects" ? folderName(name) : name}
+                    >
                       {title === "Projects" &&
                       short &&
                       names.indexOf(short) === names.lastIndexOf(short)
                         ? short
-                        : name}
+                        : title === "Projects"
+                          ? folderName(name) + " · " + (i + 1)
+                          : name}
                     </span>
                     <b>{displayValue(value, metric)}</b>
                     {share != null && (
@@ -341,6 +347,16 @@ export function Usage(data: UsageData) {
       return {};
     }
   });
+  useEffect(() => {
+    if (!data.loaded || data.error) return;
+    const ids = new Set(rows.map((t) => t.session));
+    const kept = Object.entries(labels).filter(([id]) => ids.has(id));
+    if (kept.length === Object.keys(labels).length) return;
+    const next = Object.fromEntries(kept);
+    if (kept.length) localStorage.setItem(labelKey, JSON.stringify(next));
+    else localStorage.removeItem(labelKey);
+    setLabels(next);
+  }, [data.loaded, data.error, rows, labels]);
   const classified = classify(rows, labels);
   return (
     <div className="usage">
@@ -356,6 +372,7 @@ export function Usage(data: UsageData) {
         ))}
         <button onClick={() => refresh({ manual: true })}>Refresh</button>
       </div>
+      <UsagePrivacy {...data} />
       {api ? (
         <ApiCosts {...data} />
       ) : view === "Plans" ? (
@@ -434,6 +451,7 @@ function Activity({
   api: boolean;
   rows: Turn[];
 }) {
+  const [exporting, setExporting] = useState(false);
   const [expanded, expand] = useState<string | null>(null);
   const [result, message] = useState("");
   const [project, setProject] = useState("");
@@ -468,10 +486,13 @@ function Activity({
   const peak = Math.max(0, ...bars.map((b) => b.value ?? 0));
   const scale = Math.max(peak, ...bars.map((b) => b.prior ?? 0)) || 1;
   const sessions = group(filtered, (t) => t.session);
-  async function exportRows() {
+  async function exportRows(full: boolean) {
+    setExporting(false);
     message("");
     try {
-      if (await call<boolean>("export_usage", { csv: usageCsv(filtered) }))
+      if (
+        await call<boolean>("export_usage", { csv: usageCsv(filtered, full) })
+      )
         message("Exported " + filtered.length + " turns.");
     } catch (e) {
       message("Export failed. " + String(e));
@@ -510,7 +531,9 @@ function Activity({
           >
             <option value="">All projects</option>
             {group(rows, projectName).map(([p]) => (
-              <option key={p}>{p}</option>
+              <option key={p} value={p}>
+                {folderName(p)}
+              </option>
             ))}
           </select>
           {ranges.map((r) => (
@@ -525,11 +548,23 @@ function Activity({
 
           <button
             disabled={!!error || !filtered.length}
-            title="Includes project paths and session IDs"
-            onClick={exportRows}
+            aria-expanded={exporting}
+            onClick={() => setExporting(!exporting)}
           >
             Export CSV
           </button>
+        </div>
+      )}
+      {exporting && filtered.length > 0 && !error && (
+        <div className="usage-export">
+          <p>
+            CSV includes usage, models, timestamps and billing. Private CSV
+            replaces project paths and session IDs with numbers. Full CSV
+            includes both identifiers.
+          </p>
+          <button onClick={() => exportRows(false)}>Save private CSV</button>
+          <button onClick={() => exportRows(true)}>Save full CSV</button>
+          <button onClick={() => setExporting(false)}>Cancel</button>
         </div>
       )}
       {!api && loaded && !error && (
@@ -731,7 +766,7 @@ function Activity({
                       </td>
                       <td>
                         {group(list, projectName)
-                          .map(([p]) => p)
+                          .map(([p]) => folderName(p))
                           .join(", ")}
                       </td>
                       <td>

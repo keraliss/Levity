@@ -25,7 +25,8 @@ type Provider = {
   name: string;          // "Ollama"
   kind: "ollama" | "openai" | "managed"; // ollama = native /api/chat; openai = /chat/completions; managed = Levity-run llama-server (see below)
   baseUrl: string;       // "http://localhost:11434" (ollama) | "http://localhost:1234/v1"
-  apiKey?: string;       // sent as Bearer when present
+  apiKey?: string;       // write only, empty clears the stored key, absent preserves it
+  keyRef?: string;       // opaque keyring reference, or migration-pending
 };
 type Approval = "auto" | "ask-writes" | "ask-all";
 type Settings = {

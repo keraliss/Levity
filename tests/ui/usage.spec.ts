@@ -85,6 +85,7 @@ test("Usage separates account quotas and API estimates from project activity", a
   );
 
   await page.getByRole("button", { name: "Export CSV" }).click();
+  await page.getByRole("button", { name: "Save full CSV" }).click();
   await expect(page.getByText("Exported 2 turns.")).toBeVisible();
   const csv = await page.evaluate(
     () =>
@@ -102,4 +103,27 @@ test("Usage separates account quotas and API estimates from project activity", a
   await page.getByLabel(/API budget/).fill("0.50");
   await page.getByRole("button", { name: "Save budget" }).click();
   await expect(page.getByText(/80% budget reached/)).toBeVisible();
+});
+
+test("History defaults on and lets users stop, limit and erase recording", async ({
+  page,
+}) => {
+  await mockDesktop(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Usage", exact: true }).click();
+  await page.getByText(/Local history on/).click();
+  const record = page.getByLabel("Record usage on this device");
+  await expect(record).toBeChecked();
+  await record.uncheck();
+  await expect(page.getByText(/Recording is off/)).toBeVisible();
+  await page.getByLabel("Keep history").selectOption("7");
+  await page.getByRole("button", { name: "Apply limit" }).click();
+  await expect(page.getByLabel("Keep history")).toHaveValue("7");
+  await page.getByRole("button", { name: "Delete history" }).click();
+  await page
+    .getByRole("alertdialog")
+    .getByRole("button", { name: "Delete history" })
+    .click();
+  await expect(page.getByText("Usage history deleted.")).toBeVisible();
+  await expect(record).not.toBeChecked();
 });

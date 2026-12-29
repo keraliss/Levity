@@ -198,7 +198,15 @@ export function change(current: number | null, prior: number | null) {
         "%";
 }
 
-export function usageCsv(rows: Turn[]) {
+export const folderName = (path: string) =>
+  path.split(/[\/]/).filter(Boolean).at(-1) ?? "Root";
+export function usageCsv(rows: Turn[], full = false) {
+  const sessions = new Map<string, number>();
+  const projects = new Map<string, number>();
+  function alias(map: Map<string, number>, key: string) {
+    if (!map.has(key)) map.set(key, map.size + 1);
+    return map.get(key);
+  }
   function cell(value: string | number | null) {
     if (value == null) return "";
     if (typeof value === "number") return String(value);
@@ -214,8 +222,10 @@ export function usageCsv(rows: Turn[]) {
       ...rows.map((t) =>
         [
           new Date(t.ended).toISOString(),
-          t.session,
-          t.project,
+          full ? t.session : "Session " + alias(sessions, t.session),
+          full || !t.project
+            ? t.project
+            : "Project " + alias(projects, t.project),
           agentName(t),
           billingOf(t),
           t.labeled ? "yes" : "no",

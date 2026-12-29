@@ -12,6 +12,8 @@ import {
   type Quotas,
 } from "./usageMetrics";
 
+type Policy = { enabled: boolean; days: number; location: string };
+export const labelKey = "levity.usage.sessionBilling";
 const prefs = "levity.usage.limits",
   sent = "levity.usage.alerts";
 function readLimits(): Limits {
@@ -40,6 +42,7 @@ async function sendAlerts({ alerts, unknown }: ReturnType<typeof summary>) {
 }
 
 export function useUsage(visible: boolean, open: () => void) {
+  const [policy, setPolicy] = useState<Policy | null>(null);
   const [limits, setLimits] = useState(readLimits);
   const [rows, setRows] = useState<Turn[]>([]);
   const [error, setError] = useState("");
@@ -54,11 +57,20 @@ export function useUsage(visible: boolean, open: () => void) {
   useEffect(() => {
     if (!desktop) return;
     const stop = listen("show-usage", open);
+    const changed = listen<boolean>("usage-changed", ({ payload }) => {
+      if (payload) {
+        setRows([]);
+        localStorage.removeItem(labelKey);
+        localStorage.removeItem(sent);
+      }
+      refresh({ manual: false });
+    });
     const sync = (e: StorageEvent) => {
       if (e.key === prefs) setLimits(readLimits());
     };
     window.addEventListener("storage", sync);
     return () => {
+      void changed.then((fn) => fn());
       window.removeEventListener("storage", sync);
       void stop.then((fn) => fn());
     };
@@ -79,6 +91,14 @@ export function useUsage(visible: boolean, open: () => void) {
   useEffect(() => {
     if (!active) return;
     let live = true;
+    call<Policy>("usage_privacy", { next: null, clear: false }).then(
+      (value) => {
+        if (live) setPolicy(value);
+      },
+      (e) => {
+        if (live) setWarning(String(e));
+      },
+    );
     call<Turn[]>("usage_history").then(
       (data) => {
         if (live) {
@@ -88,7 +108,10 @@ export function useUsage(visible: boolean, open: () => void) {
         }
       },
       (e) => {
-        if (live) setError(String(e));
+        if (live) {
+          setRows([]);
+          setError(String(e));
+        }
       },
     );
     if (needQuota)
@@ -133,5 +156,30 @@ export function useUsage(visible: boolean, open: () => void) {
     setWarning("");
     setLimits(next);
   }
-  return { limits, save, rows, error, warning, loaded, quota, refresh, status };
+  async function configure({ enabled, days }: Policy, clear: boolean) {
+    const saved = await call<Policy>("usage_privacy", {
+      next: clear ? null : { enabled, days },
+      clear,
+    });
+    if (clear) {
+      setRows([]);
+      localStorage.removeItem(labelKey);
+      localStorage.removeItem(sent);
+    }
+    setPolicy(saved);
+    refresh({ manual: false });
+  }
+  return {
+    policy,
+    configure,
+    limits,
+    save,
+    rows,
+    error,
+    warning,
+    loaded,
+    quota,
+    refresh,
+    status,
+  };
 }

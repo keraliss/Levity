@@ -91,10 +91,13 @@ test("menu reports the tightest current window and skips expired quotas", () => 
 });
 
 test("CSV preserves unavailable costs and protects spreadsheet cells", () => {
-  const csv = usageCsv([
-    { ...turn, project: '/foo,"x"', model: " =1+1" },
-    { ...turn, apiEstimate: 0 },
-  ]);
+  const csv = usageCsv(
+    [
+      { ...turn, project: '/foo,"x"', model: " =1+1" },
+      { ...turn, apiEstimate: 0 },
+    ],
+    true,
+  );
   expect(csv).toContain('"/foo,""x"""');
   expect(csv).toContain('"\' =1+1",1000,150,100,50,\r\n');
   expect(csv).toContain("1000,150,100,50,0\r\n");
@@ -153,4 +156,18 @@ test("rank projects by reported values, excluding missing prices from shares", (
   expect(costs.at(-1)?.value).toBeNull();
   expect(chart(rows, "Today", now, "Requests").bars[12].value).toBe(3);
   expect(chart(rows, "Today", now, "Time").bars[12].value).toBe(3000);
+});
+
+test("private exports use consistent aliases instead of paths and session IDs", () => {
+  const row = {
+    ...turn,
+    session: "private-id",
+    project: "/home/private/project",
+  };
+  const csv = usageCsv([row, row]);
+  expect(csv).not.toContain("private");
+  expect(csv.match(/"Session 1","Project 1"/g)).toHaveLength(2);
+  expect(usageCsv([row], true)).toContain(
+    '"private-id","/home/private/project"',
+  );
 });

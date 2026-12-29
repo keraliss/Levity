@@ -105,9 +105,7 @@ export function ModelSettings({ onError }: { onError: (e: string) => void }) {
       .catch(() => {});
     for (const agent of ["claude", "codex", "agy"] as const) {
       cliModels({ agent })
-        .then((list) =>
-          setAgentModels((prev) => ({ ...prev, [agent]: list })),
-        )
+        .then((list) => setAgentModels((prev) => ({ ...prev, [agent]: list })))
         .catch(() => {});
     }
   }, []);
@@ -125,14 +123,8 @@ export function ModelSettings({ onError }: { onError: (e: string) => void }) {
     });
   const save = async () => {
     try {
-      const clean: Settings = {
-        ...draft,
-        providers: draft.providers.map((p) => ({
-          ...p,
-          apiKey: p.apiKey || undefined,
-        })),
-      };
-      await settingsSet(clean);
+      await settingsSet(draft);
+      setDraft(await settingsGet());
       setSaved(true);
       window.dispatchEvent(new Event(SETTINGS_SAVED));
     } catch (e) {
@@ -223,6 +215,10 @@ export function ModelSettings({ onError }: { onError: (e: string) => void }) {
       </p>
 
       <div className="form-section">PROVIDERS</div>
+      <p className="form-hint">
+        Provider keys are saved in your system keyring. Use HTTPS for remote
+        providers.
+      </p>
       {draft.providers.map((p) => (
         <div className="provider-card" key={p.id}>
           <div className="form-grid">
@@ -264,11 +260,44 @@ export function ModelSettings({ onError }: { onError: (e: string) => void }) {
                   type="password"
                   autoComplete="off"
                   value={p.apiKey ?? ""}
-                  placeholder="optional"
+                  placeholder={
+                    p.apiKey === ""
+                      ? "Removed on save"
+                      : p.keyRef
+                        ? "Key saved · type to replace"
+                        : "optional"
+                  }
                   onChange={(e) =>
-                    setProvider(p.id, { apiKey: e.target.value })
+                    setProvider(p.id, {
+                      apiKey: e.target.value.trim() || undefined,
+                    })
                   }
                 />
+                {p.keyRef && (
+                  <>
+                    <span />
+                    <div>
+                      {p.keyRef === "migration-pending" && (
+                        <p role="alert">
+                          Your old key is still in settings.json. Unlock your
+                          system keyring and save again, or remove the key.
+                        </p>
+                      )}
+                      <button
+                        className="remove"
+                        onClick={() =>
+                          setProvider(p.id, {
+                            apiKey: p.apiKey === "" ? undefined : "",
+                          })
+                        }
+                      >
+                        {p.apiKey === ""
+                          ? "Keep saved key"
+                          : "Remove saved key"}
+                      </button>
+                    </div>
+                  </>
+                )}
               </>
             )}
             <span />
@@ -435,8 +464,8 @@ export function ModelSettings({ onError }: { onError: (e: string) => void }) {
             </div>
             <p className="form-hint">
               Agents can call <code>ask_agent</code> and{" "}
-              <code>list_agents</code> to delegate to Claude Code,
-              Antigravity and Codex (read-only plan mode by default).
+              <code>list_agents</code> to delegate to Claude Code, Antigravity
+              and Codex (read-only plan mode by default).
               {bridge.agySynced
                 ? " Synced to Antigravity MCP config while Levity is open."
                 : ""}

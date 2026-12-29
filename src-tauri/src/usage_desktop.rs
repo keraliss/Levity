@@ -21,7 +21,7 @@ pub async fn export_usage(window: tauri::WebviewWindow, csv: String) -> Result<b
         {
             return Err("Choose a .csv file".to_string());
         }
-        std::fs::write(path, csv).map_err(|e| e.to_string())?;
+        crate::chat::write_private(&path, csv.as_bytes())?;
         Ok(true)
     })
     .await

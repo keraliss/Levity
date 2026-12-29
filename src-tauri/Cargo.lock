@@ -1991,6 +1991,7 @@ dependencies = [
  "portable-pty",
  "regex",
  "reqwest",
+ "security-framework",
  "serde",
  "serde_json",
  "sha2",

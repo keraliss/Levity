@@ -9,6 +9,7 @@ export type Provider = {
   kind: ProviderKind;
   baseUrl: string;
   apiKey?: string;
+  keyRef?: string;
 };
 export type Approval = "auto" | "ask-writes" | "ask-all";
 export type Settings = {

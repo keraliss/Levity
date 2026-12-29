@@ -340,3 +340,20 @@
   border-top: 1px solid var(--island-border);
   padding: 10px 0;
 }
+.usage .usage-privacy > summary {
+  padding: 4px 0 10px;
+  color: var(--text-secondary);
+}
+.usage-privacy,
+.usage-export {
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.usage-privacy select {
+  max-width: none;
+}
+.usage-export button {
+  padding: 6px 10px;
+  background: var(--island-surface);
+  margin-right: 6px;
+}

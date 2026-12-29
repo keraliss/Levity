@@ -775,6 +775,11 @@ export async function mockDesktop(
           }
           if (command === "usage_menu") return null;
           if (command === "export_usage") return true;
+          if (command === "usage_privacy") {
+            if(args.clear) w.__test.usageHistory=[];
+            if(args.next) w.__test.policy=args.next;
+            return {enabled:true,days:0,location:"/demo/usage.jsonl",...w.__test.policy};
+          }
           if (command === "usage_history") return w.__test.usageHistory ?? [];
           if (command === "cli_usage") {
             return (

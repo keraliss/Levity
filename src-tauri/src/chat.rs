@@ -360,6 +360,14 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_file(path, bytes, true)
+}
+
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_file(path, bytes, false)
+}
+
+fn write_file(path: &Path, bytes: &[u8], preserve: bool) -> Result<(), String> {
     use std::io::Write as _;
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
@@ -385,7 +393,8 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         return Err(e.to_string());
     }
-    if let Some(mode) = existing_mode
+    if preserve
+        && let Some(mode) = existing_mode
         && let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(mode))
     {
         drop(file);
@@ -1141,6 +1150,9 @@ pub struct ChatManager {
 
 impl ChatManager {
     pub fn new(app_data_dir: &Path) -> Self {
+        if let Err(e) = crate::usage::maintain(&app_data_dir.join("conversations")) {
+            eprintln!("levity: usage privacy settings: {e}");
+        }
         let settings_path = app_data_dir.join("settings.json");
         let settings = Settings::load(&settings_path);
         let runtime = LlamaRuntime::default();
@@ -1286,8 +1298,8 @@ impl ChatManager {
     }
 
     pub fn set_settings(&self, settings: Settings) -> Result<(), String> {
-        let settings = settings.normalized();
-        settings.save(&self.settings_path)?;
+        let mut settings = settings.normalized();
+        crate::credentials::save(&self.settings_path, &self.settings(), &mut settings)?;
         self.runtime
             .set_idle(RuntimeConfig::from_settings(&settings).idle);
         *lock(&self.settings) = settings;
@@ -3767,6 +3779,7 @@ pub(crate) mod tests {
             name: "Fake".into(),
             kind: ProviderKind::Openai,
             base_url,
+            key_ref: None,
             api_key: None,
         });
         manager.set_settings(settings).unwrap();
@@ -5954,6 +5967,7 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
             name: "Fake Ollama".into(),
             kind: ProviderKind::Ollama,
             base_url: base.trim_end_matches("/v1").to_owned(),
+            key_ref: None,
             api_key: None,
         });
         manager.set_settings(settings).unwrap();
