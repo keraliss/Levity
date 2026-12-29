@@ -12,9 +12,9 @@ mod providers;
 mod pull_request;
 mod runtime;
 mod settings;
-mod tools;
 mod usage;
 mod usage_desktop;
+mod tools;
 mod workspace;
 
 use chat::{ChatConfig, ChatEvent, ChatManager, Conversation, ConversationSummary, EventSink};
