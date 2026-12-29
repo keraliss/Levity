@@ -259,6 +259,7 @@ impl CodexMapper {
                     .or_else(|| usage.get("context_window"))
                     .and_then(Value::as_u64);
                 out.push(CliOut::Usage {
+                    cached: usage["cached_input_tokens"].as_u64(),
                     prompt,
                     completion: usage["output_tokens"].as_u64(),
                     cost_usd: None,
@@ -754,6 +755,7 @@ mod tests {
             parent: None,
         }));
         assert!(out.contains(&CliOut::Usage {
+            cached: Some(30848),
             prompt: Some(36990),
             completion: Some(44),
             cost_usd: None,

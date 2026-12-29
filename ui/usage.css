@@ -1,0 +1,109 @@
+.modal.usage-modal {
+  width: min(920px, 95vw);
+  background: var(--island-bg-strong);
+  color: var(--text-primary);
+}
+.usage {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+.usage-controls,
+.usage-line,
+.usage-axis {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.usage-controls {
+  margin: 16px 0;
+  flex-wrap: wrap;
+}
+.usage-controls select {
+  max-width: 45%;
+  margin-right: auto;
+  background: var(--island-surface);
+  color: inherit;
+  border: 1px solid var(--island-border);
+  padding: 6px;
+}
+.usage-controls button {
+  padding: 6px 9px;
+}
+.usage-controls button[aria-pressed="true"] {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+.usage-grid {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: minmax(0, 1fr);
+  gap: 8px;
+}
+.usage-grid > div {
+  background: var(--island-surface);
+  border-radius: 8px;
+  padding: 12px;
+  overflow-wrap: anywhere;
+}
+.usage strong {
+  display: block;
+  font-size: 20px;
+  color: var(--text-primary);
+  margin-top: 6px;
+}
+.usage h4 {
+  margin: 16px 0 8px;
+  color: var(--text-primary);
+}
+.usage-grid h4 {
+  margin-top: 0;
+}
+.usage-line {
+  margin-top: 6px;
+}
+.usage-line span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: rtl;
+  text-align: left;
+}
+.usage-bars {
+  height: 88px;
+  display: flex;
+  gap: 3px;
+  border-bottom: 1px solid var(--island-border-strong);
+}
+.usage-bars div {
+  flex: 1;
+  display: flex;
+  align-items: end;
+}
+.usage-bars div:hover {
+  background: var(--bg-hover);
+}
+.usage-bars span {
+  background: var(--accent);
+  width: 100%;
+  border-radius: 3px 3px 0 0;
+}
+.usage-axis,
+.usage small {
+  font-size: 11px;
+  color: var(--text-muted);
+  margin: 6px 0 16px;
+}
+.usage table {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+}
+.usage td,
+.usage th {
+  padding: 7px;
+  border-top: 1px solid var(--island-border);
+  overflow-wrap: anywhere;
+  max-width: 175px;
+}

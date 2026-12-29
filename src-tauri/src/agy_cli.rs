@@ -544,6 +544,7 @@ fn extract_usage(u: &Value) -> Option<CliOut> {
         .and_then(Value::as_u64);
     if prompt.is_some() || completion.is_some() {
         Some(CliOut::Usage {
+            cached: u["cached_input_tokens"].as_u64(),
             prompt,
             completion,
             cost_usd: None,

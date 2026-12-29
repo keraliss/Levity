@@ -773,6 +773,7 @@ export async function mockDesktop(
             if (w.__test.cliModelsFail) throw new Error("claude not found");
             return cliModels[args.agent] ?? [];
           }
+          if (command === "usage_history") return w.__test.usageHistory ?? [];
           if (command === "cli_usage") {
             return (
               w.__test.cliUsage?.[args.agent] ?? {

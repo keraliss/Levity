@@ -51,6 +51,7 @@ import { Terminal, type SessionStatus } from "./Terminal";
 import { useConfirmation } from "./useConfirmation";
 import { ChatPanel, type ChatHandle } from "./chat/ChatPanel";
 import { HistoryModal } from "./chat/HistoryModal";
+import { Usage } from "./Usage";
 import { ModelSettings } from "./ModelSettings";
 import { hasModifier, isMac, shortcut } from "./keys";
 import {
@@ -600,7 +601,9 @@ function App() {
   const [newRepoGit, setNewRepoGit] = useState(true);
   const [newRepoReadme, setNewRepoReadme] = useState(true);
   const [creatingRepo, setCreatingRepo] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"layout" | "models">("layout");
+  const [settingsTab, setSettingsTab] = useState<"layout" | "models" | "usage">(
+    "layout",
+  );
   const [history, setHistory] = useState(false);
   const [chatStates, setChatStates] = useState<Record<number, ChatState>>({});
   const chatHandles = useRef(new Map<number, ChatHandle>());
@@ -3093,8 +3096,19 @@ function App() {
             {focusMode ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
           </button>
           <button
+            onClick={() => {
+              setSettingsTab("usage");
+              setSettings(true);
+            }}
+          >
+            Usage
+          </button>
+          <button
             title="Layout settings"
-            onClick={() => setSettings((s) => !s)}
+            onClick={() => {
+              setSettingsTab("layout");
+              setSettings((s) => !s);
+            }}
           >
             <Settings2 size={16} />
           </button>
@@ -4222,13 +4236,19 @@ function App() {
       {settings && (
         <div className="modal-backdrop" onClick={() => setSettings(false)}>
           <section
-            className={`modal ${settingsTab === "models" ? "modal-wide" : ""}`}
+            className={`modal ${settingsTab === "usage" ? "modal-wide usage-modal" : settingsTab === "models" ? "modal-wide" : ""}`}
             onClick={(e) => e.stopPropagation()}
           >
             <div className="modal-title">
-              Make room for your workflow
+              {settingsTab === "usage"
+                ? "AI usage"
+                : "Make room for your workflow"}
               <button
-                title="Close layout settings"
+                title={
+                  settingsTab === "usage"
+                    ? "Close usage"
+                    : "Close layout settings"
+                }
                 onClick={() => setSettings(false)}
               >
                 <X size={16} />
@@ -4251,8 +4271,18 @@ function App() {
               >
                 Models &amp; agents
               </button>
+              <button
+                role="tab"
+                aria-selected={settingsTab === "usage"}
+                className={settingsTab === "usage" ? "on" : ""}
+                onClick={() => setSettingsTab("usage")}
+              >
+                Usage
+              </button>
             </div>
-            {settingsTab === "models" ? (
+            {settingsTab === "usage" ? (
+              <Usage />
+            ) : settingsTab === "models" ? (
               <ModelSettings onError={report} />
             ) : (
               <>

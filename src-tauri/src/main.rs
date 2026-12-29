@@ -12,6 +12,7 @@ mod pull_request;
 mod runtime;
 mod settings;
 mod tools;
+mod usage;
 mod workspace;
 
 use chat::{ChatConfig, ChatEvent, ChatManager, Conversation, ConversationSummary, EventSink};
@@ -2082,6 +2083,11 @@ async fn cli_models(
 ) -> Reply<Vec<cli::CliModel>> {
     chat.cli_models(&agent, refresh.unwrap_or(false)).await
 }
+#[tauri::command]
+async fn usage_history(app: tauri::AppHandle) -> Reply<Vec<usage::Record>> {
+    blocking(move || app.state::<ChatManager>().usage_history()).await
+}
+
 /// Subscription / account quota usage for `claude` / `codex` / `agy`.
 #[tauri::command]
 async fn cli_usage(
@@ -2353,6 +2359,7 @@ fn main() {
             models_list,
             cli_models,
             cli_usage,
+            usage_history,
             local_models,
             runtime_status,
             runtime_load,
