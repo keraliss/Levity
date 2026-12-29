@@ -1,6 +1,10 @@
 import { expect, test } from "@playwright/test";
 import {
   alertTransition,
+  ranking,
+  billingOf,
+  classify,
+  projectName,
   chart,
   change,
   summary,
@@ -111,4 +115,41 @@ test("warnings fire once until recovery or a new budget milestone", () => {
   expect(alertTransition(recovered.next, alerts, []).fresh).toEqual(
     first.fresh,
   );
+});
+
+test("session labels fill gaps without overriding evidence or assigning prices", () => {
+  const rows: Turn[] = [
+    turn,
+    { ...turn, billing: "api" },
+    { ...turn, apiEstimate: 0 },
+    { ...turn, billing: "plan" },
+  ];
+  expect(rows.map(billingOf)).toEqual(["unknown", "api", "api", "plan"]);
+  expect(classify(rows, { abc: "plan" }).map(billingOf)).toEqual([
+    "plan",
+    "api",
+    "api",
+    "plan",
+  ]);
+  const api = classify(rows, { abc: "api" });
+  expect(api.map(billingOf)).toEqual(["api", "api", "api", "plan"]);
+  expect(api[0].apiEstimate).toBeNull();
+  expect(usageCsv(api)).toContain('"Claude","api"');
+});
+test("rank projects by reported values, excluding missing prices from shares", () => {
+  const rows = [
+    turn,
+    { ...turn, project: "/b", input: 550, apiEstimate: 0.6 },
+    { ...turn, project: "/c", input: null, output: null, apiEstimate: 0.2 },
+  ];
+  expect(ranking(rows, projectName, "Tokens")).toEqual([
+    { name: "/b", value: 600, share: 75 },
+    { name: "/a", value: 200, share: 25 },
+    { name: "/c", value: null, share: null },
+  ]);
+  const costs = ranking(rows, projectName, "API cost");
+  expect(costs[0].share).toBeCloseTo(75);
+  expect(costs.at(-1)?.value).toBeNull();
+  expect(chart(rows, "Today", now, "Requests").bars[12].value).toBe(3);
+  expect(chart(rows, "Today", now, "Time").bars[12].value).toBe(3000);
 });

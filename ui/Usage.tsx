@@ -23,6 +23,13 @@ import {
   usageCsv,
   change,
   currentWindows,
+  billingOf,
+  classify,
+  displayValue,
+  metrics,
+  ranking,
+  type Billing,
+  type Metric,
 } from "./usageMetrics";
 type UsageData = ReturnType<typeof useUsage>;
 
@@ -218,57 +225,210 @@ function ApiCosts({ status, limits, save, rows, error, loaded }: UsageData) {
   );
 }
 
+const labelKey = "levity.usage.sessionBilling";
+function SessionLabels({
+  rows,
+  labels,
+  update,
+}: {
+  rows: Turn[];
+  labels: Record<string, Billing>;
+  update: (labels: Record<string, Billing>) => void;
+}) {
+  const groups = group(
+    rows.filter((t) => billingOf(t) === "unknown"),
+    (t) => t.session,
+  );
+  if (!groups.length) return null;
+  return (
+    <details>
+      <summary>
+        Label sessions across dates ·{" "}
+        {groups.filter(([id]) => !labels[id]).length} unknown
+      </summary>
+      <p>
+        Labels apply to unidentified requests in the same session, including
+        future requests. They never add costs.
+      </p>
+      {groups.map(([id, list]) => (
+        <label className="usage-line" key={id}>
+          <span title={id}>
+            {agentName(list[0])} · {projectName(list[0])} ·{" "}
+            {new Date(list[0].ended).toLocaleString()}
+          </span>
+          <select
+            value={labels[id] ?? "unknown"}
+            onChange={(e) => {
+              const next = { ...labels };
+              if (e.target.value === "unknown") delete next[id];
+              else next[id] = e.target.value as Billing;
+              localStorage.setItem(labelKey, JSON.stringify(next));
+              update(next);
+            }}
+          >
+            <option value="unknown">Unknown</option>
+            <option value="plan">Plan</option>
+            <option value="api">API</option>
+          </select>
+        </label>
+      ))}
+    </details>
+  );
+}
+function Rankings({ rows, metric }: { rows: Turn[]; metric: Metric }) {
+  return (
+    <div className="usage-grid insight-ranks">
+      {(
+        [
+          ["Projects", projectName],
+          ["Agents", agentName],
+          ["Models", modelName],
+        ] as const
+      ).map(([title, key]) => {
+        const ranked = ranking(rows, key, metric);
+        const names = ranked.map((r) => r.name.split(/[\\/]/).pop());
+        return (
+          <div key={title}>
+            <h4>{title}</h4>
+            {ranked.map(({ name, value, share }, i) => {
+              const short = names[i];
+              return (
+                <div key={name} className="insight-item">
+                  <div className="usage-line">
+                    <span title={name}>
+                      {title === "Projects" &&
+                      short &&
+                      names.indexOf(short) === names.lastIndexOf(short)
+                        ? short
+                        : name}
+                    </span>
+                    <b>{displayValue(value, metric)}</b>
+                    {share != null && (
+                      <small>
+                        {share > 0 && share < 1 ? "<1" : Math.round(share)}%
+                      </small>
+                    )}
+                  </div>
+                  <div className="plan-track">
+                    <div style={{ width: (share ?? 0) + "%" }} />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 export function Usage(data: UsageData) {
   const { rows, warning, refresh, status } = data;
-  const [api, setApi] = useState(false);
+  const [view, setView] = useState<"Plans" | "Insights" | "API costs">("Plans");
+  const api = view === "API costs";
+  const [labels, setLabels] = useState<Record<string, Billing>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem(labelKey) ?? "{}") ?? {};
+    } catch {
+      return {};
+    }
+  });
+  const classified = classify(rows, labels);
   return (
     <div className="usage">
       <div className="usage-controls usage-nav">
-        <button aria-pressed={!api} onClick={() => setApi(false)}>
-          Plans
-        </button>
-        <button aria-pressed={api} onClick={() => setApi(true)}>
-          API costs
-        </button>
+        {(["Plans", "Insights", "API costs"] as const).map((tab) => (
+          <button
+            key={tab}
+            aria-pressed={tab === view}
+            onClick={() => setView(tab)}
+          >
+            {tab}
+          </button>
+        ))}
         <button onClick={() => refresh({ manual: true })}>Refresh</button>
       </div>
-      {api ? <ApiCosts {...data} /> : <Plans {...data} />}
+      {api ? (
+        <ApiCosts {...data} />
+      ) : view === "Plans" ? (
+        <>
+          <Plans {...data} />
+          <button className="view-insights" onClick={() => setView("Insights")}>
+            See usage by project, agent and model →
+          </button>
+        </>
+      ) : null}
       {Object.entries(status.alerts)
-        .filter(([key]) => key.startsWith("budget|") === api)
+        .filter(
+          ([key]) => view !== "Insights" && key.startsWith("budget|") === api,
+        )
         .map(([key, text]) => (
           <p role="alert" key={key}>
             {text}
           </p>
         ))}
       {warning && <p role="alert">{warning}</p>}
-      <Activity
-        key={String(api)}
-        data={data}
-        api={api}
-        rows={api ? rows.filter((t) => t.apiEstimate != null) : rows}
-      />
+      {view !== "Plans" && (
+        <Activity
+          key={view}
+          data={data}
+          api={api}
+          rows={
+            api ? classified.filter((t) => billingOf(t) === "api") : classified
+          }
+          labels={labels}
+          update={setLabels}
+        />
+      )}
     </div>
   );
 }
 
 function Activity({
-  data: { error, loaded },
+  data: { error, loaded, rows: original },
+  labels,
+  update,
   api,
   rows,
 }: {
   data: UsageData;
+  labels: Record<string, Billing>;
+  update: (labels: Record<string, Billing>) => void;
   api: boolean;
   rows: Turn[];
 }) {
   const [result, message] = useState("");
   const [project, setProject] = useState("");
   const [range, setRange] = useState<(typeof ranges)[number]>("7 days");
-  const { filtered, bars, previous, before, until } = chart(
-    rows.filter((t) => !project || projectName(t) === project),
-    range,
+  const [source, setSource] = useState<"all" | Billing>(api ? "api" : "all");
+  const [choice, choose] = useState<Metric | null>(null);
+  const selected = rows.filter(
+    (t) =>
+      (source === "all" || billingOf(t) === source) &&
+      (!project || projectName(t) === project),
   );
+  const now = new Date();
+  const initial = chart(selected, range, now);
+  const { filtered, previous, before, until } = initial;
+  const costs = sum(filtered, "apiEstimate") != null;
+  const reported = tokens(filtered);
+  const metric: Metric =
+    choice &&
+    (choice !== "API cost" || costs) &&
+    (choice !== "Tokens" || reported)
+      ? choice
+      : api && costs
+        ? "API cost"
+        : reported
+          ? "Tokens"
+          : "Requests";
+  const measure = metrics[metric];
+  const bars =
+    metric === "Tokens"
+      ? initial.bars
+      : chart(selected, range, now, metric).bars;
   const peak = Math.max(0, ...bars.map((b) => b.value ?? 0));
-  const scale = Math.max(peak, ...bars.map((b) => b.prior ?? 0), 1);
+  const scale = Math.max(peak, ...bars.map((b) => b.prior ?? 0)) || 1;
   const sessions = group(filtered, (t) => t.session);
   async function exportRows() {
     message("");
@@ -281,9 +441,26 @@ function Activity({
   }
   return (
     <section className="usage-activity">
-      <h4>
-        {api ? "API session history" : "Activity in Levity · all sessions"}
-      </h4>
+      {api ? (
+        <h4>API session history</h4>
+      ) : (
+        <div className="usage-controls">
+          <b>Usage by billing type</b>
+          {(["all", "plan", "api", "unknown"] as const).map((key, i) => (
+            <button
+              key={key}
+              aria-pressed={key === source}
+              onClick={() => {
+                setSource(key);
+                choose(null);
+                message("");
+              }}
+            >
+              {["All usage", "Plan", "API", "Unknown"][i]}
+            </button>
+          ))}
+        </div>
+      )}
       {rows.length > 0 && (
         <div className="usage-controls">
           <select
@@ -315,6 +492,13 @@ function Activity({
           </button>
         </div>
       )}
+      {!api && loaded && !error && (
+        <SessionLabels
+          rows={original.filter((t) => !project || projectName(t) === project)}
+          labels={labels}
+          update={update}
+        />
+      )}
       {result && <p role="status">{result}</p>}
       {error ? (
         <p role="alert">Could not read usage history. {error}</p>
@@ -323,19 +507,22 @@ function Activity({
       ) : !filtered.length ? (
         <p>
           {rows.length
-            ? "No activity for these dates and project."
+            ? "No matching usage. Try another filter or label an unknown session."
             : api
-              ? "Sessions with reported API costs will appear here."
+              ? "API sessions will appear here. You can label unknown sessions in Insights."
               : "Send a message to an agent in Levity. Your activity chart will appear after it replies."}
         </p>
       ) : (
         <>
           <div className="usage-grid">
             {Object.entries({
-              "Reported tokens": count(tokens(filtered)),
+              "Reported tokens": count(reported),
+              Requests: filtered.length,
               Sessions: sessions.length,
               "Time on requests": duration(filtered),
-              ...(api ? { "API estimate": dollars(filtered) } : {}),
+              ...(source === "api" || costs
+                ? { "API estimate": dollars(filtered) }
+                : {}),
             }).map(([label, value]) => (
               <div key={label}>
                 {label}
@@ -343,9 +530,38 @@ function Activity({
               </div>
             ))}
           </div>
+          {!reported && (
+            <p>
+              No tokens reported for this selection. Request counts and time are
+              still available.
+            </p>
+          )}
+          <div className="usage-controls">
+            <b>Where usage goes</b>
+            {(Object.keys(metrics) as Metric[])
+              .filter((k) => k !== "API cost" || costs)
+              .map((k) => (
+                <button
+                  key={k}
+                  disabled={k === "Tokens" && !reported}
+                  aria-pressed={metric === k}
+                  onClick={() => choose(k)}
+                >
+                  {k}
+                </button>
+              ))}
+          </div>
+          <Rankings rows={filtered} metric={metric} />
+          {(metric === "Tokens" || metric === "API cost") && (
+            <small>
+              Shares use reported{" "}
+              {metric === "Tokens" ? "tokens" : "API estimates"} only. A dash
+              means unavailable.
+            </small>
+          )}
           <div className="usage-line chart-title">
             <b>
-              Tokens{" "}
+              {metric}{" "}
               {range === "Today"
                 ? "by hour"
                 : range === "All"
@@ -358,15 +574,15 @@ function Activity({
                   before.toLocaleDateString() + " – " + until.toLocaleString()
                 }
               >
-                {change(tokens(filtered), tokens(previous))} vs. previous period
-                ({count(tokens(previous))} tokens)
+                {change(measure(filtered), measure(previous))} vs. previous
+                period ({displayValue(measure(previous), metric)})
               </span>
             )}
           </div>
           <div
             className="usage-bars"
             role="group"
-            aria-label="Reported tokens over time"
+            aria-label={metric + " over time"}
           >
             {bars.map(({ label, value, empty, prior }, index) => (
               <div
@@ -374,8 +590,12 @@ function Activity({
                 title={
                   label +
                   " · " +
-                  (empty ? "No turns" : count(value) + " tokens") +
-                  (previous.length ? " · previous " + count(prior) : "")
+                  (empty
+                    ? "No turns"
+                    : displayValue(value, metric) + " " + metric) +
+                  (previous.length
+                    ? " · previous " + displayValue(prior, metric)
+                    : "")
                 }
               >
                 {bars.length <= 7 && value != null && (
@@ -384,10 +604,12 @@ function Activity({
                       bottom: (Math.max(value, prior ?? 0) / scale) * 100 + "%",
                     }}
                   >
-                    {value.toLocaleString(undefined, {
-                      notation: "compact",
-                      maximumFractionDigits: 1,
-                    })}
+                    {metric === "API cost" || metric === "Time"
+                      ? displayValue(value, metric)
+                      : value.toLocaleString(undefined, {
+                          notation: "compact",
+                          maximumFractionDigits: 1,
+                        })}
                   </b>
                 )}
                 {(bars.length <= 7 ||
@@ -410,7 +632,7 @@ function Activity({
           </div>
           <div className="usage-axis">
             <span>
-              Peak · {count(tokens(filtered) == null ? null : peak)} tokens
+              Peak · {displayValue(peak, metric)} {metric}
             </span>
             {previous.length > 0 && (
               <span>Grey bars show the previous period</span>
@@ -423,27 +645,6 @@ function Activity({
               {count(sum(filtered, "cached"))} cached) ·{" "}
               {count(sum(filtered, "output"))} output
             </p>
-            <div className="usage-grid">
-              {(
-                [
-                  ["Agent", agentName],
-                  ["Model", modelName],
-                  ["Project", projectName],
-                ] as const
-              ).map(([title, key]) => (
-                <div key={title}>
-                  <h4>{title} · tokens</h4>
-                  {group(filtered, key)
-                    .sort((a, b) => (tokens(b[1]) ?? -1) - (tokens(a[1]) ?? -1))
-                    .map(([name, list]) => (
-                      <div className="usage-line" key={name}>
-                        <span title={name}>{name}</span>
-                        {count(tokens(list))}
-                      </div>
-                    ))}
-                </div>
-              ))}
-            </div>
             <h4>Sessions · time includes approval waits</h4>
             <table>
               <thead>
@@ -455,7 +656,7 @@ function Activity({
                     "Turns",
                     "Time",
                     "Tokens",
-                    ...(api ? ["API est."] : []),
+                    ...(source === "api" || costs ? ["API est."] : []),
                   ].map((h) => (
                     <th key={h}>{h}</th>
                   ))}
@@ -480,7 +681,7 @@ function Activity({
                     <td>{list.length}</td>
                     <td>{duration(list)}</td>
                     <td>{count(tokens(list))}</td>
-                    {api && <td>{dollars(list)}</td>}
+                    {(source === "api" || costs) && <td>{dollars(list)}</td>}
                   </tr>
                 ))}
               </tbody>

@@ -32,6 +32,7 @@ test("Usage separates account quotas and API estimates from project activity", a
   await expect(page.getByText(/Sign in to Antigravity/)).toBeVisible();
   await expect(page.locator(".usage")).not.toContainText("accounts.google.com");
   await expect(page.locator(".usage")).not.toContainText("budget");
+  await page.getByRole("button", { name: "Insights", exact: true }).click();
   await expect(page.getByText(/Your activity chart/)).toBeVisible();
   await page.evaluate(() => {
     const row = {
@@ -55,9 +56,14 @@ test("Usage separates account quotas and API estimates from project activity", a
   });
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   const totals = page.locator(".usage strong");
-  await expect(totals).toHaveText(["450", "2", "1m 30s"]);
+  await expect(totals).toHaveText(["450", "3", "2", "1m 30s", "$0.42"]);
+  await expect(page.locator(".insight-item").first()).toContainText("67%");
+  await page.getByText(/Label sessions across dates/).click();
+  await page.locator(".usage-activity details select").selectOption("plan");
+  await page.getByRole("button", { name: "Plan", exact: true }).click();
+  await expect(totals).toHaveText(["300", "2", "1", "1m 0s"]);
   await page.getByLabel("Usage project").selectOption("/a");
-  await expect(totals).toHaveText(["300", "1", "1m 0s"]);
+  await expect(totals).toHaveText(["300", "2", "1", "1m 0s"]);
   await expect(page.locator(".usage table tbody tr")).toHaveCount(1);
 
   await page.getByRole("button", { name: "Export CSV" }).click();
@@ -71,10 +77,10 @@ test("Usage separates account quotas and API estimates from project activity", a
   expect(csv).toContain('"/a"');
   expect(csv).not.toContain('"/b"');
   await page.getByRole("button", { name: "30 days" }).click();
-  await expect(totals).toHaveText(["450", "1", "1m 30s"]);
+  await expect(totals).toHaveText(["450", "3", "1", "1m 30s"]);
   await expect(page.locator(".usage-bars div")).toHaveCount(30);
   await page.getByRole("button", { name: "API costs", exact: true }).click();
-  await expect(totals).toHaveText(["150", "1", "30s", "$0.42"]);
+  await expect(totals).toHaveText(["150", "1", "1", "30s", "$0.42"]);
   await page.getByLabel(/API budget/).fill("0.50");
   await page.getByRole("button", { name: "Save budget" }).click();
   await expect(page.getByText(/80% budget reached/)).toBeVisible();

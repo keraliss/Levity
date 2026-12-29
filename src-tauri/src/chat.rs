@@ -599,6 +599,7 @@ pub fn with_network_hint(agent: Agent, error: String) -> String {
 struct TurnProgress {
     cached: Option<u64>,
     api_key: bool,
+    plan_window: bool,
     model: String,
     open_assistant: Option<String>,
     partial: String,
@@ -1071,6 +1072,9 @@ impl Turn {
                 }
             }
             CliOut::RateLimit(window) => {
+                if agent == Agent::Claude && matches!(window.label.as_str(), "5h" | "7d") {
+                    lock(&self.progress).plan_window = true;
+                }
                 let agent_key = match self.data().config.agent {
                     Agent::Claude => "claude",
                     Agent::Codex => "codex",
@@ -1860,6 +1864,13 @@ fn finish_turn(turn: &Turn, outcome: Result<(), Option<String>>, started: Instan
             input: progress.prompt_tokens,
             cached: progress.cached,
             output: progress.completion_tokens,
+            billing: if progress.api_key {
+                crate::usage::Billing::Api
+            } else if progress.plan_window {
+                crate::usage::Billing::Plan
+            } else {
+                crate::usage::Billing::Unknown
+            },
             // Claude reports a dollar equivalent even for subscription turns.
             api_estimate: if progress.api_key {
                 progress.cost_usd

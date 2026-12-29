@@ -5,7 +5,9 @@ export const agents = {
   agy: "Gemini",
   local: "Local",
 };
+export type Billing = "plan" | "api" | "unknown";
 export type Turn = {
+  billing?: Billing;
   session: string;
   project: string | null;
   agent: keyof typeof agents;
@@ -32,7 +34,10 @@ export function sum(
 }
 export const tokens = (rows: Turn[]) => sum(rows, "input", "output");
 export function duration(rows: Turn[]) {
-  const s = Math.round((sum(rows, "ms") ?? 0) / 1000);
+  return formatTime(sum(rows, "ms") ?? 0);
+}
+function formatTime(ms: number) {
+  const s = Math.round(ms / 1000);
   return s >= 3600
     ? Math.floor(s / 3600) + "h " + Math.floor((s % 3600) / 60) + "m"
     : s >= 60
@@ -52,12 +57,58 @@ export function group(rows: Turn[], key: (t: Turn) => string) {
   }
   return [...groups];
 }
+export const billingOf = (t: Turn): Billing =>
+  t.apiEstimate != null ? "api" : (t.billing ?? "unknown");
+export function classify(rows: Turn[], labels: Record<string, Billing>) {
+  return rows.map((t) =>
+    billingOf(t) === "unknown" && labels[t.session]
+      ? { ...t, billing: labels[t.session] }
+      : t,
+  );
+}
+
+export const metrics = {
+  Tokens: tokens,
+  Requests: (rows: Turn[]) => rows.length,
+  Time: (rows: Turn[]) => sum(rows, "ms"),
+  "API cost": (rows: Turn[]) => sum(rows, "apiEstimate"),
+};
+export type Metric = keyof typeof metrics;
+export function ranking(
+  rows: Turn[],
+  key: (t: Turn) => string,
+  metric: Metric,
+) {
+  const measure = metrics[metric];
+  const total = measure(rows);
+  return group(rows, key)
+    .map(([name, list]) => {
+      const value = measure(list);
+      return {
+        name,
+        value,
+        share: total && value != null ? (100 * value) / total : null,
+      };
+    })
+    .sort((a, b) => (b.value ?? -1) - (a.value ?? -1));
+}
+export function displayValue(n: number | null, metric: Metric) {
+  if (n == null) return "—";
+  if (metric === "Time") return formatTime(n);
+  return metric === "API cost"
+    ? n > 0 && n < 0.01
+      ? "<$0.01"
+      : "$" + n.toFixed(2)
+    : count(n);
+}
 export const ranges = ["Today", "7 days", "30 days", "All"] as const;
 export function chart(
   rows: Turn[],
   range: (typeof ranges)[number],
   now = new Date(),
+  metric: Metric = "Tokens",
 ) {
+  const measure = metrics[metric];
   const hourly = range === "Today",
     monthly = range === "All";
   const start = new Date(now);
@@ -126,8 +177,8 @@ export function chart(
     until,
     bars: [...buckets].map(([k, items]) => ({
       label: labels.get(k),
-      value: tokens(items),
-      prior: tokens(baseline.get(k) ?? []),
+      value: measure(items),
+      prior: measure(baseline.get(k) ?? []),
       empty: !items.length,
     })),
   };
@@ -158,13 +209,14 @@ export function usageCsv(rows: Turn[]) {
   }
   return (
     [
-      "ended_utc,session,project,agent,model,duration_ms,input_tokens,cached_input_tokens,output_tokens,estimated_api_usd",
+      "ended_utc,session,project,agent,billing,model,duration_ms,input_tokens,cached_input_tokens,output_tokens,estimated_api_usd",
       ...rows.map((t) =>
         [
           new Date(t.ended).toISOString(),
           t.session,
           t.project,
           agentName(t),
+          billingOf(t),
           t.model,
           t.ms,
           t.input,

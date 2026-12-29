@@ -257,3 +257,39 @@
 .usage-controls button:disabled {
   opacity: 0.5;
 }
+.usage-controls > b {
+  margin-right: auto;
+}
+.usage .view-insights {
+  padding: 10px 0;
+  color: var(--accent);
+}
+.insight-item .usage-line {
+  gap: 6px;
+}
+.insight-item span {
+  margin-right: auto;
+}
+.usage .insight-item small {
+  margin: 0;
+  min-width: 32px;
+  text-align: right;
+}
+.insight-item .plan-track {
+  height: 5px;
+  margin: 5px 0 12px;
+}
+.insight-item .plan-track > div {
+  background: var(--accent);
+}
+.insight-ranks > div {
+  max-height: 228px;
+  overflow: auto;
+}
+.usage-activity details label {
+  margin-bottom: 8px;
+}
+.usage-activity details select {
+  color: var(--text-primary);
+  background: var(--island-surface);
+}

@@ -8,6 +8,15 @@ use std::{
     sync::Mutex,
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Billing {
+    Plan,
+    Api,
+    #[default]
+    Unknown,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Record {
@@ -20,6 +29,8 @@ pub struct Record {
     pub input: Option<u64>,
     pub cached: Option<u64>,
     pub output: Option<u64>,
+    #[serde(default)]
+    pub billing: Billing,
     pub api_estimate: Option<f64>,
 }
 
