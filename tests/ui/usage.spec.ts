@@ -57,6 +57,14 @@ test("Usage separates account quotas and API estimates from project activity", a
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   const totals = page.locator(".usage strong");
   await expect(totals).toHaveText(["450", "3", "2", "1m 30s", "$0.42"]);
+  const help = page.getByRole("button", { name: "About Reported tokens" });
+  await help.hover();
+  await expect(page.getByRole("tooltip")).toContainText("small pieces of text");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("tooltip")).toHaveCount(0);
+  await page.getByRole("button", { name: "About Models" }).focus();
+  await expect(page.getByRole("tooltip")).toContainText("AI engines");
+  await page.keyboard.press("Escape");
   await expect(page.locator(".insight-item").first()).toContainText("67%");
   await page.getByText(/Label sessions across dates/).click();
   await page.locator(".usage-activity details select").selectOption("plan");
@@ -64,7 +72,17 @@ test("Usage separates account quotas and API estimates from project activity", a
   await expect(totals).toHaveText(["300", "2", "1", "1m 0s"]);
   await page.getByLabel("Usage project").selectOption("/a");
   await expect(totals).toHaveText(["300", "2", "1", "1m 0s"]);
+  await expect(page.locator(".request-toggle")).not.toBeVisible();
+  await page.getByText("Technical details", { exact: true }).click();
   await expect(page.locator(".usage table tbody tr")).toHaveCount(1);
+  await page.locator(".request-toggle").click();
+  await expect(page.locator(".request-record")).toHaveCount(2);
+  await expect(page.locator(".request-record").first()).toContainText(
+    "Cached input · 80 tokens",
+  );
+  await expect(page.locator(".request-record").first()).toContainText(
+    "plan (your label)",
+  );
 
   await page.getByRole("button", { name: "Export CSV" }).click();
   await expect(page.getByText("Exported 2 turns.")).toBeVisible();

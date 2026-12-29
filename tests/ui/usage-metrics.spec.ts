@@ -134,7 +134,8 @@ test("session labels fill gaps without overriding evidence or assigning prices",
   const api = classify(rows, { abc: "api" });
   expect(api.map(billingOf)).toEqual(["api", "api", "api", "plan"]);
   expect(api[0].apiEstimate).toBeNull();
-  expect(usageCsv(api)).toContain('"Claude","api"');
+  expect(usageCsv(api)).toContain('"Claude","api","yes"');
+  expect(usageCsv(api)).toContain('"Claude","api","no"');
 });
 test("rank projects by reported values, excluding missing prices from shares", () => {
   const rows = [

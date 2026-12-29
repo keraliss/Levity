@@ -8,6 +8,7 @@ export const agents = {
 export type Billing = "plan" | "api" | "unknown";
 export type Turn = {
   billing?: Billing;
+  labeled?: boolean;
   session: string;
   project: string | null;
   agent: keyof typeof agents;
@@ -62,7 +63,7 @@ export const billingOf = (t: Turn): Billing =>
 export function classify(rows: Turn[], labels: Record<string, Billing>) {
   return rows.map((t) =>
     billingOf(t) === "unknown" && labels[t.session]
-      ? { ...t, billing: labels[t.session] }
+      ? { ...t, billing: labels[t.session], labeled: true }
       : t,
   );
 }
@@ -209,7 +210,7 @@ export function usageCsv(rows: Turn[]) {
   }
   return (
     [
-      "ended_utc,session,project,agent,billing,model,duration_ms,input_tokens,cached_input_tokens,output_tokens,estimated_api_usd",
+      "ended_utc,session,project,agent,billing,user_labeled,model,duration_ms,input_tokens,cached_input_tokens,output_tokens,estimated_api_usd",
       ...rows.map((t) =>
         [
           new Date(t.ended).toISOString(),
@@ -217,6 +218,7 @@ export function usageCsv(rows: Turn[]) {
           t.project,
           agentName(t),
           billingOf(t),
+          t.labeled ? "yes" : "no",
           t.model,
           t.ms,
           t.input,

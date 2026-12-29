@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { UsageHelp } from "./UsageHelp";
+import { Fragment, useState } from "react";
 import type { useUsage } from "./useUsage";
 import { isMac } from "./keys";
 import { formatResetTime } from "./chat/ComposerMenu";
@@ -43,7 +44,9 @@ function Plans({ quota, limits, save }: UsageData) {
     .sort((a, b) => Number(!!b.windows.length) - Number(!!a.windows.length));
   return (
     <>
-      <h4>Plan limits across all projects</h4>
+      <h4>
+        Plan limits across all projects <UsageHelp topic="Plan limits" />
+      </h4>
       <div
         className={
           "usage-grid plan-cards" +
@@ -171,7 +174,10 @@ function ApiCosts({ status, limits, save, rows, error, loaded }: UsageData) {
   );
   return (
     <>
-      <h4>Estimated API costs this month · all projects</h4>
+      <h4>
+        Estimated API costs this month · all projects{" "}
+        <UsageHelp topic="API costs" />
+      </h4>
       {!loaded || error ? null : (
         <div className="api-total">
           <b>{billed.length ? dollars(billed) : "No API costs reported"}</b>
@@ -289,7 +295,9 @@ function Rankings({ rows, metric }: { rows: Turn[]; metric: Metric }) {
         const names = ranked.map((r) => r.name.split(/[\\/]/).pop());
         return (
           <div key={title}>
-            <h4>{title}</h4>
+            <h4>
+              {title} <UsageHelp topic={title} />
+            </h4>
             {ranked.map(({ name, value, share }, i) => {
               const short = names[i];
               return (
@@ -384,6 +392,35 @@ export function Usage(data: UsageData) {
   );
 }
 
+function RequestDetails({ rows }: { rows: Turn[] }) {
+  return (
+    <div className="request-details">
+      <p>
+        Session ID <code>{rows[0].session}</code>
+      </p>
+      {rows.map((t, i) => (
+        <div className="request-record" key={i}>
+          <b>{new Date(t.ended).toISOString()}</b>
+          <span>
+            {agentName(t)} · {t.model || "Default model"} · {count(t.ms)} ms
+          </span>
+          <span>Project · {projectName(t)}</span>
+          <span>
+            Billing · {billingOf(t)}
+            {t.labeled ? " (your label)" : ""}
+          </span>
+          <span>Input · {count(t.input)} tokens</span>
+          <span>Cached input · {count(t.cached)} tokens</span>
+          <span>Output · {count(t.output)} tokens</span>
+          <span>
+            API estimate · {t.apiEstimate == null ? "—" : "$" + t.apiEstimate}
+          </span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
 function Activity({
   data: { error, loaded, rows: original },
   labels,
@@ -397,6 +434,7 @@ function Activity({
   api: boolean;
   rows: Turn[];
 }) {
+  const [expanded, expand] = useState<string | null>(null);
   const [result, message] = useState("");
   const [project, setProject] = useState("");
   const [range, setRange] = useState<(typeof ranges)[number]>("7 days");
@@ -445,7 +483,9 @@ function Activity({
         <h4>API session history</h4>
       ) : (
         <div className="usage-controls">
-          <b>Usage by billing type</b>
+          <b>
+            Usage by billing type <UsageHelp topic="Billing type" />
+          </b>
           {(["all", "plan", "api", "unknown"] as const).map((key, i) => (
             <button
               key={key}
@@ -514,6 +554,9 @@ function Activity({
         </p>
       ) : (
         <>
+          <h4>
+            Activity <UsageHelp topic="Activity" />
+          </h4>
           <div className="usage-grid">
             {Object.entries({
               "Reported tokens": count(reported),
@@ -525,7 +568,7 @@ function Activity({
                 : {}),
             }).map(([label, value]) => (
               <div key={label}>
-                {label}
+                {label} <UsageHelp topic={label} />
                 <strong>{value}</strong>
               </div>
             ))}
@@ -537,7 +580,9 @@ function Activity({
             </p>
           )}
           <div className="usage-controls">
-            <b>Where usage goes</b>
+            <b>
+              Usage breakdown <UsageHelp topic="Usage breakdown" />
+            </b>
             {(Object.keys(metrics) as Metric[])
               .filter((k) => k !== "API cost" || costs)
               .map((k) => (
@@ -566,7 +611,8 @@ function Activity({
                 ? "by hour"
                 : range === "All"
                   ? "by month"
-                  : "by day"}
+                  : "by day"}{" "}
+              <UsageHelp topic="Usage over time" />
             </b>
             {previous.length > 0 && (
               <span
@@ -639,21 +685,28 @@ function Activity({
             )}
           </div>
           <details>
-            <summary>Token breakdown &amp; sessions</summary>
+            <summary>Technical details</summary>
+            <h4>
+              Token counts <UsageHelp topic="Token counts" />
+            </h4>
             <p>
               {count(sum(filtered, "input"))} input (including{" "}
               {count(sum(filtered, "cached"))} cached) ·{" "}
               {count(sum(filtered, "output"))} output
             </p>
-            <h4>Sessions · time includes approval waits</h4>
+            <h4>Sessions</h4>
+            <p>
+              Select a date to see each matching request. Times are local in the
+              summary and UTC in the records. A dash means no data was reported.
+            </p>
             <table>
               <thead>
                 <tr>
                   {[
-                    "Last turn",
+                    "Last request",
                     "Project",
                     "Agent / model",
-                    "Turns",
+                    "Requests",
                     "Time",
                     "Tokens",
                     ...(source === "api" || costs ? ["API est."] : []),
@@ -664,25 +717,41 @@ function Activity({
               </thead>
               <tbody>
                 {sessions.map(([id, list]) => (
-                  <tr key={id}>
-                    <td title={id}>
-                      {new Date(list[0].ended).toLocaleString()}
-                    </td>
-                    <td>
-                      {group(list, projectName)
-                        .map(([p]) => p)
-                        .join(", ")}
-                    </td>
-                    <td>
-                      {group(list, (t) => agentName(t) + " / " + modelName(t))
-                        .map(([m]) => m)
-                        .join(", ")}
-                    </td>
-                    <td>{list.length}</td>
-                    <td>{duration(list)}</td>
-                    <td>{count(tokens(list))}</td>
-                    {(source === "api" || costs) && <td>{dollars(list)}</td>}
-                  </tr>
+                  <Fragment key={id}>
+                    <tr>
+                      <td>
+                        <button
+                          className="request-toggle"
+                          aria-expanded={expanded === id}
+                          onClick={() => expand(expanded === id ? null : id)}
+                        >
+                          {expanded === id ? "▾" : "▸"}{" "}
+                          {new Date(list[0].ended).toLocaleString()}
+                        </button>
+                      </td>
+                      <td>
+                        {group(list, projectName)
+                          .map(([p]) => p)
+                          .join(", ")}
+                      </td>
+                      <td>
+                        {group(list, (t) => agentName(t) + " / " + modelName(t))
+                          .map(([m]) => m)
+                          .join(", ")}
+                      </td>
+                      <td>{list.length}</td>
+                      <td>{duration(list)}</td>
+                      <td>{count(tokens(list))}</td>
+                      {(source === "api" || costs) && <td>{dollars(list)}</td>}
+                    </tr>
+                    {expanded === id && (
+                      <tr>
+                        <td colSpan={source === "api" || costs ? 7 : 6}>
+                          <RequestDetails rows={list} />
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
                 ))}
               </tbody>
             </table>

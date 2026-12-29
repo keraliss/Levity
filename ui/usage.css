@@ -293,3 +293,50 @@
   color: var(--text-primary);
   background: var(--island-surface);
 }
+.usage button.usage-help {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  vertical-align: middle;
+  width: 21px;
+  height: 21px;
+  padding: 0;
+  color: var(--text-muted);
+  cursor: help;
+}
+.usage button.usage-help:is(:hover, :focus-visible) {
+  color: var(--accent);
+}
+.usage-tip {
+  position: fixed;
+  z-index: 10000;
+  pointer-events: none;
+  max-width: min(440px, calc(100vw - 24px));
+  background: var(--island-bg-strong);
+  color: var(--text-primary);
+  box-shadow: var(--island-shadow);
+  border: 1px solid var(--island-border-strong);
+  border-radius: 7px;
+  padding: 8px 11px;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.45;
+}
+.usage .request-toggle {
+  text-align: left;
+  color: var(--accent);
+  padding: 3px;
+}
+.request-details {
+  max-height: 300px;
+  overflow: auto;
+  padding: 0 12px;
+  background: var(--island-surface);
+}
+.request-record {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px 16px;
+  border-top: 1px solid var(--island-border);
+  padding: 10px 0;
+}
