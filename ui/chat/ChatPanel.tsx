@@ -798,6 +798,7 @@ export const ChatPanel = memo(function ChatPanel({
   const chipModel = useRef<HTMLSelectElement>(null);
   /** Text of the answer being streamed, for notifications. */
   const answer = useRef("");
+  const woke = useRef(false);
   const names = useRef(new Map<string, string>());
   /** Latest `status` event text of the running turn. */
   const [status, setStatus] = useState("");
@@ -975,6 +976,10 @@ export const ChatPanel = memo(function ChatPanel({
       }
       if (event.type === "state") setState(event.state);
       if (event.type === "assistant_start") answer.current = "";
+      if (event.type === "wake") {
+        answer.current = "";
+        woke.current = true;
+      }
       if (event.type === "delta") answer.current += event.text;
       if (event.type === "tool_call" || event.type === "approval")
         names.current.set(event.callId, event.name);
@@ -1002,11 +1007,18 @@ export const ChatPanel = memo(function ChatPanel({
         }
         if (away()) {
           const text = answer.current.replace(/\s+/g, " ").trim();
-          void notify(
-            title(),
-            text ? (text.length > 80 ? `${text.slice(0, 79)}…` : text) : "Done",
-          ).catch(() => {});
+          // The agent started by itself and has nothing to say.
+          if (text || !woke.current)
+            void notify(
+              title(),
+              text
+                ? text.length > 80
+                  ? `${text.slice(0, 79)}…`
+                  : text
+                : "Done",
+            ).catch(() => {});
         }
+        woke.current = false;
       }
     })
       .then((fn) => {

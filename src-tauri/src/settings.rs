@@ -64,6 +64,8 @@ pub enum Approval {
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub team_enabled: bool,
+    /// Summarize long conversations of the CLI agents earlier than they do themselves.
+    pub save_tokens: bool,
     /// Missing key allows all projects, null disables, an absolute path reserves one root.
     pub team_targets: std::collections::BTreeMap<String, Option<PathBuf>>,
     pub providers: Vec<Provider>,
@@ -153,6 +155,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             team_enabled: true,
+            save_tokens: true,
             team_targets: Default::default(),
             providers: default_providers(),
             default_provider: LOCAL_PROVIDER.into(),

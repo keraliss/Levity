@@ -4,6 +4,7 @@ use crate::agy_cli::{self, AgyMapper};
 use crate::claude_cli::{self, ClaudeMapper};
 use crate::cli::{AgentUsage, CliModel, CliOut, CliProcess, TaskInfo, TaskStatus};
 use crate::codex_cli::{self, CodexMapper};
+use crate::context;
 use crate::platform::HostEnv;
 use crate::providers::{self, Chunk, Image, Message, RequestOptions, ThinkSplitter, ToolCall};
 use crate::pull_request;
@@ -17,7 +18,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, MutexGuard,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -458,6 +459,8 @@ struct Session {
     idle: Mutex<CancellationToken>,
     /// Requests for whichever loop owns the Claude process right now.
     commands: Mutex<Option<mpsc::UnboundedSender<ClaudeCommand>>>,
+    /// Size of the conversation after the last turn, if a summary during a break can save tokens.
+    context: AtomicU64,
     /// Subagents and background tasks, as last reported.
     tasks: Mutex<Vec<TaskInfo>>,
     /// Process group of the running agent CLI (0 = none), to end it synchronously at exit.
@@ -1456,6 +1459,7 @@ impl ChatManager {
                 network_warned: AtomicBool::new(false),
                 idle: Mutex::new(CancellationToken::new()),
                 commands: Mutex::new(None),
+                context: AtomicU64::new(0),
                 tasks: Mutex::new(Vec::new()),
                 cli_pid: Arc::new(AtomicU32::new(0)),
                 closed: AtomicBool::new(false),
@@ -1885,6 +1889,11 @@ fn finish_turn(turn: &Turn, outcome: Result<(), Option<String>>, started: Instan
     if let Some(id) = &progress.open_assistant {
         turn.emit(ChatEvent::AssistantEnd { id: id.clone() });
     }
+    // With an API key the cache lasts minutes only, too short for a summary to help.
+    let context = progress.context_tokens.filter(|_| !progress.api_key);
+    turn.session
+        .context
+        .store(context.unwrap_or(0), Ordering::SeqCst);
     let agent = {
         let mut data = turn.data();
         let partial = progress.partial.trim_end();
@@ -3113,7 +3122,8 @@ async fn claude_turn(
             mcp_cfg.as_deref(),
             turn.guidelines(),
         );
-        let mut proc = CliProcess::spawn(&binary, &args, &turn.cwd).map_err(Some)?;
+        let limit = context::claude_env(&turn.settings);
+        let mut proc = CliProcess::spawn_with(&binary, &args, &turn.cwd, limit).map_err(Some)?;
         proc.write_line(&claude_cli::initialize("levity-init"))
             .await
             .map_err(Some)?;
@@ -3280,6 +3290,8 @@ enum IdleEnd {
     Yield,
     /// The CLI started a turn by itself with this line.
     Woken(String),
+    /// A long conversation takes a break: summarize it while it is still cached.
+    Condense,
     Died(String),
 }
 
@@ -3313,20 +3325,33 @@ async fn watch_claude(turn: &Turn, path: &Path, idle: &CancellationToken) {
                 save(turn, path);
                 return;
             }
-            IdleEnd::Woken(line) => {
+            end => {
                 let cancel = CancellationToken::new();
                 {
                     let mut current = lock(&session.turn);
                     if current.is_some() {
                         // A message is being sent right now: its turn takes over from here.
-                        claude.backlog.push_front(line);
+                        if let IdleEnd::Woken(line) = end {
+                            claude.backlog.push_front(line);
+                        }
                         return;
                     }
                     *current = Some(cancel.clone());
                 }
                 let woken = turn.renew();
                 let started = Instant::now();
-                let text = claude.mapper.wake_reason();
+                let (start, text) = match end {
+                    IdleEnd::Woken(line) => (ClaudeStart::Woken(line), claude.mapper.wake_reason()),
+                    _ => {
+                        // The summary may drop the team rules, like `/compact` by hand.
+                        woken.data().team_rules = None;
+                        (
+                            ClaudeStart::User(context::CONDENSE, &[]),
+                            context::CONDENSED.to_owned(),
+                        )
+                    }
+                };
+                let condensing = matches!(start, ClaudeStart::User(..));
                 woken.data().items.push(ChatItem::Notice {
                     level: Level::Info,
                     text: text.clone(),
@@ -3336,11 +3361,15 @@ async fn watch_claude(turn: &Turn, path: &Path, idle: &CancellationToken) {
                     state: SessionState::Working,
                 });
                 woken.emit(ChatEvent::Wake { text });
-                let end = drive_claude(&woken, claude, ClaudeStart::Woken(line), &cancel).await;
+                let end = drive_claude(&woken, claude, start, &cancel).await;
                 if end.discard {
                     discard_claude(&woken, &mut slot).await;
                 }
                 finish_turn(&woken, end.outcome, started, path);
+                if condensing {
+                    // Once per break, whatever size the CLI reports now.
+                    session.context.store(0, Ordering::SeqCst);
+                }
             }
         }
     }
@@ -3355,6 +3384,10 @@ async fn idle_claude(
     if !claude.asked.is_empty() {
         claude.emit_state(turn, SessionState::Idle);
     }
+    let began = std::time::SystemTime::now();
+    let long = turn.session.context.load(Ordering::SeqCst) >= context::WORTH_CONDENSING;
+    let mut condense_at =
+        (turn.settings.save_tokens && long).then(|| tokio::time::Instant::now() + context::BREAK);
     loop {
         while let Some(line) = claude.backlog.pop_front() {
             if claude_cli::starts_turn(&line) {
@@ -3390,6 +3423,14 @@ async fn idle_claude(
             _ = turn.session.config_changed.notified() => claude.sync_config(turn).await,
             _ = sleep_until(flush_at) => {
                 claude.flush_held(turn);
+                Ok(())
+            }
+            _ = sleep_until(condense_at) => {
+                condense_at = None;
+                let in_time = began.elapsed().is_ok_and(|passed| passed < context::TOO_LATE);
+                if in_time && claude.asked.is_empty() && !turn.session.has_running_tasks() {
+                    return IdleEnd::Condense;
+                }
                 Ok(())
             }
         };
@@ -3512,7 +3553,9 @@ async fn codex_turn(
         }
     }
     let _team_lease = lease;
+    let context_option = context::codex_option(&turn.settings);
     let args = codex_cli::args(&codex_cli::ExecOptions {
+        compact: context_option.as_deref(),
         thread: thread.as_deref(),
         sandbox: if config.sandbox.trim().is_empty() {
             &turn.settings.codex_sandbox
@@ -4371,8 +4414,8 @@ def text_msg(mid, text):
     for piece in text.split("|"):
         out({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":piece}},"parent_tool_use_id":None})
     out({"type":"assistant","message":{"id":mid,"content":[{"type":"text","text":text.replace("|","")}]},"parent_tool_use_id":None})
-def result(sub="success"):
-    out({"type":"result","subtype":sub,"is_error":sub!="success","total_cost_usd":0.01,"usage":{"input_tokens":3,"cache_read_input_tokens":10,"output_tokens":2}})
+def result(sub="success", size=10):
+    out({"type":"result","subtype":sub,"is_error":sub!="success","total_cost_usd":0.01,"usage":{"input_tokens":3,"cache_read_input_tokens":size,"output_tokens":2,"iterations":[{"input_tokens":3,"cache_read_input_tokens":size}]}})
 while True:
     msg = readline()
     if msg is None:
@@ -4396,6 +4439,11 @@ while True:
     elif text == "hello":
         text_msg("m1", "Hi |there")
         result()
+    elif text == "long":
+        text_msg("ml", os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "no limit"))
+        result(size=150000)
+    elif text.startswith("/compact Keep"):
+        result(size=150000)
     elif text == "offline":
         out({"type":"system","subtype":"api_retry","attempt":1,"max_retries":10,"retry_delay_ms":500,"error_status":None,"error":"Can't reach the API server (ENOTFOUND)"})
         out({"type":"result","subtype":"success","is_error":True,"result":"API Error: Can't reach the API server — check your internet or DNS (ENOTFOUND)","usage":{}})
@@ -5306,7 +5354,7 @@ else:
         let lines: Vec<&str> = args.lines().collect();
         assert_eq!(
             lines[0],
-            "exec --json --skip-git-repo-check -s workspace-write -c approval_policy=\"never\" -- -"
+            "exec --json --skip-git-repo-check -s workspace-write -c approval_policy=\"never\" -c model_auto_compact_token_limit=150000 -- -"
         );
         assert!(lines[1].starts_with(
             "exec resume th-1 --json --skip-git-repo-check -c sandbox_mode=\"workspace-write\""
@@ -5744,6 +5792,34 @@ else:
                 _ => None,
             })
             .expect("a task update")
+    }
+
+    #[tokio::test]
+    async fn a_long_claude_chat_is_summarized_once_during_a_break() {
+        let mut chat = ClaudeChat::new(ChatConfig::default());
+        chat.send("long");
+        assert_eq!(said(&chat.turn().await), "233000");
+        let summary = chat.turn().await;
+        assert!(summary.contains(&ChatEvent::Wake {
+            text: context::CONDENSED.into()
+        }));
+        // Not again, although the CLI still reports the old size.
+        tokio::time::sleep(context::BREAK * 3).await;
+        let stored = chat.manager.read_stored(&chat.id).unwrap();
+        let notices = |stored: &StoredConversation| {
+            stored
+                .items
+                .iter()
+                .filter(|i| matches!(i, ChatItem::Notice { wake: true, .. }))
+                .count()
+        };
+        assert_eq!(notices(&stored), 1);
+        chat.send("hello");
+        assert_eq!(said(&chat.turn().await), "Hi there");
+        // A short conversation is left alone.
+        tokio::time::sleep(context::BREAK * 3).await;
+        let stored = chat.manager.read_stored(&chat.id).unwrap();
+        assert_eq!(notices(&stored), 1);
     }
 
     #[tokio::test]
