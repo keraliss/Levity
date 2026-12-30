@@ -606,6 +606,7 @@ pub fn with_network_hint(agent: Agent, error: String) -> String {
 /// Per-turn mutable state shared between the running loop and cleanup after cancel/error.
 #[derive(Default)]
 struct TurnProgress {
+    team: Option<crate::team::Trace>,
     resumed_codex: bool,
     cached: Option<u64>,
     api_key: bool,
@@ -1874,6 +1875,9 @@ fn finish_turn(turn: &Turn, outcome: Result<(), Option<String>>, started: Instan
     let mut record = {
         let data = turn.data();
         crate::usage::Record {
+            team: progress
+                .team
+                .map(|trace| std::mem::take(&mut *lock(&trace))),
             session: data.id.clone(),
             project: turn
                 .has_folder
@@ -3392,7 +3396,10 @@ async fn codex_turn(
     let mut guidelines = turn.guidelines().map(str::to_owned);
     let mut lease = None;
     if let (Some(choice), Some(bridge)) = (team, turn.mcp.as_ref()) {
-        let (budget, instructions) = choice.prepare(&turn.settings, &turn.cwd);
+        let (budget, instructions) = choice.route(&turn.settings, &turn.cwd, |id| {
+            crate::mcp::CliAgentDelegate::resolve_binary(id, &turn.settings).is_ok()
+        });
+        lock(&turn.progress).team = Some(budget.trace.clone());
         let scoped = bridge.team_lease(budget);
         for (name, value) in &mut mcp_headers {
             if name == "Authorization" {

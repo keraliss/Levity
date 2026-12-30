@@ -18,14 +18,48 @@ pub enum Mode {
     Parallel,
 }
 
+#[derive(Default, serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Report {
+    pub eligible: Vec<String>,
+    pub calls: Vec<Call>,
+}
+
+#[derive(serde::Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Call {
+    pub helper: String,
+    pub prompt_chars: usize,
+    pub elapsed_ms: Option<u64>,
+    pub success: Option<bool>,
+}
+
+pub type Trace = std::sync::Arc<std::sync::Mutex<Report>>;
+
 pub struct Budget {
+    pub trace: Trace,
+    questions: Vec<String>,
     root: PathBuf,
     remaining: Vec<&'static str>,
     limit: usize,
 }
 
 impl TeamChoice {
-    pub fn prepare(&self, settings: &Settings, root: &Path) -> (Budget, String) {
+    pub fn route(
+        mut self,
+        settings: &Settings,
+        root: &Path,
+        available: impl Fn(&str) -> bool,
+    ) -> (Budget, String) {
+        self.helpers.retain(|id| {
+            matches!(id.as_str(), "claude" | "agy")
+                && crate::mcp::check_team(settings, id, root).is_ok()
+                && available(id)
+        });
+        self.prepare(settings, root)
+    }
+
+    pub(crate) fn prepare(&self, settings: &Settings, root: &Path) -> (Budget, String) {
         let mut remaining = Vec::new();
         if settings.team_enabled {
             for id in ["claude", "agy"] {
@@ -47,13 +81,24 @@ impl TeamChoice {
         let instructions = if remaining.is_empty() {
             "This turn: work alone. Do not delegate.".to_owned()
         } else {
+            let roles = match remaining.as_slice() {
+                ["claude", "agy"] => {
+                    "Prefer claude for architecture and dependencies, agy for independent testing and regression analysis. Respect explicit user choices."
+                }
+                _ => "Assign the single highest-value independent check.",
+            };
             format!(
-                "This turn: {direction} Handle simple tasks yourself. Use only Levity ask_agent, once per listed helper ({}), read-only. Give each a distinct question, paths and relevant findings, not the transcript. Request a concise answer. You own all edits and verification. If a helper fails, continue locally and report gaps.",
+                "This turn: {direction} Handle simple tasks yourself. Split complex requests into dependencies and independent checks. Keep the critical path local. {roles} Use only Levity ask_agent, once per listed helper ({}), read-only. Give each a distinct question, paths and relevant findings, not the transcript. Request a concise answer. Reconcile conflicting evidence against the code. You own all edits and verification. If a helper fails, continue locally and report gaps.",
                 remaining.join(", ")
             )
         };
         (
             Budget {
+                trace: std::sync::Arc::new(std::sync::Mutex::new(Report {
+                    eligible: remaining.iter().map(|s| s.to_string()).collect(),
+                    calls: Vec::new(),
+                })),
+                questions: Vec::new(),
                 root: root.to_owned(),
                 remaining,
                 limit,
@@ -81,6 +126,11 @@ impl Budget {
         if self.limit == 0 || !self.remaining.iter().any(|id| Some(*id) == target) {
             return Err("Helper unavailable or already used this turn. Continue locally.".into());
         }
+        let question = prompt.trim().to_owned();
+        if self.questions.contains(&question) {
+            return Err("Already delegated this question. Reuse its result.".into());
+        }
+        self.questions.push(question);
         self.remaining.retain(|id| Some(*id) != target);
         self.limit -= 1;
         Ok(())
@@ -100,6 +150,26 @@ pub fn compact_reply(text: String) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn team_routes_only_to_available_helpers_and_reuses_questions() {
+        let choice = || TeamChoice {
+            helpers: vec!["claude".into(), "agy".into()],
+            mode: Mode::Parallel,
+        };
+        let root = Path::new("/work");
+        let settings = Settings::default();
+        let (mut one, rules) = choice().route(&settings, root, |id| id == "agy");
+        assert!(!rules.contains("claude"));
+        assert!(one.claim("claude", root, false, "Check it").is_err());
+        let (mut both, rules) = choice().route(&settings, root, |_| true);
+        assert!(rules.contains("architecture"));
+        both.claim("claude", root, false, "Check it").unwrap();
+        assert!(both.claim("agy", root, false, " Check it ").is_err());
+        both.claim("agy", root, false, "Test it").unwrap();
+        let (_, rules) = choice().route(&settings, root, |_| false);
+        assert!(rules.contains("work alone"));
+    }
 
     #[test]
     fn team_reply_preserves_unicode_and_conclusions() {
@@ -123,7 +193,7 @@ mod tests {
         assert!(b.claim("agy", root, false, &"x".repeat(6001)).is_err());
         assert!(b.claim("gemini", root, false, "test").is_ok());
         assert!(b.claim("agy", root, false, "test").is_err());
-        assert!(b.claim("claude", root, false, "test").is_ok());
+        assert!(b.claim("claude", root, false, "review").is_ok());
         let (mut fresh, _) = choice.prepare(&settings, root);
         assert!(fresh.claim("agy", root, false, "test").is_ok());
     }
@@ -137,7 +207,7 @@ mod tests {
         let root = Path::new("/work");
         let (mut b, _) = choice.prepare(&settings, root);
         assert!(b.claim("codex", root, false, "test").is_err());
-        assert!(b.claim("claude", root, false, "test").is_ok());
+        assert!(b.claim("claude", root, false, "review").is_ok());
         assert!(b.claim("agy", root, false, "test").is_err());
         settings.team_targets.insert("claude".into(), None);
         let (mut b, _) = choice.prepare(&settings, root);

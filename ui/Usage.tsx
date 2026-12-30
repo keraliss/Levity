@@ -422,6 +422,25 @@ function RequestDetails({ rows }: { rows: Turn[] }) {
             {agentName(t)} · {t.model || "Default model"} · {count(t.ms)} ms
           </span>
           <span>Project · {projectName(t)}</span>
+          {t.team && (
+            <span>
+              Available helpers ·{" "}
+              {t.team.eligible.map((id) => agents[id]).join(", ") || "None"} ·{" "}
+              {t.team.calls.length} calls
+            </span>
+          )}
+          {t.team?.calls.map((c) => (
+            <span key={c.helper}>
+              {agents[c.helper]} ·{" "}
+              {c.success == null
+                ? "Unfinished"
+                : c.success
+                  ? "Completed"
+                  : "Failed"}{" "}
+              · {count(c.promptChars)} prompt characters
+              {c.elapsedMs != null && " · " + count(c.elapsedMs) + " ms"}
+            </span>
+          ))}
           <span>
             Billing · {billingOf(t)}
             {t.labeled ? " (your label)" : ""}

@@ -7,6 +7,15 @@ export const agents = {
 };
 export type Billing = "plan" | "api" | "unknown";
 export type Turn = {
+  team?: {
+    eligible: ("claude" | "agy")[];
+    calls: {
+      helper: "claude" | "agy";
+      promptChars: number;
+      elapsedMs: number | null;
+      success: boolean | null;
+    }[];
+  };
   billing?: Billing;
   labeled?: boolean;
   session: string;

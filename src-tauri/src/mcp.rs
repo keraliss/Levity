@@ -130,7 +130,7 @@ impl CliAgentDelegate {
         }
     }
 
-    fn resolve_binary(name: &str, settings: &Settings) -> Result<PathBuf, String> {
+    pub(crate) fn resolve_binary(name: &str, settings: &Settings) -> Result<PathBuf, String> {
         if name == "agy" && !settings.agy_path.trim().is_empty() {
             let p = crate::settings::expand_tilde(&settings.agy_path);
             if p.is_file() {
@@ -1080,7 +1080,7 @@ async fn dispatch_tool(
             let scoped = headers
                 .get("authorization")
                 .filter(|auth| **auth != format!("Bearer {}", bridge.token));
-            if let Some(auth) = scoped {
+            let tracking = if let Some(auth) = scoped {
                 let mut teams = lock(&bridge.teams);
                 let Some(budget) = teams.get_mut(auth) else {
                     return tool_error("This team turn has ended.".into());
@@ -1088,7 +1088,18 @@ async fn dispatch_tool(
                 if let Err(error) = budget.claim(&target, &cwd, allow_edits, &prompt) {
                     return tool_error(error);
                 }
-            }
+                let mut report = lock(&budget.trace);
+                let index = report.calls.len();
+                report.calls.push(crate::team::Call {
+                    helper: normalize_agent(&target).unwrap().into(),
+                    prompt_chars: prompt.chars().count(),
+                    elapsed_ms: None,
+                    success: None,
+                });
+                Some((budget.trace.clone(), index, std::time::Instant::now()))
+            } else {
+                None
+            };
             let req = DelegateRequest {
                 target,
                 prompt,
@@ -1100,7 +1111,12 @@ async fn dispatch_tool(
             };
             let origin = headers.get("x-levity-cwd").map(PathBuf::from);
             let answer = bridge.delegate.ask_agent_from(req, origin).await;
-            match if scoped.is_some() {
+            match if let Some((trace, index, start)) = tracking {
+                // The parent may have finalized its report on cancellation.
+                if let Some(call) = lock(&trace).calls.get_mut(index) {
+                    call.elapsed_ms = Some(start.elapsed().as_millis() as u64);
+                    call.success = Some(answer.is_ok());
+                }
                 answer
                     .map(crate::team::compact_reply)
                     .map_err(crate::team::compact_reply)
@@ -1302,6 +1318,22 @@ mod tests {
             dispatch_tool(&bridge, "ask_agent", &a, &headers).await["isError"],
             true
         );
+        {
+            let teams = lock(&bridge.teams);
+            let report = lock(&teams[&lease.authorization].trace);
+            assert_eq!(report.calls.len(), 2);
+            assert!(
+                report
+                    .calls
+                    .iter()
+                    .all(|c| c.elapsed_ms.is_some() && c.success == Some(true))
+            );
+            assert!(
+                !serde_json::to_string(&*report)
+                    .unwrap()
+                    .contains("Review the tests")
+            );
+        }
         drop(lease);
         assert!(lock(&bridge.teams).is_empty());
         assert_eq!(
