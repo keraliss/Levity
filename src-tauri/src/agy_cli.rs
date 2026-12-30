@@ -458,10 +458,17 @@ pub async fn cli_usage(binary: Option<PathBuf>) -> AgentUsage {
 
 /// Queries `agy models` for the user's live available models, with a fallback list.
 pub async fn cli_models(binary: Option<PathBuf>) -> Vec<CliModel> {
-    let Some(binary) = binary else {
-        return fallback_models();
-    };
-    let mut cmd = Command::new(&binary);
+    if let Some(binary) = binary {
+        if let Some(list) = live_models(&binary).await {
+            return list;
+        }
+    }
+    fallback_models()
+}
+
+// Delegation must never mistake the UI fallback list for account access.
+pub async fn live_models(binary: &std::path::Path) -> Option<Vec<CliModel>> {
+    let mut cmd = Command::new(binary);
     cmd.host_env()
         .arg("models")
         .stdin(Stdio::null())
@@ -480,10 +487,10 @@ pub async fn cli_models(binary: Option<PathBuf>) -> Vec<CliModel> {
     {
         let parsed = parse_models_output(&String::from_utf8_lossy(&out.stdout));
         if parsed.len() > 1 {
-            return parsed;
+            return Some(parsed);
         }
     }
-    fallback_models()
+    None
 }
 
 pub async fn models(binary: Option<PathBuf>) -> Vec<String> {

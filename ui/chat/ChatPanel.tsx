@@ -90,6 +90,9 @@ import {
   questionsOf,
 } from "./Prompt";
 import { startsTurn, Transcript } from "./Transcript";
+import { Team, useTeam } from "./Team";
+import type { Choice } from "./teamPolicy";
+import { handoff } from "../context";
 import "./chat.css";
 
 export type ChatHandle = {
@@ -533,7 +536,12 @@ const codexSandboxes: [string, string][] = [
   ["danger-full-access", "Full access"],
 ];
 
-type Queued = { id: number; text: string; images: ImageAttachment[] };
+type Queued = {
+  team?: Choice;
+  id: number;
+  text: string;
+  images: ImageAttachment[];
+};
 type Command = {
   name: string;
   detail: string;
@@ -799,6 +807,9 @@ export const ChatPanel = memo(function ChatPanel({
   // The agent of a resumed conversation wins over the tab's.
   const kind: ChatAgent = config?.agent ?? agent;
   const isLocal = kind === "local";
+  // A plain chat with a local model has no tools to ask anyone with.
+  const canLead = !isLocal || config?.tools === true;
+  const team = useTeam(canLead ? folder?.path : undefined, settings, kind);
   const kindRef = useRef<ChatAgent>(kind);
   kindRef.current = kind;
 
@@ -894,9 +905,14 @@ export const ChatPanel = memo(function ChatPanel({
       }
     })();
     const reload = () => void load().catch(() => {});
+    const syncSettings = (event: StorageEvent) => {
+      if (event.key === SETTINGS_SAVED) reload();
+    };
+    window.addEventListener("storage", syncSettings);
     window.addEventListener(SETTINGS_SAVED, reload);
     return () => {
       alive = false;
+      window.removeEventListener("storage", syncSettings);
       window.removeEventListener(SETTINGS_SAVED, reload);
     };
   }, []);
@@ -1186,7 +1202,11 @@ export const ChatPanel = memo(function ChatPanel({
   useEffect(() => {
     if (!busy) setStatus("");
   }, [busy]);
-  const send = async (raw: string, attached: ImageAttachment[] = []) => {
+  const send = async (
+    raw: string,
+    attached: ImageAttachment[] = [],
+    choice?: Choice,
+  ) => {
     const text = raw.trim();
     const current = configRef.current;
     if ((!text && !attached.length) || !current) return;
@@ -1206,17 +1226,24 @@ export const ChatPanel = memo(function ChatPanel({
       text,
       images: attached.length ? attached : undefined,
     });
+    const plan = choice ?? team.take();
     stick.current = true;
     setState("working");
     try {
       const id = await ensureSession();
-      await chatSend(id, text, attached, folder?.path);
+      await chatSend(
+        id,
+        text,
+        attached,
+        folder?.path,
+        plan && team.restrict(plan),
+      );
     } catch (e) {
       const message = String(e instanceof Error ? e.message : e);
       if (/still working/i.test(message)) {
         // The agent woke up by itself a moment earlier: send it afterwards.
         dispatch({ type: "unsend", text });
-        enqueueRef.current(text, attached, true);
+        enqueueRef.current(text, attached, true, plan);
         return;
       }
       setState("error");
@@ -1312,9 +1339,15 @@ export const ChatPanel = memo(function ChatPanel({
     text: string,
     attached: ImageAttachment[],
     first = false,
+    choice?: Choice,
   ) => {
     if (!text.trim() && !attached.length) return;
-    const item = { id: ++queueId.current, text, images: attached };
+    const item = {
+      id: ++queueId.current,
+      text,
+      images: attached,
+      team: choice ?? team.take(),
+    };
     setQueue((q) => (first ? [item, ...q] : [...q, item]));
   };
   const enqueueRef = useRef(enqueue);
@@ -1323,7 +1356,7 @@ export const ChatPanel = memo(function ChatPanel({
     if (state !== "idle" || !queue.length) return;
     const [next, ...rest] = queue;
     setQueue(rest);
-    void send(next.text, next.images);
+    void send(next.text, next.images, next.team);
   }, [state, queue]);
 
   /** Index of a UI item in the saved transcript (skips UI-only rows). */
@@ -1608,20 +1641,7 @@ export const ChatPanel = memo(function ChatPanel({
   const retryLast = useStable(retry);
   const handoffMessage = useStable((target: ChatAgent, text: string) => {
     if (!onHandoff) return;
-    const sourceLabel = agentNames[kind];
-    const filesList = touched ? touched.split("\n") : [];
-    const filesNote = filesList.length
-      ? `\n\nFiles touched by ${sourceLabel}:\n${filesList
-          .map((p) => `- \`${p}\``)
-          .join("\n")}`
-      : "";
-    const body =
-      text.length > 16000 ? `${text.slice(0, 16000)}\n…[truncated]` : text;
-    onHandoff(
-      target,
-      `Handoff from ${sourceLabel}:${filesNote}\n\n${body}\n\n`,
-      "insert",
-    );
+    onHandoff(target, handoff(agentNames[kind], text, touched || ""), "insert");
   });
 
   // Auto-grow composer.
@@ -2295,6 +2315,9 @@ export const ChatPanel = memo(function ChatPanel({
                 />
               )}
             </>
+          )}
+          {canLead && folder && (
+            <Team team={team} name={agentNames[kind]} save={saveSettings} />
           )}
           <span className="composer-spacer" />
           {!isLocal && (

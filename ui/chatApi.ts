@@ -239,8 +239,12 @@ export type ChatEvent =
 export type ChatEventPayload = { session: string; event: ChatEvent };
 
 export const settingsGet = () => call<Settings>("settings_get");
-export const settingsSet = (settings: Settings) =>
-  call<null>("settings_set", { settings });
+export const settingsSet = async (settings: Settings) => {
+  const result = await call<null>("settings_set", { settings });
+  // Notify other project windows without copying credentials into storage.
+  localStorage.setItem(SETTINGS_SAVED, String(Date.now()));
+  return result;
+};
 export const modelsList = (providerId: string) =>
   call<string[]>("models_list", { providerId });
 export const cliModels = (args: {
@@ -284,8 +288,10 @@ export const chatSend = (
   text: string,
   images?: ImageAttachment[],
   cwd?: string,
+  team?: import("./chat/teamPolicy").Choice,
 ) =>
   call<null>("chat_send", {
+    ...(team ? { team } : {}),
     id,
     text,
     ...(images?.length ? { images } : {}),

@@ -74,11 +74,33 @@ pub struct McpBridgeInfo {
 
 pub type DelegateFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
 
+pub struct Routing {
+    family: crate::team::Family,
+    tier: crate::team::Tier,
+    trace: crate::team::Trace,
+    index: usize,
+}
+impl Routing {
+    fn record(&self, model: &str) {
+        if let Some(call) = lock(&self.trace).calls.get_mut(self.index) {
+            call.model = Some(model.into());
+        }
+    }
+}
+
 pub trait AgentDelegate: Send + Sync + 'static {
     fn list_agents(&self) -> Vec<AgentAvailability>;
     fn ask_agent(&self, req: DelegateRequest) -> DelegateFuture;
     fn ask_agent_from(&self, req: DelegateRequest, _origin: Option<PathBuf>) -> DelegateFuture {
         self.ask_agent(req)
+    }
+    fn ask_routed(
+        &self,
+        req: DelegateRequest,
+        origin: Option<PathBuf>,
+        _routing: Option<Routing>,
+    ) -> DelegateFuture {
+        self.ask_agent_from(req, origin)
     }
     /// True while a delegated Antigravity child runs. Antigravity reads one shared MCP config,
     /// so its calls cannot carry a per-process depth.
@@ -134,7 +156,7 @@ impl CliAgentDelegate {
         }
     }
 
-    fn resolve_binary(name: &str, settings: &Settings) -> Result<PathBuf, String> {
+    pub(crate) fn resolve_binary(name: &str, settings: &Settings) -> Result<PathBuf, String> {
         if name == "agy" && !settings.agy_path.trim().is_empty() {
             let p = crate::settings::expand_tilde(&settings.agy_path);
             if p.is_file() {
@@ -149,7 +171,7 @@ impl CliAgentDelegate {
     }
 }
 
-fn check_team(settings: &Settings, target: &str, cwd: &Path) -> Result<(), String> {
+pub(crate) fn check_team(settings: &Settings, target: &str, cwd: &Path) -> Result<(), String> {
     if !settings.team_enabled {
         return Err("Team Mode is off. Continue without delegating.".into());
     }
@@ -242,9 +264,18 @@ impl AgentDelegate for CliAgentDelegate {
     }
 
     fn ask_agent_from(&self, req: DelegateRequest, caller_root: Option<PathBuf>) -> DelegateFuture {
+        self.ask_routed(req, caller_root, None)
+    }
+    fn ask_routed(
+        &self,
+        req: DelegateRequest,
+        caller_root: Option<PathBuf>,
+        routing: Option<Routing>,
+    ) -> DelegateFuture {
         let settings = (self.settings_fn)();
         let local_fn = self.local_fn.clone();
         let agy_running = self.agy_running.clone();
+        let settings_fn = self.settings_fn.clone();
         Box::pin(async move {
             if req.depth >= MAX_DELEGATION_DEPTH {
                 return Err(format!(
@@ -272,16 +303,42 @@ impl AgentDelegate for CliAgentDelegate {
             match target {
                 "claude" => {
                     let bin = Self::resolve_binary("claude", &settings)?;
-                    run_claude_once(&bin, &req).await
+                    let model = routing.map(|r| {
+                        let id = r.tier.claude();
+                        r.record(id);
+                        id
+                    });
+                    run_claude_once(&bin, &req, model).await
                 }
                 "agy" => {
                     let bin = Self::resolve_binary("agy", &settings)?;
                     let _running = Running::new(&agy_running);
-                    run_agy_once(&bin, &req).await
+                    if let Some(r) = routing {
+                        let started = std::time::Instant::now();
+                        let mut req = req;
+                        let model =
+                            tokio::time::timeout(req.timeout, hosted_model(&bin, r.tier, r.family))
+                                .await
+                                .map_err(|_| "Antigravity model discovery timed out.")??;
+                        req.timeout = req
+                            .timeout
+                            .checked_sub(started.elapsed())
+                            .ok_or("Antigravity model discovery timed out.")?;
+                        check_team(&settings_fn(), "agy", &req.cwd)?;
+                        r.record(&model);
+                        run_agy_model(&bin, &req, &model).await
+                    } else {
+                        run_agy_once(&bin, &req).await
+                    }
                 }
                 "codex" => {
                     let bin = Self::resolve_binary("codex", &settings)?;
-                    run_codex_once(&bin, &req).await
+                    let effort = routing.map_or("", |r| {
+                        let effort = r.tier.codex_effort();
+                        r.record(&format!("default model, {effort} effort"));
+                        effort
+                    });
+                    run_codex_once(&bin, &req, effort).await
                 }
                 "local" => {
                     let Some(f) = local_fn else {
@@ -326,13 +383,45 @@ async fn send_prompt(stdin: Option<tokio::process::ChildStdin>, prompt: &str) {
     }
 }
 
-async fn run_claude_once(bin: &Path, req: &DelegateRequest) -> Result<String, String> {
+async fn hosted_model(
+    bin: &Path,
+    tier: crate::team::Tier,
+    family: crate::team::Family,
+) -> Result<String, String> {
+    type Catalog = Option<(PathBuf, std::time::Instant, Vec<String>)>;
+    static CACHE: tokio::sync::Mutex<Catalog> = tokio::sync::Mutex::const_new(None);
+    let mut cache = CACHE.lock().await;
+    if cache
+        .as_ref()
+        .is_none_or(|(path, time, _)| path != bin || time.elapsed() >= Duration::from_secs(300))
+    {
+        let list = agy_cli::live_models(bin)
+            .await
+            .ok_or("Cannot verify Antigravity models. Continue locally.")?;
+        *cache = Some((
+            bin.to_owned(),
+            std::time::Instant::now(),
+            list.into_iter().map(|m| m.value).collect(),
+        ));
+    }
+    tier.antigravity(family, cache.as_ref().unwrap().2.iter().map(String::as_str))
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            "No eligible Antigravity model for this family and tier. Continue locally.".into()
+        })
+}
+
+async fn run_claude_once(
+    bin: &Path,
+    req: &DelegateRequest,
+    model: Option<&str>,
+) -> Result<String, String> {
     let mode = if req.allow_edits {
         "acceptEdits"
     } else {
         "plan"
     };
-    let args = vec![
+    let mut args = vec![
         "-p".to_owned(),
         "--output-format".to_owned(),
         "text".to_owned(),
@@ -340,6 +429,9 @@ async fn run_claude_once(bin: &Path, req: &DelegateRequest) -> Result<String, St
         mode.to_owned(),
         "--strict-mcp-config".to_owned(),
     ];
+    if let Some(model) = model {
+        args.extend(["--model".to_owned(), model.to_owned()]);
+    }
     let mut proc = CliProcess::spawn(bin, &args, &req.cwd)?;
     let stdin = proc.stdin.take();
     // Kept outside the timed future so a timeout does not lose it.
@@ -415,6 +507,10 @@ async fn collect_mapped(
 const AGY_ANSWER_DIRECTLY: &str = "Another agent asks you the following and only sees your final message. Read and search files with your file tools as needed, but change nothing and do not run commands: a refused command ends your turn without an answer. If you need the output of a command, say which one. Put the complete answer in that message; do not write an implementation plan or any other file, and do not ask for approval.";
 
 async fn run_agy_once(bin: &Path, req: &DelegateRequest) -> Result<String, String> {
+    run_agy_model(bin, req, "").await
+}
+
+async fn run_agy_model(bin: &Path, req: &DelegateRequest, model: &str) -> Result<String, String> {
     let mode = if req.allow_edits {
         "accept-edits"
     } else {
@@ -429,7 +525,7 @@ async fn run_agy_once(bin: &Path, req: &DelegateRequest) -> Result<String, Strin
     let args = agy_cli::args(&agy_cli::AgyOptions {
         prompt: &prompt,
         conversation: None,
-        model: "",
+        model,
         auto_approve: req.allow_edits,
         mode,
     });
@@ -457,7 +553,7 @@ fn was_refused(line: &str) -> bool {
         })
 }
 
-async fn run_codex_once(bin: &Path, req: &DelegateRequest) -> Result<String, String> {
+async fn run_codex_once(bin: &Path, req: &DelegateRequest, effort: &str) -> Result<String, String> {
     let sandbox = if req.allow_edits {
         "workspace-write"
     } else {
@@ -468,7 +564,7 @@ async fn run_codex_once(bin: &Path, req: &DelegateRequest) -> Result<String, Str
         sandbox,
         approval: "never",
         model: "",
-        effort: "",
+        effort,
         images: &[],
         mcp_url: None,
         mcp_headers: &[],
@@ -479,11 +575,33 @@ async fn run_codex_once(bin: &Path, req: &DelegateRequest) -> Result<String, Str
     collect_mapped("Codex", proc, req, true, |line| mapper.feed_line(line)).await
 }
 
+/// A lead's own credential, with the budget of its current message. Dropping it revokes both, even
+/// on cancellation or spawn failure.
+pub struct TeamLease {
+    bridge: Arc<McpBridge>,
+    pub authorization: String,
+}
+
+impl TeamLease {
+    /// Replaces what is left of the previous message's budget.
+    pub fn set(&self, budget: crate::team::Budget) {
+        lock(&self.bridge.teams).insert(self.authorization.clone(), Some(budget));
+    }
+}
+
+impl Drop for TeamLease {
+    fn drop(&mut self) {
+        lock(&self.bridge.teams).remove(&self.authorization);
+    }
+}
+
 /// Running local MCP server handle. Dropping or calling `shutdown()` stops the listener
 /// and cleans up any synced `~/.gemini/config/mcp_config.json` entry.
 pub struct McpBridge {
     url: String,
     token: String,
+    /// By credential. Without a budget, a credential works like the bridge's own token.
+    teams: Mutex<HashMap<String, Option<crate::team::Budget>>>,
     delegate: Arc<dyn AgentDelegate>,
     stop_tx: watch::Sender<bool>,
     /// Tool calls currently running.
@@ -512,6 +630,7 @@ impl McpBridge {
         let bridge = Arc::new(Self {
             url,
             token,
+            teams: Mutex::new(HashMap::new()),
             delegate,
             stop_tx,
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -546,6 +665,59 @@ impl McpBridge {
         Ok(bridge)
     }
 
+    pub fn team_lease(self: &Arc<Self>) -> TeamLease {
+        let authorization = format!("Bearer {}", uuid::Uuid::new_v4().simple());
+        lock(&self.teams).insert(authorization.clone(), None);
+        TeamLease {
+            bridge: self.clone(),
+            authorization,
+        }
+    }
+
+    /// Every Antigravity process reads the same MCP config, so its calls cannot carry the credential
+    /// of their chat. They belong to the Antigravity message running in that project. With several
+    /// there, one that may still ask `target` answers for it.
+    fn agy_team(&self, cwd: &Path, target: &str) -> Option<String> {
+        let teams = lock(&self.teams);
+        let running: Vec<_> = teams
+            .iter()
+            .filter_map(|(auth, budget)| Some((auth, budget.as_ref()?)))
+            .filter(|(_, budget)| budget.leads("agy", cwd))
+            .collect();
+        running
+            .iter()
+            .find(|(_, budget)| budget.offers(target))
+            .or(running.first())
+            .map(|(auth, _)| (*auth).clone())
+    }
+
+    /// `ask_agent` for the local agent, which runs inside the app instead of calling over HTTP.
+    pub async fn ask_as_team(
+        &self,
+        authorization: &str,
+        cwd: &Path,
+        args: &Value,
+    ) -> Result<String, String> {
+        let headers = HashMap::from([
+            ("authorization".to_owned(), authorization.to_owned()),
+            ("x-levity-caller".to_owned(), "local".to_owned()),
+            (
+                "x-levity-cwd".to_owned(),
+                cwd.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let reply = dispatch_tool(self, "ask_agent", args, &headers).await;
+        let text = reply["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if reply["isError"] == true {
+            Err(text)
+        } else {
+            Ok(text)
+        }
+    }
+
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -574,13 +746,17 @@ impl McpBridge {
 
     /// Builds an inline JSON string for Claude Code's `--mcp-config`.
     pub fn claude_mcp_config(&self, cwd: &Path) -> String {
+        self.claude_mcp_config_as(&format!("Bearer {}", self.token), cwd)
+    }
+
+    pub fn claude_mcp_config_as(&self, authorization: &str, cwd: &Path) -> String {
         json!({
             "mcpServers": {
                 "levity": {
                     "type": "http",
                     "url": self.url,
                     "headers": {
-                        "Authorization": format!("Bearer {}", self.token),
+                        "Authorization": authorization,
                         "X-Levity-Caller": "claude",
                         "X-Levity-Cwd": cwd.to_string_lossy(),
                         "X-Levity-Depth": "0"
@@ -743,6 +919,14 @@ fn tool_definitions(local: bool) -> Value {
                         "type": "string",
                         "description": "Clear, self-contained task, question, or review request for the target agent."
                     },
+                    "hosted_family": {
+                        "type":"string","enum":["auto","gemini","claude","gpt"],
+                        "description":"Only for agy in Team Mode. Choose a model family on the Antigravity account. Omit for direct agents."
+                    },
+                    "model_tier": {
+                        "type":"string", "enum":["fast","standard","deep"],
+                        "description":"Team Mode only. Default fast for small checks, standard for analysis, deep for difficult reasoning."
+                    },
                     "allow_edits": {
                         "type": "boolean",
                         "description": "Allow the target agent to edit files or run mutating commands. Defaults to false (read-only plan mode)."
@@ -825,7 +1009,10 @@ async fn handle_connection(stream: TcpStream, bridge: Arc<McpBridge>) -> Result<
     }
 
     let expected_auth = format!("Bearer {}", bridge.token);
-    if headers.get("authorization").map(String::as_str) != Some(expected_auth.as_str()) {
+    if !headers
+        .get("authorization")
+        .is_some_and(|auth| auth == &expected_auth || lock(&bridge.teams).contains_key(auth))
+    {
         send_http(&mut write_half, 401, "Unauthorized", &[], b"Unauthorized").await?;
         return Ok(());
     }
@@ -1084,6 +1271,57 @@ async fn dispatch_tool(
                 Ok(cwd) => cwd,
                 Err(message) => return tool_error(message),
             };
+            let mut origin = headers.get("x-levity-cwd").map(PathBuf::from);
+            let scoped = headers
+                .get("authorization")
+                .filter(|auth| **auth != format!("Bearer {}", bridge.token))
+                .cloned()
+                .or_else(|| {
+                    (caller.as_deref() == Some("agy"))
+                        .then(|| bridge.agy_team(&cwd, &target))
+                        .flatten()
+                });
+            let tracking = {
+                let mut teams = lock(&bridge.teams);
+                let budget = match scoped.map(|auth| teams.get_mut(&auth)) {
+                    Some(None) => return tool_error("This team turn has ended.".into()),
+                    Some(Some(budget)) => budget.as_mut(),
+                    None => None,
+                };
+                if let Some(budget) = budget {
+                    origin.get_or_insert_with(|| budget.root().to_owned());
+                    let family = match budget
+                        .family(&target, args.get("hosted_family").and_then(Value::as_str))
+                    {
+                        Ok(f) => f,
+                        Err(e) => return tool_error(e),
+                    };
+                    let tier = match budget.tier(args.get("model_tier").and_then(Value::as_str)) {
+                        Ok(t) => t,
+                        Err(e) => return tool_error(e),
+                    };
+                    if let Err(error) = budget.claim(&target, &cwd, allow_edits, &prompt) {
+                        return tool_error(error);
+                    }
+                    let mut report = lock(&budget.trace);
+                    let index = report.calls.len();
+                    report.calls.push(crate::team::Call {
+                        helper: normalize_agent(&target).unwrap().into(),
+                        model: None,
+                        prompt_chars: prompt.chars().count(),
+                        elapsed_ms: None,
+                        success: None,
+                    });
+                    Some((
+                        budget.trace.clone(),
+                        index,
+                        std::time::Instant::now(),
+                        (tier, family),
+                    ))
+                } else {
+                    None
+                }
+            };
             let req = DelegateRequest {
                 target,
                 prompt,
@@ -1093,8 +1331,27 @@ async fn dispatch_tool(
                 caller,
                 depth,
             };
-            let origin = headers.get("x-levity-cwd").map(PathBuf::from);
-            match bridge.delegate.ask_agent_from(req, origin).await {
+            let routing = tracking
+                .as_ref()
+                .map(|(trace, index, _, (tier, family))| Routing {
+                    family: *family,
+                    trace: trace.clone(),
+                    index: *index,
+                    tier: *tier,
+                });
+            let answer = bridge.delegate.ask_routed(req, origin, routing).await;
+            match if let Some((trace, index, start, _)) = tracking {
+                // The parent may have finalized its report on cancellation.
+                if let Some(call) = lock(&trace).calls.get_mut(index) {
+                    call.elapsed_ms = Some(start.elapsed().as_millis() as u64);
+                    call.success = Some(answer.is_ok());
+                }
+                answer
+                    .map(crate::team::compact_reply)
+                    .map_err(crate::team::compact_reply)
+            } else {
+                answer
+            } {
                 Ok(text) => json!({
                     "content": [{ "type": "text", "text": if text.is_empty() { "(empty reply)".to_owned() } else { text } }],
                     "isError": false
@@ -1244,6 +1501,143 @@ mod tests {
                 Ok(format!("reply from {target} (allow_edits={allow_edits})"))
             })
         }
+    }
+
+    #[tokio::test]
+    async fn team_lease_scopes_calls_and_expires() {
+        let fake = Arc::new(FakeDelegate {
+            seen: Mutex::default(),
+        });
+        let bridge = Arc::new(McpBridge {
+            url: String::new(),
+            token: "regular".into(),
+            delegate: fake.clone(),
+            teams: Mutex::default(),
+            stop_tx: watch::channel(false).0,
+            in_flight: Arc::default(),
+            cancels: Mutex::default(),
+            agy_config_path: Mutex::default(),
+        });
+        let root = tempfile::tempdir().unwrap();
+        let choice: crate::team::TeamChoice = serde_json::from_value(json!({
+            "helpers": ["claude", "agy"], "mode": "parallel"
+        }))
+        .unwrap();
+        let lease = bridge.team_lease();
+        lease.set(
+            choice
+                .prepare("codex", &crate::settings::Settings::default(), root.path())
+                .0,
+        );
+        let headers = HashMap::from([
+            ("authorization".to_string(), lease.authorization.clone()),
+            (
+                "x-levity-cwd".to_string(),
+                root.path().to_string_lossy().into_owned(),
+            ),
+        ]);
+        let a = json!({"agent":"agy","prompt":"Review the tests"});
+        let b = json!({"agent":"claude","prompt":"Inspect the implementation"});
+        let (first, second) = tokio::join!(
+            dispatch_tool(&bridge, "ask_agent", &a, &headers),
+            dispatch_tool(&bridge, "ask_agent", &b, &headers)
+        );
+        assert_eq!(first["isError"], false);
+        assert_eq!(second["isError"], false);
+        assert_eq!(
+            dispatch_tool(&bridge, "ask_agent", &a, &headers).await["isError"],
+            true
+        );
+        {
+            let teams = lock(&bridge.teams);
+            let report = lock(&teams[&lease.authorization].as_ref().unwrap().trace);
+            assert_eq!(report.calls.len(), 2);
+            assert!(
+                report
+                    .calls
+                    .iter()
+                    .all(|c| c.elapsed_ms.is_some() && c.success == Some(true))
+            );
+            assert!(
+                !serde_json::to_string(&*report)
+                    .unwrap()
+                    .contains("Review the tests")
+            );
+        }
+        drop(lease);
+        assert!(lock(&bridge.teams).is_empty());
+        assert_eq!(
+            dispatch_tool(&bridge, "ask_agent", &b, &headers).await["isError"],
+            true
+        );
+        assert_eq!(fake.seen.lock().unwrap().len(), 2);
+
+        // Antigravity only has the shared token: its project finds the running message.
+        let choice: crate::team::TeamChoice = serde_json::from_value(json!({
+            "helpers": ["claude", "codex"], "mode": "parallel"
+        }))
+        .unwrap();
+        let prepare = || {
+            choice
+                .prepare("agy", &crate::settings::Settings::default(), root.path())
+                .0
+        };
+        let shared = HashMap::from([
+            ("authorization".to_string(), "Bearer regular".to_string()),
+            ("x-levity-caller".to_string(), "agy".to_string()),
+        ]);
+        let ask = |agent: &str, cwd: &Path, edits: bool| json!({"agent": agent, "prompt": format!("Check {agent}"), "cwd": cwd, "allow_edits": edits});
+        let call = async |args: Value| dispatch_tool(&bridge, "ask_agent", &args, &shared).await;
+        let lease = bridge.team_lease();
+        lease.set(prepare());
+        assert_eq!(
+            call(ask("claude", root.path(), true)).await["isError"],
+            true
+        );
+        assert_eq!(
+            call(ask("claude", root.path(), false)).await["isError"],
+            false
+        );
+        assert_eq!(
+            call(ask("claude", root.path(), false)).await["isError"],
+            true
+        );
+        // The next message starts afresh, on the same credential.
+        lease.set(prepare());
+        assert_eq!(
+            call(ask("claude", root.path(), false)).await["isError"],
+            false
+        );
+        // Other projects, and Antigravity outside a Levity chat, are not part of this team.
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(
+            call(ask("claude", other.path(), true)).await["isError"],
+            false
+        );
+        drop(lease);
+        assert_eq!(
+            call(ask("claude", root.path(), true)).await["isError"],
+            false
+        );
+
+        // The local agent calls from inside the app.
+        let lease = bridge.team_lease();
+        lease.set(
+            choice
+                .prepare("local", &crate::settings::Settings::default(), root.path())
+                .0,
+        );
+        let local = async || {
+            bridge
+                .ask_as_team(
+                    &lease.authorization,
+                    root.path(),
+                    &ask("codex", root.path(), false),
+                )
+                .await
+        };
+        assert!(local().await.unwrap().contains("reply from codex"));
+        assert!(local().await.is_err());
     }
 
     #[tokio::test]
@@ -1701,6 +2095,75 @@ mod tests {
             caller: None,
             depth: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn team_helpers_receive_explicit_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let delegate = fake_agy(
+            dir.path(),
+            r#"
+if [ "$1" = models ]; then
+  echo "gemini-4-neon-high  Neon"
+  echo "gemini-4-helium  Helium"
+  echo "claude-sonnet-5-medium  Hosted Claude"
+  echo "gpt-oss-120b  Hosted GPT"
+  exit 0
+fi
+echo "$@" > args
+echo '{"event":"result","result":{"response":"OK"}}'
+"#,
+        );
+        let trace = crate::team::Trace::default();
+        lock(&trace).calls.push(crate::team::Call {
+            helper: "agy".into(),
+            model: None,
+            prompt_chars: 1,
+            elapsed_ms: None,
+            success: None,
+        });
+        let request = agy_request(dir.path(), Duration::from_secs(10));
+        let routing = Routing {
+            tier: crate::team::Tier::Fast,
+            family: crate::team::Family::Gemini,
+            index: 0,
+            trace: trace.clone(),
+        };
+        delegate
+            .ask_routed(request.clone(), Some(dir.path().into()), Some(routing))
+            .await
+            .unwrap();
+        assert_eq!(
+            lock(&trace).calls[0].model.as_deref(),
+            Some("gemini-4-helium")
+        );
+        let args = || std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert!(args().contains("--model gemini-4-helium"));
+        for (family, expected) in [
+            (crate::team::Family::Claude, "claude-sonnet-5-medium"),
+            (crate::team::Family::Gpt, "gpt-oss-120b"),
+        ] {
+            let routing = Routing {
+                tier: crate::team::Tier::Standard,
+                family,
+                index: 0,
+                trace: trace.clone(),
+            };
+            delegate
+                .ask_routed(request.clone(), Some(dir.path().into()), Some(routing))
+                .await
+                .unwrap();
+            assert!(args().contains(&format!("--model {expected}")));
+            assert_eq!(lock(&trace).calls[0].model.as_deref(), Some(expected));
+        }
+        run_claude_once(&dir.path().join("agy"), &request, Some("sonnet"))
+            .await
+            .unwrap();
+        assert!(args().contains("--model sonnet"));
+        run_claude_once(&dir.path().join("agy"), &request, None)
+            .await
+            .unwrap();
+        assert!(!args().contains("--model"));
     }
 
     #[tokio::test]

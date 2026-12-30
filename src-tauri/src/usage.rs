@@ -21,6 +21,8 @@ pub enum Billing {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team: Option<crate::team::Report>,
     pub session: String,
     pub project: Option<String>,
     pub agent: Agent,
@@ -207,6 +209,7 @@ mod tests {
         let d = temp.path();
         let path = d.join(LOG);
         let mut r = Record {
+            team: None,
             session: "demo".into(),
             project: None,
             agent: Agent::Codex,

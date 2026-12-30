@@ -1,3 +1,4 @@
+import { UsageRing } from "./UsageRing";
 import { UsageHelp } from "./UsageHelp";
 import { UsagePrivacy } from "./UsagePrivacy";
 import { labelKey } from "./useUsage";
@@ -300,35 +301,20 @@ function Rankings({ rows, metric }: { rows: Turn[]; metric: Metric }) {
             <h4>
               {title} <UsageHelp topic={title} />
             </h4>
-            {ranked.map(({ name, value, share }, i) => {
-              const short = names[i];
-              return (
-                <div key={name} className="insight-item">
-                  <div className="usage-line">
-                    <span
-                      title={title === "Projects" ? folderName(name) : name}
-                    >
-                      {title === "Projects" &&
-                      short &&
-                      names.indexOf(short) === names.lastIndexOf(short)
-                        ? short
-                        : title === "Projects"
-                          ? folderName(name) + " · " + (i + 1)
-                          : name}
-                    </span>
-                    <b>{displayValue(value, metric)}</b>
-                    {share != null && (
-                      <small>
-                        {share > 0 && share < 1 ? "<1" : Math.round(share)}%
-                      </small>
-                    )}
-                  </div>
-                  <div className="plan-track">
-                    <div style={{ width: (share ?? 0) + "%" }} />
-                  </div>
-                </div>
-              );
-            })}
+            <UsageRing
+              title={title}
+              metric={metric}
+              items={ranked.map((item, i) => {
+                const short = names[i];
+                const label =
+                  title !== "Projects"
+                    ? item.name
+                    : short && names.indexOf(short) === names.lastIndexOf(short)
+                      ? short
+                      : folderName(item.name) + " · " + (i + 1);
+                return { ...item, label };
+              })}
+            />
           </div>
         );
       })}
@@ -422,6 +408,26 @@ function RequestDetails({ rows }: { rows: Turn[] }) {
             {agentName(t)} · {t.model || "Default model"} · {count(t.ms)} ms
           </span>
           <span>Project · {projectName(t)}</span>
+          {t.team && (
+            <span>
+              Available helpers ·{" "}
+              {t.team.eligible.map((id) => agents[id]).join(", ") || "None"} ·{" "}
+              {t.team.calls.length} calls
+            </span>
+          )}
+          {t.team?.calls.map((c) => (
+            <span key={c.helper}>
+              {c.helper === "agy" ? "Antigravity" : agents[c.helper]}
+              {c.model && " · Requested " + c.model} ·{" "}
+              {c.success == null
+                ? "Unfinished"
+                : c.success
+                  ? "Completed"
+                  : "Failed"}{" "}
+              · {count(c.promptChars)} prompt characters
+              {c.elapsedMs != null && " · " + count(c.elapsedMs) + " ms"}
+            </span>
+          ))}
           <span>
             Billing · {billingOf(t)}
             {t.labeled ? " (your label)" : ""}

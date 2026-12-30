@@ -71,6 +71,10 @@ test("Usage separates account quotas and API estimates from project activity", a
   ).toHaveCount(2);
   await expect(page.locator(".usage-axis")).toContainText("Claude 2");
   await expect(page.locator(".usage-axis")).toContainText("Codex 1");
+  const ring = page.getByRole("img", { name: /Agents by Requests/ });
+  await expect(ring).toHaveAccessibleName(/Claude 67%/);
+  await ring.locator("..").locator(".insight-item").last().focus();
+  await expect(ring).toHaveAccessibleName(/Codex 33%/);
   const help = page.getByRole("button", { name: "About Reported tokens" });
   await help.hover();
   await expect(page.getByRole("tooltip")).toContainText("small pieces of text");

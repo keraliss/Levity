@@ -264,27 +264,70 @@
   padding: 10px 0;
   color: var(--accent);
 }
-.insight-item .usage-line {
+.usage-ring {
+  position: relative;
+  width: 132px;
+  max-width: 100%;
+  aspect-ratio: 1;
+  margin: 10px auto 16px;
+}
+.usage-ring svg {
+  display: block;
+  width: 100%;
+}
+.usage-ring > div {
+  position: absolute;
+  inset: 16%;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  text-align: center;
+  gap: 2px;
+}
+.usage-ring b {
+  font-size: 22px;
+  letter-spacing: -0.03em;
+  color: var(--text-primary);
+}
+.usage-ring span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+}
+.usage-legend {
+  max-height: 160px;
+  overflow: auto;
+}
+.usage-legend .insight-item {
   gap: 6px;
+  padding: 7px 4px;
+  margin: 0;
+  border-radius: 5px;
+}
+.insight-item:is(:hover, :focus-visible) {
+  background: var(--island-surface);
+}
+.insight-item:focus-visible {
+  outline: 1px solid var(--accent);
+  outline-offset: -1px;
+}
+.insight-item i {
+  flex: 0 0 8px;
+  height: 8px;
+  border-radius: 50%;
 }
 .insight-item span {
   margin-right: auto;
+}
+.insight-item b {
+  color: var(--text-primary);
+  font-weight: 500;
 }
 .usage .insight-item small {
   margin: 0;
   min-width: 32px;
   text-align: right;
-}
-.insight-item .plan-track {
-  height: 5px;
-  margin: 5px 0 12px;
-}
-.insight-item .plan-track > div {
-  background: var(--accent);
-}
-.insight-ranks > div {
-  max-height: 228px;
-  overflow: auto;
 }
 .usage-activity details label {
   margin-bottom: 8px;

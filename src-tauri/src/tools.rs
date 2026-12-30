@@ -18,6 +18,8 @@ pub struct ToolContext {
     pub cwd: PathBuf,
     pub client: reqwest::Client,
     pub delegate: Option<Arc<dyn crate::mcp::AgentDelegate>>,
+    /// The bridge and this message's team credential, when a team rules delegation.
+    pub team: Option<(Arc<crate::mcp::McpBridge>, String)>,
 }
 
 pub struct ToolOutput {
@@ -153,6 +155,8 @@ pub fn specs_with_bridge(include_agent_bridge: bool) -> Vec<Value> {
                 "agent": {"type": "string", "enum": ["claude", "agy", "antigravity", "codex"], "description": "Target agent to invoke"},
                 "prompt": {"type": "string", "description": "Clear, self-contained task or question for the target agent"},
                 "allow_edits": {"type": "boolean", "description": "Allow target agent to edit files or run commands (default false: read-only plan mode)"},
+                "model_tier": {"type": "string", "enum": ["fast", "standard", "deep"], "description": "Team Mode only. How capable the helper should be (default fast)"},
+                "hosted_family": {"type": "string", "enum": ["auto", "gemini", "claude", "gpt"], "description": "Team Mode only, for agy: model family to use"},
                 "timeout_seconds": {"type": "integer", "description": "Max seconds to wait (default 180, range 15-600)"}
             }),
             &["agent", "prompt"],
@@ -1157,6 +1161,9 @@ async fn ask_agent_tool(args: &Value, ctx: &ToolContext) -> Result<String, Strin
     };
     let target = required(args, "agent")?.to_owned();
     let prompt = required(args, "prompt")?.to_owned();
+    if let Some((bridge, authorization)) = &ctx.team {
+        return bridge.ask_as_team(authorization, &ctx.cwd, args).await;
+    }
     let allow_edits = bool_arg(args, "allow_edits");
     let timeout_secs = int_arg(args, "timeout_seconds")
         .unwrap_or(180)
@@ -1183,6 +1190,7 @@ mod tests {
             cwd: dir.to_owned(),
             client: reqwest::Client::new(),
             delegate: None,
+            team: None,
         }
     }
 
@@ -1429,6 +1437,7 @@ mod tests {
             cwd: dir.path().to_owned(),
             client: reqwest::Client::new(),
             delegate: Some(Arc::new(MockDelegate)),
+            team: None,
         };
         let list = execute("list_agents", &json!({}), &c).await;
         assert!(
