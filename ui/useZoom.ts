@@ -1,12 +1,14 @@
 import { useEffect, useState } from "react";
-import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { desktop } from "./ipc";
 import { hasModifier } from "./keys";
 import { nextZoom, zoomAction, zoomPercent, type ZoomAction } from "./zoom";
 
+// The name is from when this zoomed the whole window. Kept, so that the size
+// someone chose then still counts.
 const key = "levity.windowZoom";
 
-export function useZoom(report: (message: string) => void) {
+/** Changes the size of the text only: panels keep the width they were given. */
+export function useZoom() {
   const [percent, setPercent] = useState(() =>
     zoomPercent(localStorage.getItem(key)),
   );
@@ -31,19 +33,15 @@ export function useZoom(report: (message: string) => void) {
     return () => window.removeEventListener("keydown", handle, true);
   }, []);
   useEffect(() => {
-    if (!desktop) return;
-    let current = true;
-    getCurrentWebview()
-      .setZoom(percent / 100)
-      .then(() => {
-        if (current) localStorage.setItem(key, String(percent));
-      })
-      .catch((e) => {
-        if (current) report("Could not change window zoom. " + String(e));
-      });
-    return () => {
-      current = false;
-    };
-  }, [percent, report]);
+    // Every font size in the styles is multiplied by this (vite.config.ts).
+    document.documentElement.style.setProperty(
+      "--text-scale",
+      String(percent / 100),
+    );
+    localStorage.setItem(key, String(percent));
+  }, [percent]);
   return change;
 }
+
+export const textScale = () =>
+  Number(document.documentElement.style.getPropertyValue("--text-scale") || 1);

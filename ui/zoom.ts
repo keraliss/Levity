@@ -18,10 +18,10 @@ export function zoomAction(
 
 export function zoomPercent(raw: string | null) {
   const n = Number(raw);
-  return Number.isInteger(n) && n >= 75 && n <= 200 && n % 5 === 0 ? n : 100;
+  return Number.isInteger(n) && n >= 75 && n <= 150 && n % 5 === 0 ? n : 100;
 }
 
 export function nextZoom(n: number, action: ZoomAction) {
   if (action === "reset") return 100;
-  return Math.min(200, Math.max(75, n + (action === "in" ? 5 : -5)));
+  return Math.min(150, Math.max(75, n + (action === "in" ? 5 : -5)));
 }
