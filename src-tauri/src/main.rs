@@ -2123,6 +2123,15 @@ async fn usage_history(app: tauri::AppHandle) -> Reply<Vec<usage::Record>> {
     blocking(move || app.state::<ChatManager>().usage_history()).await
 }
 
+#[tauri::command]
+async fn usage_prices(
+    app: tauri::AppHandle,
+    refresh: Option<bool>,
+) -> Reply<Option<usage::prices::PriceCache>> {
+    let dir = app.state::<AppData>().0.clone();
+    Ok(usage::prices::load_or_refresh(dir, refresh.unwrap_or(false)).await)
+}
+
 /// Subscription / account quota usage for `claude` / `codex` / `agy`.
 #[tauri::command]
 async fn cli_usage(
@@ -2399,6 +2408,7 @@ fn main() {
             cli_models,
             cli_usage,
             usage_history,
+            usage_prices,
             usage_privacy,
             usage_desktop::export_usage,
             #[cfg(target_os = "macos")]

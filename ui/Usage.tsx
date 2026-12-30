@@ -1,5 +1,6 @@
 import { UsageRing } from "./UsageRing";
 import { UsageHelp } from "./UsageHelp";
+import { Breakdown, Highlights, Hours, ValueCard } from "./UsageBreakdown";
 import { UsagePrivacy } from "./UsagePrivacy";
 import { labelKey } from "./useUsage";
 import { Fragment, useState, useEffect } from "react";
@@ -23,6 +24,9 @@ import {
   sum,
   duration,
   dollars,
+  formatUsd,
+  simulatedApiCost,
+  simulatedApiValue,
   group,
   chart,
   usageCsv,
@@ -441,14 +445,26 @@ function RequestDetails({ rows }: { rows: Turn[] }) {
           <span>
             API estimate · {t.apiEstimate == null ? "—" : "$" + t.apiEstimate}
           </span>
+          {t.apiEstimate == null && simulatedApiCost(t) != null && (
+            <span>Simulated API value · {formatUsd(simulatedApiCost(t))}</span>
+          )}
         </div>
       ))}
     </div>
   );
 }
 
+/** The totals that are compared with the period before. */
+const compared: Record<string, (rows: Turn[]) => number | null> = {
+  "Reported tokens": tokens,
+  Requests: metrics.Requests,
+  Sessions: (rows) => group(rows, (t) => t.session).length,
+  "Time on requests": metrics.Time,
+  "API estimate": metrics["API cost"],
+};
+
 function Activity({
-  data: { error, loaded, rows: original },
+  data: { error, loaded, rows: original, prices },
   labels,
   update,
   api,
@@ -476,15 +492,19 @@ function Activity({
   const initial = chart(selected, range, now, api ? "API cost" : "Requests");
   const { filtered, previous, before, until } = initial;
   const costs = sum(filtered, "apiEstimate") != null;
+  const hasValue = !api && simulatedApiValue(filtered).total != null;
   const reported = tokens(filtered);
   const metric: Metric =
     choice &&
     (choice !== "API cost" || costs) &&
+    (choice !== "API value" || hasValue) &&
     (choice !== "Tokens" || reported)
       ? choice
       : api && costs
         ? "API cost"
-        : "Requests";
+        : hasValue
+          ? "API value"
+          : "Requests";
   const measure = metrics[metric];
   const bars =
     metric === (api ? "API cost" : "Requests")
@@ -611,150 +631,9 @@ function Activity({
               </span>
             </h3>
           )}
-          <div className="usage-trend">
-            <div className="usage-controls">
-              <b>
-                Activity over time <UsageHelp topic="Usage breakdown" />
-              </b>
-              {(Object.keys(metrics) as Metric[])
-                .filter((k) => k !== "API cost" || costs)
-                .map((k) => (
-                  <button
-                    key={k}
-                    disabled={k === "Tokens" && !reported}
-                    aria-pressed={metric === k}
-                    onClick={() => choose(k)}
-                  >
-                    {k}
-                  </button>
-                ))}
-            </div>
-            <div className="usage-line chart-title">
-              <b>
-                {metric}{" "}
-                {range === "Today"
-                  ? "by hour"
-                  : range === "All"
-                    ? "by month"
-                    : "by day"}{" "}
-                <UsageHelp topic="Usage over time" />
-              </b>
-              {previous.length > 0 && (
-                <span
-                  title={
-                    before.toLocaleDateString() + " – " + until.toLocaleString()
-                  }
-                >
-                  {change(measure(filtered), measure(previous))} vs. previous
-                  period ({displayValue(measure(previous), metric)})
-                </span>
-              )}
-            </div>
-            <div
-              className="usage-bars"
-              role="group"
-              aria-label={metric + " over time"}
-            >
-              {bars.map(({ label, value, empty, prior, items }, index) => {
-                const segments = assistants
-                  .map((a) => ({
-                    ...a,
-                    amount: measure(items.filter((t) => t.agent === a.id)) ?? 0,
-                  }))
-                  .filter((a) => a.amount > 0);
-                return (
-                  <div
-                    key={label}
-                    title={
-                      label +
-                      " · " +
-                      (empty
-                        ? "No requests"
-                        : displayValue(value, metric) + " " + metric) +
-                      segments
-                        .map(
-                          (a) =>
-                            " · " +
-                            a.name +
-                            " " +
-                            displayValue(a.amount, metric),
-                        )
-                        .join("") +
-                      (previous.length
-                        ? " · previous " + displayValue(prior, metric)
-                        : "")
-                    }
-                  >
-                    {bars.length <= 7 && !empty && value != null && (
-                      <b
-                        style={{
-                          bottom:
-                            (Math.max(value, prior ?? 0) / scale) * 100 + "%",
-                        }}
-                      >
-                        {metric === "API cost" || metric === "Time"
-                          ? displayValue(value, metric)
-                          : value.toLocaleString(undefined, {
-                              notation: "compact",
-                              maximumFractionDigits: 1,
-                            })}
-                      </b>
-                    )}
-                    {(bars.length <= 7 ||
-                      index % Math.ceil(bars.length / 6) === 0) && (
-                      <small>{label}</small>
-                    )}
-                    {previous.length > 0 && (
-                      <span
-                        className="usage-prior"
-                        style={{ height: ((prior ?? 0) / scale) * 100 + "%" }}
-                      />
-                    )}
-                    <span
-                      className="usage-stack"
-                      style={{ height: ((value ?? 0) / scale) * 100 + "%" }}
-                    >
-                      {segments.map((a) => (
-                        <i
-                          key={a.id}
-                          style={{
-                            height: (a.amount / (value || 1)) * 100 + "%",
-                            background: "var(--dot-" + a.id + ")",
-                          }}
-                        />
-                      ))}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
-            <div className="usage-axis">
-              {assistants.map((a) => (
-                <span key={a.id}>
-                  <i style={{ background: "var(--dot-" + a.id + ")" }} />
-                  {a.name} <b>{displayValue(a.value, metric)}</b>
-                </span>
-              ))}
-              {previous.length > 0 && (
-                <span>
-                  <i />
-                  Previous period
-                </span>
-              )}
-            </div>
-          </div>
-          <h4>Where you used AI</h4>
-          <Rankings rows={filtered} metric={metric} />
-          {(metric === "Tokens" || metric === "API cost") && (
-            <small>
-              Shares use reported{" "}
-              {metric === "Tokens" ? "tokens" : "API estimates"} only. A dash
-              means unavailable.
-            </small>
+          {hasValue && (
+            <ValueCard rows={filtered} updatedAt={prices?.updatedAt} />
           )}
-          <h4>
-            Activity <UsageHelp topic="Activity" />
-          </h4>
           <div className="usage-grid">
             {Object.entries({
               "Reported tokens": count(reported),
@@ -768,8 +647,178 @@ function Activity({
               <div key={label}>
                 {label} <UsageHelp topic={label} />
                 <strong>{value}</strong>
+                {previous.length > 0 && compared[label] && (
+                  <small title="Compared with the previous period">
+                    {change(
+                      compared[label](filtered),
+                      compared[label](previous),
+                    )}
+                  </small>
+                )}
               </div>
             ))}
+          </div>
+          <div className="usage-controls usage-measure">
+            <b>
+              Where it went <UsageHelp topic="Usage breakdown" />
+            </b>
+            {(Object.keys(metrics) as Metric[])
+              .filter(
+                (k) =>
+                  (k !== "API cost" || costs) &&
+                  (k !== "API value" || hasValue),
+              )
+              .map((k) => (
+                <button
+                  key={k}
+                  disabled={k === "Tokens" && !reported}
+                  aria-pressed={metric === k}
+                  onClick={() => choose(k)}
+                >
+                  {k}
+                </button>
+              ))}
+          </div>
+          <Rankings rows={filtered} metric={metric} />
+          {(metric === "Tokens" ||
+            metric === "API cost" ||
+            metric === "API value") && (
+            <small>
+              Shares use{" "}
+              {metric === "Tokens"
+                ? "reported tokens"
+                : metric === "API value"
+                  ? "estimated API values"
+                  : "reported API estimates"}{" "}
+              only. A dash means unavailable.
+            </small>
+          )}
+          <h4>Highlights</h4>
+          <Highlights rows={filtered} api={api} />
+          <Breakdown rows={filtered} metric={metric} api={api} />
+          <h4>When you used it</h4>
+          <div className={range === "Today" ? "" : "usage-charts"}>
+            <div className="usage-trend">
+              <div className="usage-line chart-title">
+                <b>
+                  {metric}{" "}
+                  {range === "Today"
+                    ? "by hour"
+                    : range === "All"
+                      ? "by month"
+                      : "by day"}{" "}
+                  <UsageHelp topic="Usage over time" />
+                </b>
+                {previous.length > 0 && (
+                  <span
+                    title={
+                      before.toLocaleDateString() +
+                      " – " +
+                      until.toLocaleString()
+                    }
+                  >
+                    {change(measure(filtered), measure(previous))} vs. previous
+                    period ({displayValue(measure(previous), metric)})
+                  </span>
+                )}
+              </div>
+              <div
+                className="usage-bars"
+                role="group"
+                aria-label={metric + " over time"}
+              >
+                {bars.map(({ label, value, empty, prior, items }, index) => {
+                  const segments = assistants
+                    .map((a) => ({
+                      ...a,
+                      amount:
+                        measure(items.filter((t) => t.agent === a.id)) ?? 0,
+                    }))
+                    .filter((a) => a.amount > 0);
+                  return (
+                    <div
+                      key={label}
+                      title={
+                        label +
+                        " · " +
+                        (empty
+                          ? "No requests"
+                          : displayValue(value, metric) + " " + metric) +
+                        segments
+                          .map(
+                            (a) =>
+                              " · " +
+                              a.name +
+                              " " +
+                              displayValue(a.amount, metric),
+                          )
+                          .join("") +
+                        (previous.length
+                          ? " · previous " + displayValue(prior, metric)
+                          : "")
+                      }
+                    >
+                      {bars.length <= 7 && !empty && value != null && (
+                        <b
+                          style={{
+                            bottom:
+                              (Math.max(value, prior ?? 0) / scale) * 100 + "%",
+                          }}
+                        >
+                          {metric === "API cost" ||
+                          metric === "API value" ||
+                          metric === "Time"
+                            ? displayValue(value, metric)
+                            : value.toLocaleString(undefined, {
+                                notation: "compact",
+                                maximumFractionDigits: 1,
+                              })}
+                        </b>
+                      )}
+                      {(bars.length <= 7 ||
+                        index % Math.ceil(bars.length / 6) === 0) && (
+                        <small>{label}</small>
+                      )}
+                      {previous.length > 0 && (
+                        <span
+                          className="usage-prior"
+                          style={{ height: ((prior ?? 0) / scale) * 100 + "%" }}
+                        />
+                      )}
+                      <span
+                        className="usage-stack"
+                        style={{ height: ((value ?? 0) / scale) * 100 + "%" }}
+                      >
+                        {segments.map((a) => (
+                          <i
+                            key={a.id}
+                            style={{
+                              height: (a.amount / (value || 1)) * 100 + "%",
+                              background: "var(--dot-" + a.id + ")",
+                            }}
+                          />
+                        ))}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+              <div className="usage-axis">
+                {assistants.map((a) => (
+                  <span key={a.id}>
+                    <i style={{ background: "var(--dot-" + a.id + ")" }} />
+                    {a.name} <b>{displayValue(a.value, metric)}</b>
+                  </span>
+                ))}
+                {previous.length > 0 && (
+                  <span>
+                    <i />
+                    Previous period
+                  </span>
+                )}
+              </div>
+            </div>
+            {range !== "Today" && <Hours rows={filtered} metric={metric} />}
           </div>
           {filtered.some(
             (t) => t.agent === "codex" && t.input == null && t.output == null,

@@ -1,5 +1,6 @@
 //! One local record per finished turn, independent of conversation retention.
 pub mod codex;
+pub mod prices;
 use crate::chat::Agent;
 use serde::{Deserialize, Serialize};
 use std::{

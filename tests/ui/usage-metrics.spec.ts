@@ -7,9 +7,17 @@ import {
   projectName,
   chart,
   change,
+  displayValue,
+  formatUsd,
+  modelRate,
+  simulatedApiCost,
+  simulatedApiValue,
   summary,
   usageCsv,
   type Turn,
+  byHour,
+  cacheSavings,
+  highlights,
 } from "../../ui/usageMetrics";
 
 const now = new Date(2026, 2, 1, 12);
@@ -170,4 +178,114 @@ test("private exports use consistent aliases instead of paths and session IDs", 
   expect(usageCsv([row], true)).toContain(
     '"private-id","/home/private/project"',
   );
+});
+
+test("simulated API value prices subscription tokens without affecting billing or budgets", () => {
+  const planClaude: Turn = {
+    ...turn,
+    billing: "plan",
+    model: "claude-sonnet-4-5",
+    input: 1_000_000,
+    cached: 500_000,
+    output: 100_000,
+    apiEstimate: null,
+  };
+  // 500k uncached * $3/1M ($1.50) + 500k cached * $0.30/1M ($0.15) + 100k out * $15/1M ($1.50) = $3.15
+  expect(simulatedApiCost(planClaude)).toBeCloseTo(3.15, 6);
+
+  const planCodex: Turn = {
+    ...turn,
+    agent: "codex",
+    billing: "plan",
+    model: "gpt-5.4",
+    input: 200_000,
+    cached: 0,
+    output: 100_000,
+    apiEstimate: null,
+  };
+  // 200k * $2.50/1M ($0.50) + 100k * $15/1M ($1.50) = $2.00
+  expect(simulatedApiCost(planCodex)).toBeCloseTo(2.0, 6);
+
+  const reportedApi: Turn = {
+    ...turn,
+    billing: "api",
+    apiEstimate: 1.25,
+  };
+  expect(simulatedApiCost(reportedApi)).toBe(1.25);
+
+  const localTurn: Turn = { ...turn, agent: "local", model: "qwen" };
+  expect(modelRate(localTurn)).toBeNull();
+  expect(simulatedApiCost(localTurn)).toBeNull();
+
+  const noTokens: Turn = { ...turn, input: null, cached: null, output: null };
+  expect(simulatedApiCost(noTokens)).toBeNull();
+
+  const val = simulatedApiValue([
+    planClaude,
+    planCodex,
+    reportedApi,
+    localTurn,
+    noTokens,
+  ]);
+  expect(val.priced).toBe(3);
+  expect(val.planPriced).toBe(2);
+  expect(val.total).toBeCloseTo(6.4, 6);
+  expect(val.planTotal).toBeCloseTo(5.15, 6);
+  expect(displayValue(val.total, "API value")).toBe("$6.40");
+  expect(formatUsd(0.001)).toBe("<$0.01");
+
+  // Budget warnings remain strictly based on reported apiEstimate.
+  expect(summary([planClaude, planCodex], {}, limits, now).ratio).toBeNull();
+
+  // Live rates override built-in rates, including reasoning/date suffixes.
+  const live = {
+    "claude-sonnet-4-5": { input: 6, cached: 0.6, output: 30 },
+  };
+  expect(
+    simulatedApiCost({ ...planClaude, model: "claude-sonnet-4-5-high" }, live),
+  ).toBeCloseTo(6.3, 6);
+  expect(
+    simulatedApiCost(
+      { ...planClaude, model: "claude-sonnet-4-5-20251001" },
+      live,
+    ),
+  ).toBeCloseTo(6.3, 6);
+});
+
+test("highlights name the busiest day, the costliest chat and what caching saved", () => {
+  const at = (day: number, hour: number) => +new Date(2026, 0, day, hour, 30);
+  const row = (extra: Partial<Turn>): Turn => ({
+    session: "a",
+    project: "/work/app",
+    agent: "claude",
+    model: "sonnet",
+    ended: at(2, 15),
+    ms: 60000,
+    input: 1_000_000,
+    cached: 900_000,
+    output: 0,
+    apiEstimate: null,
+    ...extra,
+  });
+  const rows = [
+    row({}),
+    row({ ended: at(2, 9) }),
+    row({ session: "b", agent: "local", model: "own", ended: at(1, 15) }),
+  ];
+  // Sonnet input costs 3 and cached input 0.3 dollars per million tokens.
+  expect(cacheSavings(rows)).toBeCloseTo(2 * 0.9 * 2.7);
+  const found = Object.fromEntries(
+    highlights(rows, "API value").map((h) => [h.label, h]),
+  );
+  expect(found["Busiest day"].note).toBe("2 requests · $1.14");
+  expect(found["Biggest conversation"].value).toBe("$1.14");
+  expect(found["Average request"].value).toBe("$0.57");
+  expect(found["Saved by reusing input"].value).toBe("$4.86");
+  expect(found["Team helpers"]).toBeUndefined();
+  expect(highlights([], "API value")).toEqual([]);
+  // Nothing is made up for usage without a price.
+  expect(highlights([rows[2]], "API value")).toEqual([]);
+
+  const hours = byHour(rows, "Requests");
+  expect([hours[9], hours[15], hours[3]]).toEqual([1, 2, null]);
 });

@@ -8,9 +8,9 @@ export const agents = {
 export type Billing = "plan" | "api" | "unknown";
 export type Turn = {
   team?: {
-    eligible: ("claude" | "agy")[];
+    eligible: ("claude" | "codex" | "agy")[];
     calls: {
-      helper: "claude" | "agy";
+      helper: "claude" | "codex" | "agy";
       model?: string | null;
       promptChars: number;
       elapsedMs: number | null;
@@ -55,9 +55,145 @@ function formatTime(ms: number) {
       ? Math.floor(s / 60) + "m " + (s % 60) + "s"
       : s + "s";
 }
+export function formatUsd(n: number | null) {
+  return n == null
+    ? "—"
+    : n > 0 && n < 0.01
+      ? "<$0.01"
+      : "$" +
+        n.toLocaleString("en-US", {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        });
+}
 export function dollars(rows: Turn[]) {
-  const n = sum(rows, "apiEstimate");
-  return n == null ? "—" : n > 0 && n < 0.01 ? "<$0.01" : "$" + n.toFixed(2);
+  return formatUsd(sum(rows, "apiEstimate"));
+}
+
+// Standard pay-as-you-go API rates in USD per 1M tokens.
+export type ModelRate = { input: number; cached: number; output: number };
+export type PriceTable = Record<string, ModelRate>;
+export type PriceCache = { updatedAt: number; models: PriceTable };
+
+let liveRates: PriceTable | null = null;
+export function setLiveRates(models: PriceTable | null) {
+  liveRates = models && Object.keys(models).length > 0 ? models : null;
+}
+
+function matchLiveRate(m: string, table: PriceTable): ModelRate | null {
+  if (table[m]) return table[m];
+  const stripped = m.replace(/-(?:low|medium|high|xhigh)$/, "");
+  if (stripped !== m && table[stripped]) return table[stripped];
+  const undated = stripped.replace(/-\d{8}$/, "");
+  if (undated !== stripped && table[undated]) return table[undated];
+  return null;
+}
+
+const rates: [RegExp, ModelRate][] = [
+  [/opus-(?:3|4(?![.-][5-9]))/, { input: 15, cached: 1.5, output: 75 }],
+  [/opus/, { input: 5, cached: 0.5, output: 25 }],
+  [/sonnet/, { input: 3, cached: 0.3, output: 15 }],
+  [/haiku/, { input: 1, cached: 0.1, output: 5 }],
+  [/gpt-5(?:\.\d+)?-pro/, { input: 15, cached: 1.5, output: 120 }],
+  [/gpt-5(?:\.\d+)?-nano/, { input: 0.05, cached: 0.005, output: 0.4 }],
+  [
+    /gpt-5(?:\.\d+)?-mini|codex-mini/,
+    { input: 0.25, cached: 0.025, output: 2 },
+  ],
+  [/gpt-5\.4/, { input: 2.5, cached: 0.25, output: 15 }],
+  [/gpt-5|codex/, { input: 1.25, cached: 0.125, output: 10 }],
+  [/o[34]-mini/, { input: 1.1, cached: 0.275, output: 4.4 }],
+  [/\bo3\b/, { input: 2, cached: 0.5, output: 8 }],
+  [/gpt-4\.1-nano/, { input: 0.1, cached: 0.025, output: 0.4 }],
+  [/gpt-4\.1-mini/, { input: 0.4, cached: 0.1, output: 1.6 }],
+  [/gpt-4\.1/, { input: 2, cached: 0.5, output: 8 }],
+  [/gpt-4o-mini/, { input: 0.15, cached: 0.075, output: 0.6 }],
+  [/gpt-4o/, { input: 2.5, cached: 1.25, output: 10 }],
+  [/flash-lite/, { input: 0.1, cached: 0.025, output: 0.4 }],
+  [/flash/, { input: 0.3, cached: 0.075, output: 2.5 }],
+  [/gemini/, { input: 1.25, cached: 0.3125, output: 10 }],
+];
+const defaultRates: Partial<Record<Turn["agent"], ModelRate>> = {
+  claude: { input: 3, cached: 0.3, output: 15 },
+  codex: { input: 1.25, cached: 0.125, output: 10 },
+  agy: { input: 1.25, cached: 0.3125, output: 10 },
+};
+
+export function modelRate(
+  t: Pick<Turn, "agent" | "model">,
+  table: PriceTable | null = liveRates,
+): ModelRate | null {
+  if (t.agent === "local") return null;
+  const m = t.model.trim().toLowerCase();
+  if (!m) return defaultRates[t.agent] ?? null;
+  if (table) {
+    const live = matchLiveRate(m, table);
+    if (live) return live;
+  }
+  return rates.find(([pattern]) => pattern.test(m))?.[1] ?? null;
+}
+
+export function simulatedApiCost(
+  t: Turn,
+  table: PriceTable | null = liveRates,
+): number | null {
+  if (t.apiEstimate != null) return t.apiEstimate;
+  if (t.input == null && t.output == null) return null;
+  const rate = modelRate(t, table);
+  if (!rate) return null;
+  const totalIn = t.input ?? 0;
+  const cachedIn = Math.min(t.cached ?? 0, totalIn);
+  const uncachedIn = Math.max(0, totalIn - cachedIn);
+  const out = t.output ?? 0;
+  return (
+    (uncachedIn * rate.input + cachedIn * rate.cached + out * rate.output) /
+    1_000_000
+  );
+}
+
+export function simulatedApiValue(
+  rows: Turn[],
+  table: PriceTable | null = liveRates,
+) {
+  let total: number | null = null;
+  let priced = 0;
+  let planTotal: number | null = null;
+  let planPriced = 0;
+  let unknownTotal: number | null = null;
+  let assumed = 0;
+  for (const t of rows) {
+    const cost = simulatedApiCost(t, table);
+    if (cost == null) continue;
+    total = (total ?? 0) + cost;
+    priced++;
+    if (t.apiEstimate == null && !t.model.trim()) assumed++;
+    const billing = billingOf(t);
+    if (billing === "plan") {
+      planTotal = (planTotal ?? 0) + cost;
+      planPriced++;
+    } else if (billing === "unknown") unknownTotal = (unknownTotal ?? 0) + cost;
+  }
+  return {
+    total,
+    priced,
+    planTotal,
+    planPriced,
+    unknownTotal,
+    /** Requests without a model name, priced at a typical rate of their agent. */
+    assumed,
+  };
+}
+/** What reading cached input again at the full input price would have added. */
+export function cacheSavings(rows: Turn[]) {
+  let saved = 0;
+  for (const t of rows) {
+    const rate = modelRate(t);
+    if (rate)
+      saved +=
+        (Math.min(t.cached ?? 0, t.input ?? 0) * (rate.input - rate.cached)) /
+        1_000_000;
+  }
+  return saved;
 }
 export function group(rows: Turn[], key: (t: Turn) => string) {
   const groups = new Map<string, Turn[]>();
@@ -82,6 +218,7 @@ export const metrics = {
   Tokens: tokens,
   Requests: (rows: Turn[]) => rows.length,
   Time: (rows: Turn[]) => sum(rows, "ms"),
+  "API value": (rows: Turn[]) => simulatedApiValue(rows).total,
   "API cost": (rows: Turn[]) => sum(rows, "apiEstimate"),
 };
 export type Metric = keyof typeof metrics;
@@ -106,11 +243,93 @@ export function ranking(
 export function displayValue(n: number | null, metric: Metric) {
   if (n == null) return "—";
   if (metric === "Time") return formatTime(n);
-  return metric === "API cost"
-    ? n > 0 && n < 0.01
-      ? "<$0.01"
-      : "$" + n.toFixed(2)
+  return metric === "API cost" || metric === "API value"
+    ? formatUsd(n)
     : count(n);
+}
+/** Each hour of the day over all days, or null when nothing happened in it. */
+export function byHour(rows: Turn[], metric: Metric) {
+  const hours: Turn[][] = Array.from({ length: 24 }, () => []);
+  for (const t of rows) hours[new Date(t.ended).getHours()].push(t);
+  return hours.map((list) => (list.length ? metrics[metric](list) : null));
+}
+
+export type Highlight = { label: string; value: string; note: string };
+/** Facts worth knowing about `rows`, leaving out those that the data cannot answer. */
+export function highlights(
+  rows: Turn[],
+  cost: "API value" | "API cost",
+): Highlight[] {
+  if (!rows.length) return [];
+  const measure = metrics[cost];
+  const requests = (n: number) =>
+    `${count(n)} ${n === 1 ? "request" : "requests"}`;
+  const withCost = (list: Turn[]) => {
+    const total = measure(list);
+    return (
+      requests(list.length) + (total == null ? "" : ` · ${formatUsd(total)}`)
+    );
+  };
+  const found: Highlight[] = [];
+
+  const days = group(rows, (t) => new Date(t.ended).toDateString()).sort(
+    (a, b) => b[1].length - a[1].length,
+  );
+  if (days.length > 1)
+    found.push({
+      label: "Busiest day",
+      value: new Date(days[0][1][0].ended).toLocaleDateString(undefined, {
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+      }),
+      note: withCost(days[0][1]),
+    });
+
+  const sessions = group(rows, (t) => t.session)
+    .map(([, list]) => ({ list, total: measure(list) }))
+    .sort((a, b) => (b.total ?? -1) - (a.total ?? -1));
+  const top = sessions[0];
+  if (sessions.length > 1 && top.total)
+    found.push({
+      label: "Biggest conversation",
+      value: formatUsd(top.total),
+      note: [
+        folderName(projectName(top.list[0])),
+        agentName(top.list[0]),
+        requests(top.list.length),
+      ].join(" · "),
+    });
+
+  const total = measure(rows);
+  if (total != null) {
+    const priced = rows.filter((t) => measure([t]) != null).length;
+    found.push({
+      label: "Average request",
+      value: formatUsd(total / priced),
+      note: formatTime((sum(rows, "ms") ?? 0) / rows.length) + " each",
+    });
+  }
+
+  const saved = cost === "API value" ? cacheSavings(rows) : 0;
+  const read = sum(rows, "input");
+  if (saved >= 0.01 && read)
+    found.push({
+      label: "Saved by reusing input",
+      value: formatUsd(saved),
+      note:
+        Math.round((100 * (sum(rows, "cached") ?? 0)) / read) +
+        "% of input came from cache",
+    });
+
+  const calls = rows.flatMap((t) => t.team?.calls ?? []);
+  if (calls.length)
+    found.push({
+      label: "Team helpers",
+      value: count(calls.length) + " asked",
+      note: count(calls.filter((c) => c.success).length) + " answered",
+    });
+  return found;
 }
 export const ranges = ["Today", "7 days", "30 days", "All"] as const;
 export function chart(

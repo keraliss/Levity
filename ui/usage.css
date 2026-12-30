@@ -320,6 +320,10 @@
 .insight-item span {
   margin-right: auto;
 }
+.insight-item :is(b, small) {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
 .insight-item b {
   color: var(--text-primary);
   font-weight: 500;
@@ -412,6 +416,25 @@
   color: var(--text-secondary);
   font-weight: 400;
 }
+.usage-value-card {
+  margin: 0 0 14px;
+  padding: 12px 16px;
+  background: var(--island-surface);
+  border: 1px solid var(--island-border);
+  border-radius: 10px;
+}
+.usage-value-card .usage-line {
+  margin-top: 0;
+}
+.usage-value-card b {
+  font-size: 18px;
+  color: var(--text-primary);
+}
+.usage-value-card p {
+  margin: 6px 0 0;
+  color: var(--text-muted);
+  line-height: 1.45;
+}
 .usage-trend {
   padding: 14px 18px;
   background: var(--island-surface);
@@ -441,7 +464,117 @@
   margin-right: 6px;
   background: var(--text-muted);
 }
+.usage-value-card b {
+  font-variant-numeric: tabular-nums;
+}
+.usage-value-card > .usage-line > b {
+  font-size: 28px;
+  letter-spacing: -0.02em;
+}
+.agent-bar {
+  display: flex;
+  gap: 2px;
+  height: 100%;
+}
+.agent-bar i {
+  min-width: 2px;
+  flex-basis: 0;
+  border-radius: 2px;
+}
+.usage-value-card .agent-bar {
+  height: 10px;
+  margin: 10px 0;
+}
+.value-agents {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 22px;
+  font-size: 13px;
+}
+.value-agents i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  margin-right: 6px;
+  border-radius: 50%;
+}
+.value-agents b {
+  font-size: 13px;
+}
+.usage-grid small {
+  display: block;
+  margin: 4px 0 0;
+}
+.usage-measure {
+  margin-top: 24px;
+}
+.usage-measure > b,
+.usage-breakdown .usage-controls > b {
+  font-size: 14px;
+  color: var(--text-primary);
+}
+.usage-highlights {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 8px;
+}
+.usage-highlights > div {
+  display: grid;
+  gap: 4px;
+  padding: 12px;
+  border: 1px solid var(--island-border);
+  border-radius: 8px;
+}
+.usage-highlights b {
+  font-size: 16px;
+  color: var(--text-primary);
+}
+.usage-highlights small {
+  margin: 0;
+}
+.usage-breakdown {
+  margin-top: 24px;
+}
+.usage-breakdown :is(th, td):not(:first-child) {
+  text-align: right;
+  white-space: nowrap;
+}
+.usage-breakdown th {
+  border: none;
+  font-weight: 500;
+  color: var(--text-muted);
+}
+.usage-breakdown :is(th, td):first-child {
+  width: 40%;
+  max-width: 0;
+}
+.usage-breakdown td b {
+  color: var(--text-primary);
+}
+.breakdown-name {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-primary);
+}
+.breakdown-bar {
+  display: block;
+  height: 5px;
+  margin-top: 5px;
+}
+.usage-charts {
+  display: grid;
+  grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr);
+  gap: 8px;
+}
+.usage-trend .chart-title {
+  margin-top: 0;
+}
 @media (max-width: 740px) {
+  .usage-charts {
+    grid-template-columns: minmax(0, 1fr);
+  }
   .usage .usage-grid {
     grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
     grid-auto-flow: row;
