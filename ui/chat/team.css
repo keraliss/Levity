@@ -2,19 +2,10 @@
   color: var(--accent);
 }
 .team-options {
-  position: absolute;
-  bottom: calc(100% + 6px);
-  right: 0;
-  z-index: 25;
-  width: min(288px, 100%);
-  max-height: min(58vh, 430px);
-  overflow: auto;
+  width: 300px;
   padding: 14px;
-  background: var(--island-bg-strong);
-  color: var(--text-primary);
-  border: 1px solid var(--island-border-strong);
+  border: 1px solid;
   border-radius: 12px;
-  box-shadow: var(--island-shadow);
   display: grid;
   gap: 10px;
   font-size: 12px;

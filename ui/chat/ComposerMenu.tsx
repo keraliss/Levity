@@ -1,6 +1,13 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { Gauge, RefreshCw } from "lucide-react";
 import type { AgentUsage, QuotaWindow } from "../chatApi";
+import { Popover } from "../Popover";
 
 export type MenuItem = {
   key: string;
@@ -11,6 +18,7 @@ export type MenuItem = {
 
 /** Autocomplete list above the composer (@-files and /commands). */
 export function ComposerMenu({
+  anchor,
   title,
   items,
   index,
@@ -18,6 +26,7 @@ export function ComposerMenu({
   onPick,
   onHover,
 }: {
+  anchor: RefObject<HTMLElement | null>;
   title: string;
   items: MenuItem[];
   index: number;
@@ -32,7 +41,14 @@ export function ComposerMenu({
       ?.scrollIntoView({ block: "nearest" });
   }, [index]);
   return (
-    <div className="composer-menu" role="listbox" aria-label={title}>
+    <Popover
+      anchor={anchor}
+      align="stretch"
+      limit={300}
+      className="composer-menu"
+      role="listbox"
+      aria-label={title}
+    >
       <div className="composer-menu-title">{title}</div>
       <div className="composer-menu-list" ref={list}>
         {items.length ? (
@@ -60,7 +76,7 @@ export function ComposerMenu({
           <div className="composer-menu-empty">{empty}</div>
         )}
       </div>
-    </div>
+    </Popover>
   );
 }
 
@@ -84,14 +100,6 @@ export function ContextMeter({
 }) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLSpanElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: MouseEvent) => {
-      if (!root.current?.contains(e.target as Node)) setOpen(false);
-    };
-    document.addEventListener("mousedown", away);
-    return () => document.removeEventListener("mousedown", away);
-  }, [open]);
   const ratio = Math.max(0, Math.min(1, tokens / limit));
   const r = 6;
   const circumference = 2 * Math.PI * r;
@@ -104,6 +112,7 @@ export function ContextMeter({
         className={`context-meter ${level}`}
         title={label}
         aria-label={`Context ${Math.round(ratio * 100)}%: ${label}`}
+        aria-expanded={open}
         onClick={() => setOpen(!open)}
       >
         <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
@@ -120,7 +129,13 @@ export function ContextMeter({
         <span className="context-percent">{Math.round(ratio * 100)}%</span>
       </button>
       {open && (
-        <div className="context-pop" role="dialog" aria-label="Context usage">
+        <Popover
+          anchor={root}
+          onClose={() => setOpen(false)}
+          className="context-pop"
+          role="dialog"
+          aria-label="Context usage"
+        >
           <div className="context-pop-line">
             <b>{Math.round(ratio * 100)}%</b> of the context window used
           </div>
@@ -137,7 +152,7 @@ export function ContextMeter({
               Compact conversation
             </button>
           )}
-        </div>
+        </Popover>
       )}
     </span>
   );
@@ -189,14 +204,6 @@ export function UsageMeter({
 }) {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLSpanElement>(null);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: MouseEvent) => {
-      if (!root.current?.contains(e.target as Node)) setOpen(false);
-    };
-    document.addEventListener("mousedown", away);
-    return () => document.removeEventListener("mousedown", away);
-  }, [open]);
 
   const windows = usage?.windows ?? [];
   const primary = windows.reduce<QuotaWindow | null>(
@@ -232,7 +239,9 @@ export function UsageMeter({
         <span className="usage-percent">{shortLabel}</span>
       </button>
       {open && (
-        <div
+        <Popover
+          anchor={root}
+          onClose={() => setOpen(false)}
           className="context-pop usage-pop"
           role="dialog"
           aria-label={`${agentName} usage limits`}
@@ -289,7 +298,7 @@ export function UsageMeter({
             <RefreshCw size={11} className={loading ? "spin" : ""} />
             {loading ? "Refreshing…" : "Refresh usage"}
           </button>
-        </div>
+        </Popover>
       )}
     </span>
   );

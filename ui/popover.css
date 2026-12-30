@@ -1,0 +1,31 @@
+/* The colours of the chat, for menus that are drawn outside it. */
+.popover {
+  --c-surface: var(--island-surface);
+  --c-surface-2: var(--island-elevated);
+  --c-border: var(--island-border);
+  --c-border-strong: var(--island-border-strong);
+  --c-text: var(--text-primary);
+  --c-muted: var(--text-muted);
+  --c-faint: var(--text-faint);
+  --c-accent: var(--accent);
+  --c-green: var(--ok);
+  --c-red: var(--err);
+  --c-amber: var(--warn);
+}
+/* Doubled to win over the position and colours of the menu's own class. */
+.popover.popover {
+  position: fixed;
+  inset: auto;
+  z-index: 19; /* Below dialogs. */
+  box-sizing: border-box;
+  max-width: calc(100vw - 16px);
+  overflow: hidden auto;
+  overscroll-behavior: contain;
+  outline: none;
+  color: var(--text-primary);
+  /* The panel colour of some themes lets what is behind it through. */
+  background: linear-gradient(var(--island-bg-strong), var(--island-bg-strong))
+    Canvas;
+  border-color: var(--island-border-strong);
+  box-shadow: var(--island-shadow);
+}

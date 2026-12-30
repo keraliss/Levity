@@ -1,6 +1,7 @@
 import { useState, useSyncExternalStore, useEffect, useRef } from "react";
 import { Users } from "lucide-react";
 import { mcpBridgeInfo, type ChatAgent, type Settings } from "../chatApi";
+import { Popover } from "../Popover";
 import "./team.css";
 
 import {
@@ -14,6 +15,14 @@ const memberNames: Record<string, string> = {
   claude: "Claude Code · direct",
   codex: "Codex",
   agy: "Antigravity",
+};
+const strategies: Record<Choice["mode"], string> = {
+  economy:
+    "Works alone unless it gets stuck. Always picks a small, fast model. Uses the least of your limits.",
+  balanced:
+    "Asks for help only when it saves time or something is unclear. Picks a stronger model for harder questions.",
+  parallel:
+    "Splits bigger tasks so helpers look into different parts at the same time. Uses the most of your limits.",
 };
 const event = "levity-team-change";
 function subscribe(cb: () => void) {
@@ -138,27 +147,12 @@ export function Team({
       .catch(() => {
         if (live) setAvailable([]);
       });
-    const close = (e: PointerEvent) => {
-      if (!ref.current?.contains(e.target as Node)) setOpen(false);
-    };
-    document.addEventListener("pointerdown", close);
     return () => {
       live = false;
-      document.removeEventListener("pointerdown", close);
     };
   }, [open]);
   return (
-    <div
-      ref={ref}
-      className="team-control"
-      onKeyDown={(e) => {
-        if (open && e.key === "Escape") {
-          e.stopPropagation();
-          setOpen(false);
-          ref.current?.querySelector("button")?.focus();
-        }
-      }}
-    >
+    <div ref={ref} className="team-control">
       <button
         type="button"
         className="tool-button"
@@ -168,16 +162,25 @@ export function Team({
         onClick={() => setOpen(!open)}
       >
         <Users size={14} />
-        {!allowed || !project.enabled
-          ? "Off"
-          : once
-            ? "Solo"
-            : helpers.length
-              ? "Team " + helpers.length
-              : "Solo"}
+        {!allowed || !project.enabled ? (
+          "Off"
+        ) : once || !helpers.length ? (
+          "Solo"
+        ) : (
+          <>
+            <span className="team-word">Team</span> {helpers.length}
+          </>
+        )}
       </button>
       {open && (
-        <div role="group" aria-label={`${name} team`} className="team-options">
+        <Popover
+          anchor={ref}
+          limit={600}
+          onClose={() => setOpen(false)}
+          role="group"
+          aria-label={`${name} team`}
+          className="team-options"
+        >
           <strong>Team Mode</strong>
           <TeamSwitch
             label="All projects"
@@ -201,9 +204,8 @@ export function Team({
           {allowed && project.enabled ? (
             <>
               <p>
-                {name} leads and chooses a helper and model for independent
-                checks. Helpers receive project context and use their own
-                quotas.
+                {name} does the work and can ask these agents for a second look.
+                They only read your files, and each uses its own plan limits.
               </p>
               {members
                 .filter((id) => id !== team.lead)
@@ -239,20 +241,21 @@ export function Team({
               {helpers.includes("agy") && (
                 <>
                   <TeamSwitch
-                    label="Prefer hosted Claude & GPT"
+                    label="Claude & GPT through Antigravity"
                     checked={project.hosted === true}
                     onChange={(hosted) => update({ hosted })}
                   />
                   <p>
                     {project.hosted
-                      ? "Antigravity can use Claude and GPT from its shared quota, even with direct Claude off. Google credit settings apply."
-                      : "Antigravity uses Gemini only."}
+                      ? "Antigravity may answer with Claude or GPT instead of Gemini. This uses your Antigravity limits, not your Claude or Codex plan. After that, your Google credit settings apply."
+                      : "Antigravity answers with Gemini only."}
                   </p>
                 </>
               )}
               {!helpers.some((id) => available?.includes(id)) && available && (
                 <p>No helpers available. {name} will work alone.</p>
               )}
+              <strong>How much help</strong>
               <select
                 aria-label="Team strategy"
                 value={project.mode}
@@ -260,10 +263,11 @@ export function Team({
                   update({ mode: e.target.value as Choice["mode"] })
                 }
               >
-                <option value="balanced">Balanced · automatic model</option>
-                <option value="economy">Economy · one fast helper</option>
-                <option value="parallel">Parallel · automatic models</option>
+                <option value="balanced">Balanced · up to 2 helpers</option>
+                <option value="economy">Economy · 1 helper at most</option>
+                <option value="parallel">Parallel · 2 helpers at once</option>
               </select>
+              <p>{strategies[project.mode]}</p>
               <TeamSwitch
                 label="Solo for next message"
                 checked={once}
@@ -277,7 +281,7 @@ export function Team({
                 : "Delegation is off across Levity. Project choices are saved."}
             </p>
           )}
-        </div>
+        </Popover>
       )}
     </div>
   );

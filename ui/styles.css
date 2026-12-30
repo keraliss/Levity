@@ -196,8 +196,8 @@ small {
 .panel-heading small,
 .section-label small {
   border-radius: 4px;
-  background: #2b2b2b;
-  color: #989898;
+  background: var(--bg-active);
+  color: var(--text-secondary);
   padding: 2px 5px;
   font-size: 10px;
   letter-spacing: 0;
@@ -655,11 +655,11 @@ h1 {
   margin: 9px 0 9px;
   font-size: 11px;
   padding: 11px;
-  background: #171717;
-  border-color: #333333;
+  background: var(--island-surface);
+  border-color: var(--island-border-strong);
 }
 .commit-box textarea::placeholder {
-  color: #676767;
+  color: var(--text-faint);
 }
 .commit {
   width: 100%;
@@ -747,7 +747,7 @@ footer > span {
 .footer-divider {
   height: 10px;
   width: 1px;
-  background: #3b3b3b;
+  background: var(--island-border-strong);
 }
 .footer-workspace {
   color: #636363;
@@ -766,7 +766,7 @@ footer > span {
 .status-right button {
   padding: 3px;
   margin-left: 3px;
-  color: #808080;
+  color: var(--text-muted);
 }
 .viewer {
   display: flex;
@@ -1475,7 +1475,7 @@ footer > span {
     11.5px "SF Mono",
     Menlo,
     monospace;
-  color: #e3e3e3;
+  color: var(--text-primary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1489,7 +1489,7 @@ footer > span {
   letter-spacing: 0;
 }
 .viewer-bar .diff-path {
-  color: #e3e3e3;
+  color: var(--text-primary);
 }
 .viewer-bar .diff-path span,
 .viewer-bar .diff-counts span {
@@ -1507,10 +1507,10 @@ footer > span {
   font-family: "SF Mono", Menlo, monospace;
 }
 .diff-counts .plus {
-  color: #73c08f;
+  color: var(--ok);
 }
 .diff-counts .minus {
-  color: #e0736b;
+  color: var(--err);
 }
 .diff-badge {
   flex-shrink: 0;
@@ -1520,18 +1520,18 @@ footer > span {
   text-transform: uppercase;
   padding: 2px 7px;
   border-radius: 5px;
-  color: #e0c27a;
+  color: var(--warn);
   background: #e0b5601a;
   border: 1px solid #e0b56040;
 }
 .diff-badge.added,
 .diff-badge.untracked {
-  color: #8fd2a6;
+  color: var(--ok);
   background: #73c08f1a;
   border-color: #73c08f40;
 }
 .diff-badge.deleted {
-  color: #eea39c;
+  color: var(--err);
   background: #e0736b1a;
   border-color: #e0736b40;
 }
@@ -1541,7 +1541,7 @@ footer > span {
   border-color: color-mix(in srgb, var(--accent) 25%, transparent);
 }
 .diff-badge.binary {
-  color: #aaaaaa;
+  color: var(--text-muted);
   background: #ffffff0a;
   border-color: #ffffff1a;
 }
@@ -1552,8 +1552,8 @@ footer > span {
   display: inline-flex;
   padding: 2px;
   gap: 2px;
-  background: #171717;
-  border: 1px solid #2f2f2f;
+  background: var(--island-surface);
+  border: 1px solid var(--island-border);
   border-radius: 7px;
   flex-shrink: 0;
 }
@@ -1561,12 +1561,12 @@ footer > span {
   margin: 0;
   padding: 2px 8px;
   font-size: 11px;
-  color: #919191;
+  color: var(--text-muted);
   border-radius: 5px;
 }
 .viewer-bar .segmented button.on {
-  background: #2f2f2f;
-  color: #e6e6e6;
+  background: var(--bg-active);
+  color: var(--text-primary);
 }
 .viewer-bar .diff-action,
 .viewer-bar .review {
@@ -1761,7 +1761,7 @@ footer > span {
   padding: 6px 10px 3px;
 }
 .recent-name {
-  color: #cfcfcf;
+  color: var(--text-primary);
   flex-shrink: 0;
 }
 .recent-path {
@@ -2091,11 +2091,11 @@ footer > span {
 .branch-create input {
   flex: 1;
   min-width: 0;
-  background: #141414;
-  border: 1px solid #323232;
+  background: var(--island-surface);
+  border: 1px solid var(--island-border);
   border-radius: 5px;
   padding: 5px 8px;
-  color: #e1e1e1;
+  color: var(--text-primary);
   font-size: 12px;
 }
 .branch-create button {
@@ -2104,11 +2104,11 @@ footer > span {
   justify-content: center;
   padding: 6px 8px;
   border-radius: 5px;
-  background: #323232;
-  color: #dddddd;
+  background: var(--bg-active);
+  color: var(--text-primary);
 }
 .branch-create button:hover:not(:disabled) {
-  background: #414141;
+  background: var(--bg-hover);
 }
 .branch-empty {
   padding: 8px 10px;
@@ -2265,7 +2265,7 @@ footer > span {
   align-items: center;
   gap: 10px;
   padding: 12px 14px;
-  border-bottom: 1px solid #2b2b2b;
+  border-bottom: 1px solid var(--island-border);
 }
 .palette-search-icon {
   color: #858585;
@@ -2276,7 +2276,7 @@ footer > span {
   background: transparent;
   border: none;
   outline: none;
-  color: #ebebeb;
+  color: var(--text-primary);
   font-size: 13.5px;
 }
 .palette-list {
@@ -2294,13 +2294,13 @@ footer > span {
   padding: 8px 10px;
   border-radius: 6px;
   text-align: left;
-  color: #d5d5d5;
+  color: var(--text-primary);
   font-size: 12.5px;
 }
 .palette-item.selected,
 .palette-item:hover {
   background: color-mix(in srgb, var(--accent) 16%, transparent);
-  color: #f4f4f4;
+  color: var(--text-primary);
 }
 .palette-cat {
   font-size: 10px;
@@ -2308,8 +2308,8 @@ footer > span {
   letter-spacing: 0.05em;
   padding: 2px 6px;
   border-radius: 4px;
-  background: #272727;
-  color: #9a9a9a;
+  background: var(--bg-active);
+  color: var(--text-secondary);
   min-width: 68px;
   text-align: center;
 }
@@ -2318,12 +2318,12 @@ footer > span {
 }
 .palette-item kbd {
   font-size: 10.5px;
-  color: #8b8b8b;
+  color: var(--text-muted);
 }
 .palette-empty {
   padding: 24px;
   text-align: center;
-  color: #7e7e7e;
+  color: var(--text-muted);
   font-size: 12.5px;
 }
 .palette-footer {
@@ -2331,9 +2331,9 @@ footer > span {
   align-items: center;
   gap: 6px;
   padding: 8px 14px;
-  border-top: 1px solid #262626;
+  border-top: 1px solid var(--island-border);
   font-size: 11px;
-  color: #767676;
+  color: var(--text-muted);
 }
 
 /* Stage all / Unstage all & Review with AI chooser */
@@ -2393,10 +2393,6 @@ footer > span {
   color: #eeeeee;
 }
 .review-dropdown {
-  bottom: calc(100% + 6px);
-  top: auto;
-  right: 0;
-  left: auto;
   min-width: 175px;
 }
 
@@ -3210,21 +3206,21 @@ footer > span {
   width: 100%;
   margin-top: 8px;
   padding: 8px;
-  border: 1px solid #353535;
+  border: 1px solid var(--island-border);
   font-size: 10px;
-  color: #989898;
+  color: var(--text-muted);
 }
 .auto-pr-state {
   margin-left: auto;
   padding: 1px 8px;
   border-radius: 8px;
-  background: #2b2b2b;
+  background: var(--bg-active);
 }
 .auto-pr[aria-checked="true"] {
   border-color: color-mix(in srgb, var(--accent) 36%, transparent);
-  color: #d6d6d6;
+  color: var(--text-primary);
 }
 .auto-pr[aria-checked="true"] .auto-pr-state {
   background: var(--accent);
-  color: #1b1b1b;
+  color: var(--accent-ink);
 }

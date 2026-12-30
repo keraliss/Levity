@@ -757,6 +757,7 @@ export const ChatPanel = memo(function ChatPanel({
   const [dragging, setDragging] = useState(false);
   const [lightbox, setLightbox] = useState<ImageAttachment | null>(null);
   const [loadError, setLoadError] = useState("");
+  const composerBox = useRef<HTMLFormElement>(null);
   const [atBottom, setAtBottom] = useState(true);
   const session = useRef<string | null>(null);
   const starting = useRef<Promise<string> | null>(null);
@@ -1658,7 +1659,9 @@ export const ChatPanel = memo(function ChatPanel({
   // Auto-scroll unless the user scrolled up.
   useEffect(() => {
     const el = scroller.current;
-    if (el && stick.current) el.scrollTop = el.scrollHeight;
+    // The start screen of a new chat is read from the top.
+    if (el && stick.current)
+      el.scrollTop = model.items.length ? el.scrollHeight : 0;
   }, [model.items, visible, busy]);
   const onScroll = () => {
     const el = scroller.current;
@@ -1885,7 +1888,7 @@ export const ChatPanel = memo(function ChatPanel({
           )}
           {busy && !empty && <WorkingLine label={working} status={status} />}
         </div>
-        {!atBottom && (
+        {!atBottom && !empty && (
           <button
             className="jump-latest"
             onClick={() => {
@@ -1964,6 +1967,7 @@ export const ChatPanel = memo(function ChatPanel({
         </div>
       )}
       <form
+        ref={composerBox}
         className="composer"
         onSubmit={(e) => {
           e.preventDefault();
@@ -1972,6 +1976,7 @@ export const ChatPanel = memo(function ChatPanel({
       >
         {menu && (
           <ComposerMenu
+            anchor={composerBox}
             title={menu.title}
             items={menu.items}
             index={Math.min(menuIndex, Math.max(0, menu.items.length - 1))}

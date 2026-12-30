@@ -6,6 +6,7 @@ import {
   type Provider,
   type RuntimeStatus,
 } from "../chatApi";
+import { Popover } from "../Popover";
 
 export type Catalog = {
   locals: LocalModel[] | null;
@@ -61,14 +62,6 @@ export function ModelPicker({
   useEffect(() => {
     if (openRequest) setOpen(true);
   }, [openRequest]);
-  useEffect(() => {
-    if (!open) return;
-    const away = (e: MouseEvent) => {
-      if (!root.current?.contains(e.target as Node)) setOpen(false);
-    };
-    document.addEventListener("mousedown", away);
-    return () => document.removeEventListener("mousedown", away);
-  }, [open]);
 
   const managed = provider?.kind === "managed";
   const state = managed ? effectiveState(runtime, model) : null;
@@ -134,16 +127,14 @@ export function ModelPicker({
         </button>
       )}
       {open && (
-        <div
+        <Popover
+          anchor={root}
+          align="start"
+          limit={320}
+          onClose={() => setOpen(false)}
           className="model-menu"
           role="listbox"
           aria-label="Models"
-          onKeyDown={(e) => {
-            if (e.key === "Escape") {
-              e.stopPropagation();
-              setOpen(false);
-            }
-          }}
         >
           <div className="model-group">
             {managedProvider?.name ?? "Local models"}
@@ -216,7 +207,7 @@ export function ModelPicker({
             <RefreshCw size={12} className={loading ? "spin" : ""} />
             Refresh
           </button>
-        </div>
+        </Popover>
       )}
     </div>
   );
