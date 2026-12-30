@@ -1810,9 +1810,41 @@ export const ChatPanel = memo(function ChatPanel({
                           : "No folder is open, so tools run in your home directory."
                         : "A plain conversation with your model. Tools are off."}
               </p>
+              {folder &&
+                (kind !== "local" || config?.tools) &&
+                !input &&
+                !busy && (
+                  <div className="chat-starters">
+                    {[
+                      [
+                        "Explore project",
+                        "Explain the project structure and point me to the main entry points.",
+                      ],
+                      [
+                        "Review changes",
+                        "Review my uncommitted changes for bugs and missing tests. Do not edit files.",
+                      ],
+                      [
+                        "Plan a feature",
+                        "Help me plan the following feature before editing any files: ",
+                      ],
+                    ].map(([label, draft]) => (
+                      <button
+                        key={label}
+                        onClick={() => {
+                          setInput(draft);
+                          setCaret(draft.length);
+                          composer.current?.focus();
+                        }}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               <p className="muted">
-                Enter to send · Shift+Enter for a new line · Esc to stop · @ to
-                mention a file · / for commands · paste or drop images
+                <kbd>@</kbd> Mention file · <kbd>/</kbd> Commands ·{" "}
+                <kbd>Shift + Enter</kbd> New line
               </p>
             </div>
           ) : (

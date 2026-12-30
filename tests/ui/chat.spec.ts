@@ -322,3 +322,19 @@ test("mention and diff review feed the active local chat", async ({ page }) => {
     .toBe(1);
   expect((await calls(page, "chat_send"))[0].args.text).toContain("```diff");
 });
+
+test("project starters prepare an editable draft without sending", async ({
+  page,
+}) => {
+  await mockDesktop(page);
+  await page.goto("/");
+  const starter = page.getByRole("button", { name: "Plan a feature" });
+  await starter.click();
+  const box = page.getByRole("textbox", { name: "Message", exact: true });
+  await expect(box).toBeFocused();
+  await expect(box).toHaveValue(/^Help me plan/);
+  await expect(starter).toBeHidden();
+  expect(await calls(page, "chat_send")).toHaveLength(0);
+  await box.clear();
+  await expect(starter).toBeVisible();
+});

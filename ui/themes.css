@@ -991,3 +991,133 @@ footer {
 :root[data-theme="porcelain"] .diff-del {
   background: rgba(239, 68, 68, 0.12);
 }
+
+/* Workspace launch and first turn */
+.chat-toolbar {
+  color: var(--text-muted);
+}
+.welcome {
+  max-width: 630px;
+  text-align: left;
+  container-type: inline-size;
+  padding-block: clamp(12px, 5vh, 64px) 24px;
+}
+.launch-heading {
+  position: relative;
+  isolation: isolate;
+  padding-block: 8px;
+}
+.launch-heading .eyebrow {
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 650;
+}
+.launch-heading h1 {
+  font-weight: 580;
+  letter-spacing: -0.045em;
+  margin: 6px 0 0;
+}
+.launch-heading svg {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: min(36%, 180px);
+  fill: none;
+  stroke: var(--accent);
+  mask-image: linear-gradient(90deg, transparent, black 40%);
+}
+.welcome-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+.welcome-actions button {
+  padding: 16px;
+  gap: 10px;
+  color: var(--text-secondary);
+  box-shadow: none;
+}
+.welcome-actions button:first-child {
+  grid-column: 1 / -1;
+  background: linear-gradient(
+    110deg,
+    var(--accent-soft),
+    var(--island-surface)
+  );
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+}
+.welcome-actions button:first-child > svg,
+.welcome-actions button:hover > svg {
+  color: var(--accent);
+}
+.welcome-actions b {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 550;
+}
+.welcome-actions small {
+  color: var(--text-muted);
+  max-width: 100%;
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+.welcome-actions button:not(:first-child) small {
+  white-space: normal;
+}
+@container (min-width: 460px) {
+  .welcome-actions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .welcome-actions button:not(:first-child) {
+    align-items: flex-start;
+  }
+}
+@container (max-width: 370px) {
+  .launch-heading svg {
+    display: none;
+  }
+}
+.agent-tab.selected,
+.project-tab.selected {
+  background: var(--accent-soft);
+  border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+  box-shadow: none;
+}
+.chat-panel .chat-empty {
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  margin-top: clamp(20px, 9vh, 96px);
+}
+.chat-panel .chat-empty h2 {
+  font-size: 24px;
+  letter-spacing: -0.04em;
+  color: var(--text-primary);
+}
+.chat-starters {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin: 20px auto;
+}
+.chat-starters button,
+.chat-empty kbd {
+  background: var(--island-surface);
+  color: var(--text-secondary);
+  border: 1px solid var(--island-border-strong);
+  border-radius: 5px;
+  padding: 2px 5px;
+}
+.chat-starters button {
+  border-radius: 18px;
+  padding: 6px 12px;
+  font-size: 12px;
+}
+.chat-starters button:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.chat-panel .chat-empty .muted {
+  color: var(--text-muted);
+  line-height: 2.2;
+}

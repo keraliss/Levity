@@ -3531,20 +3531,23 @@ function App() {
                   <span>
                     {tabs.find((t) => t.id === active)?.kind ||
                       "No agent selected"}
-                    <ChevronDown size={11} />
                   </span>
                 </div>
                 <div className="welcome">
-                  <div className="welcome-icon">
-                    <Sparkles size={25} strokeWidth={1.3} />
-                  </div>
-                  <div className="eyebrow">A LITTLE LESS FRICTION.</div>
-                  <h1>Room to build.</h1>
-                  <p>
-                    Your files, agents, and terminal.
-                    <br />
-                    One folder. One place to think.
-                  </p>
+                  <header className="launch-heading">
+                    <div className="eyebrow">LEVITY WORKSPACE</div>
+                    <h1>Room to build.</h1>
+                    <svg viewBox="0 0 180 80" aria-hidden="true">
+                      {Array.from({ length: 10 }, (_, i) => (
+                        <path
+                          key={i}
+                          d="M0 50 Q45 50 70 22 T126 24 T180 10"
+                          transform={`translate(0 ${i * 3})`}
+                          opacity={1 - i * 0.09}
+                        />
+                      ))}
+                    </svg>
+                  </header>
                   <div className="welcome-actions">
                     <button onClick={() => void openFolder()}>
                       <FolderOpen size={17} />
@@ -3622,16 +3625,8 @@ function App() {
                       </div>
                     </div>
                   )}
-                  <div className="preview-note">
-                    Claude, Codex, Antigravity and local models chat natively
-                    here. Open any agent in a terminal tab when you want its
-                    interactive CLI.
-                  </div>
                 </div>
-                <div
-                  className="agent-launch"
-                  hidden={!folder && recents.length > 0}
-                >
+                <div className="agent-launch" hidden={!folder}>
                   <button
                     className="commit"
                     disabled={!tabs.length}
