@@ -145,7 +145,7 @@ impl CliAgentDelegate {
     }
 }
 
-fn check_team(settings: &Settings, target: &str, cwd: &Path) -> Result<(), String> {
+pub(crate) fn check_team(settings: &Settings, target: &str, cwd: &Path) -> Result<(), String> {
     if !settings.team_enabled {
         return Err("Team Mode is off. Continue without delegating.".into());
     }
@@ -451,11 +451,24 @@ async fn run_codex_once(bin: &Path, req: &DelegateRequest) -> Result<String, Str
     collect_mapped("Codex", proc, req, true, |line| mapper.feed_line(line)).await
 }
 
+/// Drop the turn credential even on cancellation or spawn failure.
+pub struct TeamLease<'a> {
+    bridge: &'a McpBridge,
+    pub authorization: String,
+}
+
+impl Drop for TeamLease<'_> {
+    fn drop(&mut self) {
+        lock(&self.bridge.teams).remove(&self.authorization);
+    }
+}
+
 /// Running local MCP server handle. Dropping or calling `shutdown()` stops the listener
 /// and cleans up any synced `~/.gemini/config/mcp_config.json` entry.
 pub struct McpBridge {
     url: String,
     token: String,
+    teams: Mutex<HashMap<String, crate::team::Budget>>,
     delegate: Arc<dyn AgentDelegate>,
     stop_tx: watch::Sender<bool>,
     /// Tool calls currently running.
@@ -484,6 +497,7 @@ impl McpBridge {
         let bridge = Arc::new(Self {
             url,
             token,
+            teams: Mutex::new(HashMap::new()),
             delegate,
             stop_tx,
             in_flight: Arc::new(AtomicUsize::new(0)),
@@ -516,6 +530,15 @@ impl McpBridge {
         });
 
         Ok(bridge)
+    }
+
+    pub fn team_lease(&self, budget: crate::team::Budget) -> TeamLease<'_> {
+        let authorization = format!("Bearer {}", uuid::Uuid::new_v4().simple());
+        lock(&self.teams).insert(authorization.clone(), budget);
+        TeamLease {
+            bridge: self,
+            authorization,
+        }
     }
 
     pub fn url(&self) -> &str {
@@ -797,7 +820,10 @@ async fn handle_connection(stream: TcpStream, bridge: Arc<McpBridge>) -> Result<
     }
 
     let expected_auth = format!("Bearer {}", bridge.token);
-    if headers.get("authorization").map(String::as_str) != Some(expected_auth.as_str()) {
+    if !headers
+        .get("authorization")
+        .is_some_and(|auth| auth == &expected_auth || lock(&bridge.teams).contains_key(auth))
+    {
         send_http(&mut write_half, 401, "Unauthorized", &[], b"Unauthorized").await?;
         return Ok(());
     }
@@ -1051,6 +1077,18 @@ async fn dispatch_tool(
                 Ok(cwd) => cwd,
                 Err(message) => return tool_error(message),
             };
+            let scoped = headers
+                .get("authorization")
+                .filter(|auth| **auth != format!("Bearer {}", bridge.token));
+            if let Some(auth) = scoped {
+                let mut teams = lock(&bridge.teams);
+                let Some(budget) = teams.get_mut(auth) else {
+                    return tool_error("This team turn has ended.".into());
+                };
+                if let Err(error) = budget.claim(&target, &cwd, allow_edits, &prompt) {
+                    return tool_error(error);
+                }
+            }
             let req = DelegateRequest {
                 target,
                 prompt,
@@ -1061,7 +1099,14 @@ async fn dispatch_tool(
                 depth,
             };
             let origin = headers.get("x-levity-cwd").map(PathBuf::from);
-            match bridge.delegate.ask_agent_from(req, origin).await {
+            let answer = bridge.delegate.ask_agent_from(req, origin).await;
+            match if scoped.is_some() {
+                answer
+                    .map(crate::team::compact_reply)
+                    .map_err(crate::team::compact_reply)
+            } else {
+                answer
+            } {
                 Ok(text) => json!({
                     "content": [{ "type": "text", "text": if text.is_empty() { "(empty reply)".to_owned() } else { text } }],
                     "isError": false
@@ -1211,6 +1256,59 @@ mod tests {
                 Ok(format!("reply from {target} (allow_edits={allow_edits})"))
             })
         }
+    }
+
+    #[tokio::test]
+    async fn team_lease_scopes_calls_and_expires() {
+        let fake = Arc::new(FakeDelegate {
+            seen: Mutex::default(),
+        });
+        let bridge = McpBridge {
+            url: String::new(),
+            token: "regular".into(),
+            delegate: fake.clone(),
+            teams: Mutex::default(),
+            stop_tx: watch::channel(false).0,
+            in_flight: Arc::default(),
+            cancels: Mutex::default(),
+            agy_config_path: Mutex::default(),
+        };
+        let root = tempfile::tempdir().unwrap();
+        let choice: crate::team::TeamChoice = serde_json::from_value(json!({
+            "helpers": ["claude", "agy"], "mode": "parallel"
+        }))
+        .unwrap();
+        let lease = bridge.team_lease(
+            choice
+                .prepare(&crate::settings::Settings::default(), root.path())
+                .0,
+        );
+        let headers = HashMap::from([
+            ("authorization".to_string(), lease.authorization.clone()),
+            (
+                "x-levity-cwd".to_string(),
+                root.path().to_string_lossy().into_owned(),
+            ),
+        ]);
+        let a = json!({"agent":"agy","prompt":"Review the tests"});
+        let b = json!({"agent":"claude","prompt":"Inspect the implementation"});
+        let (first, second) = tokio::join!(
+            dispatch_tool(&bridge, "ask_agent", &a, &headers),
+            dispatch_tool(&bridge, "ask_agent", &b, &headers)
+        );
+        assert_eq!(first["isError"], false);
+        assert_eq!(second["isError"], false);
+        assert_eq!(
+            dispatch_tool(&bridge, "ask_agent", &a, &headers).await["isError"],
+            true
+        );
+        drop(lease);
+        assert!(lock(&bridge.teams).is_empty());
+        assert_eq!(
+            dispatch_tool(&bridge, "ask_agent", &b, &headers).await["isError"],
+            true
+        );
+        assert_eq!(fake.seen.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]

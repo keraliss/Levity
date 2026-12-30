@@ -12,6 +12,7 @@ mod providers;
 mod pull_request;
 mod runtime;
 mod settings;
+mod team;
 mod usage;
 mod usage_desktop;
 mod tools;
@@ -2192,12 +2193,14 @@ fn chat_send(
     text: String,
     images: Option<Vec<providers::Image>>,
     cwd: Option<String>,
+    team: Option<team::TeamChoice>,
 ) -> Reply<()> {
     let folder = match cwd.filter(|c| !c.trim().is_empty()) {
         Some(path) => Some(canonical_dir(&path)?),
         None => workspace.root_of(window.label()),
     };
-    chat.send(
+    chat.send_with_team(
+        team,
         &id,
         text,
         images.unwrap_or_default(),

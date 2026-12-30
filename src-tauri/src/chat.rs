@@ -1409,9 +1409,21 @@ impl ChatManager {
         Ok(id)
     }
 
-    /// Starts a turn in the background. `cwd` is the open folder, if any.
+    #[cfg(test)]
     pub fn send(
         &self,
+        id: &str,
+        text: String,
+        images: Vec<Image>,
+        folder: Option<PathBuf>,
+        sink: Arc<dyn EventSink>,
+    ) -> Result<(), String> {
+        self.send_with_team(None, id, text, images, folder, sink)
+    }
+
+    pub fn send_with_team(
+        &self,
+        team: Option<crate::team::TeamChoice>,
         id: &str,
         text: String,
         images: Vec<Image>,
@@ -1458,7 +1470,7 @@ impl ChatManager {
                 },
                 // The CLIs are interrupted through their protocol, not by dropping the future.
                 Agent::Claude => claude_turn(&turn, &text, &images, &cancel).await,
-                Agent::Codex => codex_turn(&turn, &text, &images, &cancel).await,
+                Agent::Codex => codex_turn(&turn, &text, &images, &cancel, team).await,
                 Agent::Agy => agy_turn(&turn, &text, &images, &cancel).await,
             };
             if let (Ok(()), Some(before)) = (&outcome, before)
@@ -3365,17 +3377,36 @@ async fn codex_turn(
     text: &str,
     images: &[Image],
     cancel: &CancellationToken,
+    team: Option<crate::team::TeamChoice>,
 ) -> Result<(), Option<String>> {
     let config = turn.data().config.clone();
     let binary = turn.cli_binary("codex").map_err(Some)?;
     let files = TempImages::write(images).map_err(Some)?;
     let thread = turn.data().codex_thread.clone();
     lock(&turn.progress).resumed_codex = thread.is_some();
-    let mcp_headers = turn
+    let mut mcp_headers = turn
         .mcp
         .as_ref()
         .map(|b| b.codex_mcp_headers(&turn.cwd))
         .unwrap_or_default();
+    let mut guidelines = turn.guidelines().map(str::to_owned);
+    let mut lease = None;
+    if let (Some(choice), Some(bridge)) = (team, turn.mcp.as_ref()) {
+        let (budget, instructions) = choice.prepare(&turn.settings, &turn.cwd);
+        let scoped = bridge.team_lease(budget);
+        for (name, value) in &mut mcp_headers {
+            if name == "Authorization" {
+                value.clone_from(&scoped.authorization);
+            }
+        }
+        lease = Some(scoped);
+        if !text.trim_start().starts_with('/') {
+            let rules = guidelines.get_or_insert_with(String::new);
+            rules.push_str("\n\n");
+            rules.push_str(&instructions);
+        }
+    }
+    let _team_lease = lease;
     let args = codex_cli::args(&codex_cli::ExecOptions {
         thread: thread.as_deref(),
         sandbox: if config.sandbox.trim().is_empty() {
@@ -3389,7 +3420,7 @@ async fn codex_turn(
         images: &files.1,
         mcp_url: turn.mcp.as_ref().map(|b| b.url()),
         mcp_headers: &mcp_headers,
-        guidelines: turn.guidelines(),
+        guidelines: guidelines.as_deref(),
     });
     let mut proc = CliProcess::spawn(&binary, &args, &turn.cwd).map_err(Some)?;
     if let Some(mut stdin) = proc.stdin.take() {

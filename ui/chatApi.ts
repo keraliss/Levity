@@ -284,8 +284,10 @@ export const chatSend = (
   text: string,
   images?: ImageAttachment[],
   cwd?: string,
+  team?: import("./chat/teamPolicy").Choice,
 ) =>
   call<null>("chat_send", {
+    ...(team ? { team } : {}),
     id,
     text,
     ...(images?.length ? { images } : {}),
