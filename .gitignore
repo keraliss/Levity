@@ -8,3 +8,6 @@
 /test-results/
 /playwright-report/
 /proposals
+
+# Local agent settings and working copies
+.claude/

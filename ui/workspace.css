@@ -173,9 +173,8 @@
   border: none;
 }
 .msg-assistant.final .md {
-  font:
-    16px/1.65 Georgia,
-    serif;
+  font-size: 16px;
+  line-height: 1.65;
 }
 .msg-assistant.final .md :is(pre, code) {
   font-size: 12px;
