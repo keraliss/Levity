@@ -420,6 +420,10 @@ to `.git`. The tools are on the MCP bridge and in the Local agent.
   default branch, or when the pull request of the current branch is merged or closed, it starts a new
   branch. Otherwise it adds to the open pull request. It pushes to `origin` and opens the pull request
   there; for a fork that is the fork, never its parent.
+- One branch is one pull request. `new_branch` is for a different kind of work and starts from the
+  default branch, taking the uncommitted changes along. If those are to files that the current branch
+  changed too, the work builds on it: `open_pr` changes nothing and says to add it to the open pull
+  request. It never opens a pull request with commits that are in another open one of the user.
 - `merge_pr { number?, ignore_checks?, cwd? }` merges when the user asks. It refuses drafts, conflicts
   and failing or running checks, then brings the folder back to the main branch if it is clean.
 

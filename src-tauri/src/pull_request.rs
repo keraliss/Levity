@@ -21,9 +21,9 @@ pub const GUIDELINES: &str = "# Levity guidelines: finished work becomes a pull 
 Automatic pull requests are ON for this project. The user often forgets to commit, so shipping finished work is your job, without being asked.
 
 When:
-- Open one when a whole piece of work is done: a feature, a fix or a refactor that you have run or tested. One pull request per topic, not one per message or per file.
+- Open one when a whole piece of work is done: a feature, a fix or a refactor that you have run or tested. Not one per message or per file.
+- One branch is one pull request. Whatever continues, fixes or needs the work on the current branch goes into its open pull request: call `open_pr` again. Pass `new_branch: true` only for a different kind of work that needs nothing from the current branch. It starts from the main branch, so the folder no longer has the other work until that is merged; run the tests again there.
 - Not for questions, plans, reviews, experiments, tiny edits, or work that is unfinished or failing. If you are unsure whether it is done, do not open one; ask.
-- Follow-up work on the same topic goes into the open pull request: call `open_pr` again. Unrelated work: pass `new_branch: true`.
 - Keep it small enough to review: aim below 200 changed lines, and above 400 split it or say in the description why not. Keep refactoring apart from behavior changes.
 
 How:
@@ -53,7 +53,7 @@ The user decides when anything leaves this machine. Leave finished work uncommit
 pub const MCP_INSTRUCTIONS: &str = "`open_pr` ships finished work, but only in projects where the user switched on Open PRs automatically in Levity. Where it is off (the default) it refuses: then leave the work uncommitted, and do not commit, push or open a pull request with git or gh unless the user explicitly asks. Call `merge_pr` only when the user explicitly asks to merge.";
 
 pub fn open_pr_description() -> &'static str {
-    "Ship finished work, in projects where the user switched on automatic pull requests (it refuses elsewhere): creates a branch when needed, commits the listed files, pushes, and opens a pull request or adds to the open one of the current branch. Not for questions, plans, tiny edits or unfinished work."
+    "Ship finished work, in projects where the user switched on automatic pull requests (it refuses elsewhere): creates a branch when needed, commits the listed files, pushes, and opens a pull request or adds to the open one of the current branch. One branch is one pull request. Not for questions, plans, tiny edits or unfinished work."
 }
 
 pub fn merge_pr_description() -> &'static str {
@@ -70,7 +70,7 @@ pub fn open_pr_properties() -> Value {
             "description": "Every file that belongs to this work, relative to the project folder, including new and deleted ones. No folders. Pass [] only to publish commits that already exist."
         },
         "branch": {"type": "string", "description": "Name for a new branch, e.g. fix/login-timeout. Default: made from the title."},
-        "new_branch": {"type": "boolean", "description": "Start a new branch and pull request although the current branch already has one (unrelated work)."}
+        "new_branch": {"type": "boolean", "description": "Only for a different kind of work that needs nothing from the current branch: start a new branch from the main branch, with its own pull request."}
     })
 }
 
@@ -175,6 +175,16 @@ struct Pr {
     is_cross_repository: bool,
 }
 
+/// An open pull request of the user.
+#[derive(Debug, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct OpenPr {
+    number: u64,
+    url: String,
+    head_ref_name: String,
+    head_ref_oid: String,
+}
+
 /// `gh` for one repository.
 struct GitHub<'a> {
     gh: &'a Path,
@@ -209,15 +219,19 @@ impl<'a> GitHub<'a> {
         crate::slow_in(self.gh, self.dir.to_owned(), &all).await
     }
 
-    async fn my_open_prs(&self) -> Result<usize, String> {
+    async fn my_open_prs(&self) -> Result<Vec<OpenPr>, String> {
         let out = self
             .pr(&[
-                "list", "--author", "@me", "--state", "open", "--json", "number",
+                "list",
+                "--author",
+                "@me",
+                "--state",
+                "open",
+                "--json",
+                "number,url,headRefName,headRefOid",
             ])
             .await?;
-        let prs: Vec<Value> =
-            serde_json::from_str(&out).map_err(|e| format!("Unexpected reply from gh: {e}"))?;
-        Ok(prs.len())
+        serde_json::from_str(&out).map_err(|e| format!("Unexpected reply from gh: {e}"))
     }
 
     /// Pull requests from `branch`, newest first, without those of forks that share its name.
@@ -238,6 +252,24 @@ impl<'a> GitHub<'a> {
         prs.retain(|pr| !pr.is_cross_repository);
         Ok(prs)
     }
+}
+
+/// The pull request in `open` whose commits are also in `HEAD` and not in `main` yet. Another one
+/// from here would show and merge the same commits again.
+async fn builds_on<'a>(dir: &Path, main: &str, open: &'a [OpenPr]) -> Option<&'a OpenPr> {
+    for pr in open {
+        // Fails for commits this clone does not have, which are not in `HEAD` either.
+        let Some(shared) = git_line(dir, &["merge-base", "HEAD", &pr.head_ref_oid]).await else {
+            continue;
+        };
+        if git(dir, &["merge-base", "--is-ancestor", &shared, main])
+            .await
+            .is_err()
+        {
+            return Some(pr);
+        }
+    }
+    None
 }
 
 async fn current_branch(dir: &Path) -> Option<String> {
@@ -581,14 +613,62 @@ async fn open(dir: &Path, gh: Option<&Path>, req: &OpenRequest) -> Result<String
         || previous.as_ref().is_none_or(on_main)
         // Its pull request was merged or closed: more commits there would reach nobody.
         || (finished && existing.is_none());
-    let branch = match &previous {
-        Some(branch) if !start_new => branch.clone(),
-        _ => {
-            existing = None;
-            let name = free_branch(dir, &req.branch, title).await?;
-            git(dir, &["switch", "-q", "-c", &name]).await?;
+    if start_new {
+        existing = None;
+    }
+    let mine = match &github {
+        Ok(g) if existing.is_none() => g.my_open_prs().await?,
+        _ => Vec::new(),
+    };
+    let new_name = if start_new {
+        Some(free_branch(dir, &req.branch, title).await?)
+    } else {
+        None
+    };
+    // Separate work starts from the main branch, not from the unmerged work in the folder. Git takes
+    // the uncommitted changes along, or changes nothing if they are to files that differ there.
+    let mut moved = false;
+    if let Some(name) = &new_name
+        && !req.files.is_empty()
+        && previous.as_ref().is_some_and(|b| !on_main(b))
+    {
+        let _ = git(dir, &["fetch", "-q", "origin", &default]).await;
+        moved = git(
+            dir,
+            &["switch", "-q", "--no-track", "-c", name, &remote_default],
+        )
+        .await
+        .is_ok();
+    }
+    // One branch of work, one pull request.
+    if let Some(pr) = builds_on(dir, &remote_default, &mine).await {
+        let head = &pr.head_ref_name;
+        let how = if previous.as_ref() == Some(head) {
+            "Call open_pr again without `new_branch` to add it there".to_owned()
+        } else {
+            format!("Switch to its branch `{head}` and call open_pr again to add it there")
+        };
+        let why = if start_new {
+            format!(
+                "It cannot start from {default}: the uncommitted files differ there, or the commits are already on this branch"
+            )
+        } else {
+            "If it is a different kind of work that needs nothing from there, pass `new_branch: true` instead".to_owned()
+        };
+        return Err(format!(
+            "Nothing was committed: this branch contains work of pull request #{} ({}), and one branch of work gets one pull request. {how}. {why}.",
+            pr.number, pr.url
+        ));
+    }
+    let branch = match (new_name, &previous) {
+        (Some(name), _) => {
+            if !moved {
+                git(dir, &["switch", "-q", "-c", &name]).await?;
+            }
             name
         }
+        (None, Some(branch)) => branch.clone(),
+        (None, None) => return Err("There is no branch to commit to".into()),
     };
     let github = github.and_then(|g| {
         if g.repo.can_push() {
@@ -601,7 +681,7 @@ async fn open(dir: &Path, gh: Option<&Path>, req: &OpenRequest) -> Result<String
         }
     });
     let github = match github {
-        Ok(g) if existing.is_none() => match g.my_open_prs().await? {
+        Ok(g) if existing.is_none() => match mine.len() {
             n if n >= MAX_OPEN => Err(format!(
                 "the user already has {n} open pull requests in {}. They should merge or close some first",
                 g.repo.name_with_owner
@@ -615,7 +695,7 @@ async fn open(dir: &Path, gh: Option<&Path>, req: &OpenRequest) -> Result<String
     if !req.files.is_empty()
         && let Err(e) = commit(dir, title, body, &req.files).await
     {
-        // Nothing was committed, so the new branch is where the old one is: go back.
+        // Nothing was committed, so the new branch holds nothing: go back.
         if start_new {
             let back = match &previous {
                 Some(b) => git(dir, &["switch", "-q", b]).await,
@@ -636,6 +716,14 @@ async fn open(dir: &Path, gh: Option<&Path>, req: &OpenRequest) -> Result<String
             .unwrap_or_default();
         format!("Committed {hash} on branch {branch}")
     };
+    if let (true, Some(old)) = (moved, &previous) {
+        report.push_str(&format!(
+            "\nThe folder moved from {old} to {branch}, which starts from {default}. Work on {old} that is not merged yet is no longer in the folder. Run the tests again, and tell the user."
+        ));
+        if !unpublished.trim().is_empty() {
+            report.push_str(&format!(" {old} also has commits that were never pushed."));
+        }
+    }
     match github {
         Err(why) => report.push_str(&format!(
             "\nOnly committed locally, no pull request: {why}. Tell the user."
@@ -955,6 +1043,21 @@ esac
             );
             std::fs::write(self.root.join("prs"), json).unwrap();
         }
+        /// The user's open pull requests, by number and branch.
+        fn mine(&self, prs: &[(u64, &str)]) {
+            let prs: Vec<Value> = prs
+                .iter()
+                .map(|(n, branch)| {
+                    json!({
+                        "number": n,
+                        "url": format!("https://github.com/me/app/pull/{n}"),
+                        "headRefName": branch,
+                        "headRefOid": run(&self.dir, &["rev-parse", branch]),
+                    })
+                })
+                .collect();
+            std::fs::write(self.root.join("mine"), json!(prs).to_string()).unwrap();
+        }
         fn log(&self) -> String {
             std::fs::read_to_string(self.root.join("log")).unwrap_or_default()
         }
@@ -1048,15 +1151,74 @@ esac
         assert_eq!(f.branch(), "topic");
         assert_eq!(f.log().matches("pr create").count(), 1);
 
+        // Separate work starts from main and has only its own commit.
+        f.mine(&[(7, "topic")]);
         f.write("b.txt", "b\n");
         let report = f.open_with("Unrelated", &["b.txt"], true).await.unwrap();
         assert_eq!(f.branch(), "unrelated");
-        assert!(report.contains("3 commits"), "{report}");
+        assert_eq!(
+            run(&f.dir, &["log", "--format=%s", "origin/main..HEAD"]),
+            "Unrelated"
+        );
+        assert!(report.contains("moved from topic"), "{report}");
+        assert!(!report.contains("commits"), "{report}");
 
         f.prs("MERGED");
+        f.mine(&[]);
         f.write("b.txt", "c\n");
         f.open("Unrelated", &["b.txt"]).await.unwrap();
         assert_eq!(f.branch(), "unrelated-2");
+    }
+
+    #[tokio::test]
+    async fn no_commit_is_in_two_open_pull_requests() {
+        let f = Fixture::new("ADMIN");
+        f.write("a.txt", "two\n");
+        f.open("Topic", &["a.txt"]).await.unwrap();
+        f.prs("OPEN");
+        f.mine(&[(7, "topic")]);
+        let head = run(&f.dir, &["rev-parse", "HEAD"]);
+
+        // It changes a file of the open pull request, so it belongs there.
+        f.write("a.txt", "three\n");
+        let err = f.open_with("More", &["a.txt"], true).await.unwrap_err();
+        assert!(
+            err.contains("#7") && err.contains("without `new_branch`"),
+            "{err}"
+        );
+        assert_eq!(f.branch(), "topic");
+        assert_eq!(run(&f.dir, &["rev-parse", "HEAD"]), head);
+        assert_eq!(run(&f.dir, &["status", "--porcelain"]), "M a.txt");
+        assert_eq!(run(&f.dir, &["branch", "--list", "more"]), "");
+        // Neither can its commits be published a second time.
+        assert!(f.open_with("Again", &[], true).await.is_err());
+
+        // A branch that an agent made from there by itself, even after the topic went on.
+        run(&f.dir, &["commit", "-qam", "Topic goes on"]);
+        f.mine(&[(7, "topic")]);
+        run(&f.dir, &["switch", "-q", "-c", "stacked", &head]);
+        std::fs::write(f.root.join("prs"), "[]").unwrap();
+        f.write("b.txt", "b\n");
+        let err = f.open("Stacked", &["b.txt"]).await.unwrap_err();
+        assert!(
+            err.contains("Switch to its branch `topic`") && err.contains("`new_branch: true`"),
+            "{err}"
+        );
+        assert_eq!(f.log().matches("pr create").count(), 1);
+        f.open_with("Stacked", &["b.txt"], true).await.unwrap();
+        assert_eq!(
+            run(&f.dir, &["rev-list", "--count", "origin/main..HEAD"]),
+            "1"
+        );
+        assert_eq!(f.log().matches("pr create").count(), 2);
+
+        // A refused commit brings the folder back.
+        run(&f.dir, &["switch", "-q", "topic"]);
+        f.write("c.txt", &format!("token = \"ghp_{}\"\n", "a1".repeat(18)));
+        let err = f.open_with("Secret", &["c.txt"], true).await.unwrap_err();
+        assert!(err.contains("secret"), "{err}");
+        assert_eq!(f.branch(), "topic");
+        assert_eq!(run(&f.dir, &["branch", "--list", "secret"]), "");
     }
 
     #[tokio::test]
