@@ -1,0 +1,6 @@
+[env]
+# Whisper is built from C++. Without this it uses every instruction of the building computer and
+# crashes on older ones.
+GGML_NATIVE = "OFF"
+# Use the bindings that come with whisper-rs, so building does not need libclang.
+WHISPER_DONT_GENERATE_BINDINGS = "1"

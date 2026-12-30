@@ -7,7 +7,7 @@
     "shortDescription": "Desktop workspace for coding agents",
     "linux": {
       "deb": {
-        "depends": ["git", "xdg-utils"],
+        "depends": ["git", "xdg-utils", "libasound2"],
         "recommends": ["libnotify-bin", "ripgrep", "zenity", "libsecret-tools"]
       }
     }

@@ -27,12 +27,22 @@ Agents that Claude starts are listed above the message box with their current ac
 
 The app starts on the welcome screen with your recent projects; opening one restores its tabs and conversations. File changes are picked up by a watcher, with a slow poll as a fallback while the window is visible.
 
+### Voice input
+
+`src-tauri/src/voice.rs` records with cpal and transcribes with whisper.cpp, which is compiled into the app and needs CMake. `.cargo/config.toml` keeps that build independent of the computer it runs on. To check the real model, which has to be downloaded in the app first, pass a mono 16-bit WAV file:
+
+```sh
+LEVITY_TEST_AUDIO=speech.wav cargo test --manifest-path src-tauri/Cargo.toml real_model -- --nocapture
+```
+
+macOS ties the microphone permission to the signature of the app. Levity has no Apple certificate, so macOS can ask again after an update or a new build.
+
 ### Linux
 
 `npx tauri build` makes an AppImage and a `.deb` in `src-tauri/target/release/bundle`. Building needs the WebKitGTK libraries (Ubuntu 22.04 or later, or the same packages of your distribution):
 
 ```sh
-sudo apt install build-essential libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libssl-dev patchelf
+sudo apt install build-essential libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libxdo-dev libssl-dev libasound2-dev cmake patchelf
 ```
 
 ### Releases
