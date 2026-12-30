@@ -13,11 +13,30 @@ function terminalTheme() {
     css.getPropertyValue(name).trim() || fallback;
   const light = css.colorScheme === "light";
   return {
-    background: light ? "#fafafa" : "#151515",
+    background: "#00000000",
     foreground: v("--text-primary", light ? "#1f1f1f" : "#d6d6d6"),
     cursor: v("--accent", "#e0a458"),
     cursorAccent: light ? "#fafafa" : "#151515",
     selectionBackground: light ? "#d6d6d6" : "#3a3a3a",
+    // The standard yellow, green and white cannot be read on paper.
+    ...(light && {
+      black: "#2b251c",
+      red: "#b0433a",
+      green: "#2f7248",
+      yellow: "#8f5a0e",
+      blue: "#2a5db0",
+      magenta: "#7b3fa0",
+      cyan: "#1c6b78",
+      white: "#6f665a",
+      brightBlack: "#786e5f",
+      brightRed: "#c04c42",
+      brightGreen: "#37804f",
+      brightYellow: "#9c650f",
+      brightBlue: "#3468bd",
+      brightMagenta: "#8a4cb0",
+      brightCyan: "#227886",
+      brightWhite: "#4b4337",
+    }),
   };
 }
 export type SessionKind = "shell" | "claude" | "codex" | "agy";
@@ -50,6 +69,7 @@ export function Terminal({
       cursorBlink: true,
       scrollback: 10000,
       allowProposedApi: false,
+      allowTransparency: true,
       theme: terminalTheme(),
     });
     // Follow the app theme: xterm paints on a canvas, so it needs real colours.
@@ -58,7 +78,7 @@ export function Terminal({
     });
     themeObserver.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ["data-theme"],
+      attributeFilter: ["data-theme", "style"],
     });
     terminalRef.current = term;
     // Let app shortcuts (toggle terminal, new tab, ...) bubble to the window

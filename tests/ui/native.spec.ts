@@ -89,7 +89,7 @@ test("a Claude tab is a native chat that streams tools, and can open the CLI", a
     .toBe(true);
   await expect(page.locator(".agent-live")).toBeVisible();
   // The chat tab survives next to the terminal tab.
-  await page.getByRole("button", { name: "Claude 1", exact: true }).click();
+  await page.locator(".agent-tab").getByText("fix the greeting").click();
   await expect(panel).toBeVisible();
   expect(await calls(page, "chat_close")).toHaveLength(0);
 });
@@ -232,6 +232,10 @@ test("clicking a change opens a diff with gutters and colored lines", async ({
   await expect(view.locator(".diff-hunk-header")).toContainText(
     "@@ -1,4 +1,5 @@",
   );
+  // Before on the left and after on the right, each with its own numbers.
+  const last = view.locator(".diff-split-row").last().locator(".diff-no");
+  await expect(last).toHaveText(["4", "5"]);
+  await view.getByRole("button", { name: "Unified" }).click();
   await expect(view.locator(".diff-add")).toHaveCount(2);
   await expect(view.locator(".diff-del")).toHaveCount(1);
   const del = view.locator(".diff-del").first();

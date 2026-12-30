@@ -3,8 +3,7 @@ import { mockDesktop } from "./mock";
 
 const calls = (page: Page, command: string) =>
   page.evaluate(
-    (cmd) =>
-      (window as any).__test.calls.filter((c: any) => c.command === cmd),
+    (cmd) => (window as any).__test.calls.filter((c: any) => c.command === cmd),
     command,
   );
 
@@ -74,7 +73,9 @@ test("@agent composer prefix autocompletes and routes directly to target agent",
   await agyComposer.pressSequentially("review the auth diff");
   await agyComposer.press("Enter");
 
-  await expect(page.locator(".agent-tab.selected")).toContainText("Claude");
+  const selected = page.locator(".agent-tab.selected");
+  await expect(selected.getByRole("img", { name: "Claude" })).toBeVisible();
+  await expect(selected).toContainText("review the auth diff");
   await expect
     .poll(async () => (await calls(page, "chat_send")).at(-1)?.args.text)
     .toBe("review the auth diff");
@@ -86,7 +87,7 @@ test("ModelSettings displays live Agent-to-Agent MCP bridge status", async ({
   await mockDesktop(page);
   await page.goto("/");
 
-  await page.getByRole("button", { name: "Layout settings" }).click();
+  await page.getByTitle(/^Settings/).click();
   await page.getByRole("tab", { name: "Models & agents" }).click();
 
   await expect(page.locator(".mcp-bridge-card")).toBeVisible();

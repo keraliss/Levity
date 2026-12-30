@@ -107,11 +107,11 @@ const diff = {
 };
 
 /** Opens the sample project. Chats stay silent, so each test plays the agents itself. */
-async function open(page: Page, theme = "graphite") {
+async function open(page: Page, theme = "levity") {
   await mockDesktop(page);
   await page.addInitScript(
     ({ source, diff, theme }) => {
-      localStorage.setItem("levity.theme.v2", theme);
+      localStorage.setItem("levity.theme.v3", theme);
       const w = window as any;
       const file = (path: string) => ({
         name: path.split("/").pop(),
@@ -145,6 +145,19 @@ async function open(page: Page, theme = "graphite") {
         if (command === "workspace")
           return { name: "trailmap", path: "/home/me/trailmap" };
         if (command === "git_file_diff") return diff;
+        if (command === "git_log")
+          return [
+            ["Save tiles under a temporary name", 1],
+            ["Show how much space a trail uses", 3],
+            ["Read the map size from the settings", 30],
+            ["Draw trails with smoother lines", 50],
+            ["Add a scale to the map", 52],
+          ].map(([subject, hours], i) => ({
+            id: `a1b2c3${i}`,
+            subject,
+            author: "Sam",
+            time: Date.now() / 1000 - Number(hours) * 3600,
+          }));
         if (command === "chat_send") {
           w.__test.calls.push({ command, args });
           return null;
@@ -376,13 +389,13 @@ test("diff", async ({ page }) => {
     .locator(".change-row button", { hasText: "cache.rs" })
     .first()
     .click();
-  await expect(page.locator(".diff-line code.hl").first()).toBeVisible();
+  await expect(page.locator(".diff-body code.hl").first()).toBeVisible();
   await shot(page, "diff");
 });
 
 test.describe("themes", () => {
   test.use({ deviceScaleFactor: 1 });
-  for (const theme of ["aurora", "tokyo", "emerald"])
+  for (const theme of ["paper", "aurora", "tokyo", "emerald"])
     test(theme, async ({ page }) => {
       await open(page, theme);
       await busy(page);

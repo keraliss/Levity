@@ -171,9 +171,7 @@ test("hiding terminals preserves their processes and shell control keys reach th
     .poll(async () => (await calls(page, "terminal_open")).length)
     .toBe(1);
   await page.getByRole("button", { name: "Hide terminal" }).click();
-  await page
-    .getByRole("button", { name: "Toggle terminal", exact: true })
-    .click();
+  await page.getByRole("button", { name: "Show terminal" }).click();
   expect(await calls(page, "terminal_close")).toHaveLength(0);
   expect(await calls(page, "terminal_open")).toHaveLength(1);
   await page.locator(".terminal-panel .xterm-helper-textarea").focus();

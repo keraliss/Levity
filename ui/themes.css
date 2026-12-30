@@ -2,9 +2,113 @@
    Levity — Arc / Raycast Floating-Island Glass UI (5 Curated Themes)
    ========================================================================== */
 
+/* Levity: neutral surfaces, tinted with the color of the project (--h, --c). */
+:root[data-theme="levity"] {
+  --bg-backdrop:
+    radial-gradient(
+      80% 90% at 0 0,
+      oklch(0.34 calc(var(--c) * 0.62) var(--h)),
+      transparent 72%
+    ),
+    radial-gradient(
+      60% 70% at 100% 100%,
+      oklch(0.27 calc(var(--c) * 0.4) var(--h)),
+      transparent 72%
+    ),
+    oklch(0.185 0.008 var(--h));
+  --island-bg: rgba(24, 24, 26, 0.62);
+  --island-bg-strong: rgba(34, 34, 36, 0.98);
+  --island-core: rgba(20, 20, 22, 0.88);
+  --island-surface: rgba(255, 255, 255, 0.055);
+  --island-elevated: rgba(255, 255, 255, 0.1);
+  --island-border: rgba(255, 255, 255, 0.075);
+  --island-border-top: rgba(255, 255, 255, 0.13);
+  --island-border-strong: rgba(255, 255, 255, 0.13);
+  --island-shadow:
+    inset 0 0.5px 0 var(--island-border-top),
+    inset 0 0 0 0.5px var(--island-border), 0 8px 26px rgba(0, 0, 0, 0.18);
+  --bg-hover: rgba(255, 255, 255, 0.055);
+  --bg-active: rgba(255, 255, 255, 0.1);
+  --text-primary: #efedea;
+  --text-secondary: #cfcdca;
+  --text-muted: #a3a19e;
+  --text-faint: #858380;
+  --accent: oklch(0.78 var(--c) var(--h));
+  --accent-2: oklch(0.78 var(--c) var(--h));
+  --accent-ink: oklch(0.2 0.03 var(--h));
+  --accent-soft: oklch(0.78 var(--c) var(--h) / 0.14);
+  --aurora-1: transparent;
+  --aurora-2: transparent;
+  --ok: #7cc598;
+  --warn: #dfb36c;
+  --err: #ec8d84;
+  --dot-claude: oklch(0.75 0.115 45);
+  --dot-codex: oklch(0.76 0.1 300);
+  --dot-agy: oklch(0.77 0.095 235);
+  --dot-local: oklch(0.79 0.095 140);
+  --shadow-pop:
+    0 18px 50px rgba(0, 0, 0, 0.45), 0 0 0 0.5px var(--island-border-strong);
+  color-scheme: dark;
+}
+
+/* The same on warm paper. */
+:root[data-theme="paper"] {
+  --bg-backdrop:
+    radial-gradient(
+      80% 90% at 0 0,
+      oklch(0.87 calc(var(--c) * 0.55) var(--h)),
+      transparent 72%
+    ),
+    radial-gradient(
+      60% 70% at 100% 100%,
+      oklch(0.89 calc(var(--c) * 0.4) var(--h)),
+      transparent 72%
+    ),
+    #ebe5da;
+  --island-bg: rgba(250, 245, 236, 0.72);
+  --island-bg-strong: rgba(255, 251, 243, 0.98);
+  --island-core: #fbf7ef;
+  --island-surface: rgba(70, 50, 20, 0.05);
+  --island-elevated: rgba(70, 50, 20, 0.09);
+  --island-border: rgba(70, 50, 20, 0.1);
+  --island-border-top: rgba(255, 253, 248, 0.9);
+  --island-border-strong: rgba(70, 50, 20, 0.16);
+  --island-shadow:
+    inset 0 0.5px 0 var(--island-border-top),
+    inset 0 0 0 0.5px var(--island-border), 0 8px 26px rgba(70, 50, 20, 0.07);
+  --bg-hover: rgba(70, 50, 20, 0.05);
+  --bg-active: rgba(70, 50, 20, 0.09);
+  --text-primary: #2b251c;
+  --text-secondary: #4b4337;
+  --text-muted: #665c4d;
+  --text-faint: #786e5f;
+  --accent: oklch(0.5 var(--c) var(--h));
+  --accent-2: oklch(0.5 var(--c) var(--h));
+  --accent-ink: #fffdf9;
+  --accent-soft: oklch(0.6 var(--c) var(--h) / 0.13);
+  --aurora-1: transparent;
+  --aurora-2: transparent;
+  --ok: #2f7248;
+  --warn: #8f5a0e;
+  --err: #b0433a;
+  --dot-claude: oklch(0.54 0.125 42);
+  --dot-codex: oklch(0.5 0.12 300);
+  --dot-agy: oklch(0.5 0.1 240);
+  --dot-local: oklch(0.49 0.095 142);
+  --shadow-pop:
+    0 18px 44px rgba(70, 50, 20, 0.16), 0 0 0 0.5px var(--island-border-strong);
+  color-scheme: light;
+}
+
 /* Graphite */
 :root,
 :root[data-theme="graphite"] {
+  --h: 165;
+  --c: 0.068;
+  --syn-keyword: #c9a3df;
+  --syn-function: #8ab2f2;
+  --syn-attr: #85c8d2;
+  --island-core: var(--island-bg);
   --bg-backdrop: #111219;
   --island-bg: #191a23;
   --island-bg-strong: #20212c;
@@ -391,8 +495,6 @@ select:focus {
 .workspace-button {
   color: var(--text-primary);
   background: var(--island-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   border: 1px solid var(--island-border);
   border-radius: 10px;
   padding: 6px 11px;
@@ -416,8 +518,6 @@ select:focus {
   padding: 3px;
   border-radius: 11px;
   background: var(--island-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   border: 1px solid var(--island-border);
 }
 .project-tab {
@@ -455,8 +555,6 @@ select:focus {
   padding: 5px 10px;
   border-radius: 10px;
   background: var(--island-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   border: 1px solid var(--island-border);
   color: var(--text-secondary);
   font-size: 11.5px;
@@ -570,8 +668,6 @@ select:focus {
 /* Hidden-panel rails float as sleek pill docks */
 .rail {
   background: var(--island-bg);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
   border: 1px solid var(--island-border);
   border-radius: 12px;
   box-shadow: var(--island-shadow);
@@ -729,8 +825,6 @@ select:focus {
   margin-top: 8px;
   border-radius: 11px;
   background: var(--island-bg);
-  backdrop-filter: blur(18px);
-  -webkit-backdrop-filter: blur(18px);
   border: 1px solid var(--island-border);
   box-shadow: var(--island-shadow);
 }
@@ -808,8 +902,6 @@ select:focus {
 }
 .palette-trigger {
   background: var(--island-bg);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   border-radius: 10px;
   padding: 5px 10px;
 }
@@ -933,8 +1025,6 @@ select:focus {
 .dropdown,
 .modal {
   background: var(--island-bg-strong);
-  backdrop-filter: blur(26px) saturate(150%);
-  -webkit-backdrop-filter: blur(26px) saturate(150%);
   border: 1px solid var(--island-border-strong);
   border-radius: 14px;
   box-shadow: var(--shadow-pop);
@@ -968,19 +1058,17 @@ footer {
 }
 
 /* Light theme readability overrides */
-:root[data-theme="porcelain"] .commit-box {
+:root[data-mode="light"] {
+  --syn-keyword: #7b3fa0;
+  --syn-function: #2a5db0;
+  --syn-attr: #1c6b78;
+}
+:root[data-mode="light"] .commit-box {
   background: rgba(15, 23, 42, 0.03);
 }
-:root[data-theme="porcelain"] .cm-host .cm-editor,
-:root[data-theme="porcelain"] .cm-host .cm-gutters {
+:root[data-mode="light"] .cm-host .cm-editor,
+:root[data-mode="light"] .cm-host .cm-gutters {
   color: #1f2937 !important;
-}
-/* Diffs stay dark, like code in answers, so what is on them needs light colors. */
-:root[data-theme="porcelain"] .diff-body {
-  --accent: #a5b4fc;
-  --text-primary: #e5e7eb;
-  --text-secondary: #cbd5e1;
-  --text-muted: #94a3b8;
 }
 
 /* Workspace launch and first turn */

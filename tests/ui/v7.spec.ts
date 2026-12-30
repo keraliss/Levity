@@ -7,11 +7,7 @@ const calls = (page: Page, command: string) =>
       (window as any).__test.calls.filter((c: any) => c.command === command),
     command,
   );
-const openMenu = (page: Page) =>
-  page
-    .getByRole("button", { name: /sample/ })
-    .first()
-    .click();
+const openMenu = (page: Page) => page.locator(".workspace-button").click();
 
 test("folder dropdown lists windows and focuses another", async ({ page }) => {
   await mockDesktop(page);
@@ -113,7 +109,9 @@ test("publishes a local repository without a remote to GitHub", async ({
   );
 });
 
-test("links an existing remote URL from the publish modal", async ({ page }) => {
+test("links an existing remote URL from the publish modal", async ({
+  page,
+}) => {
   await mockDesktop(page);
   await page.addInitScript(() => {
     (window as any).__test.remoteInfo = {
@@ -153,9 +151,10 @@ test("automatic pull requests are off until switched on per project", async ({
 }) => {
   await mockDesktop(page);
   await page.goto("/");
-  const toggle = page.getByRole("switch", { name: /Open PRs automatically/ });
+  const toggle = page.getByRole("switch", {
+    name: "Agents open pull requests",
+  });
   await expect(toggle).toHaveAttribute("aria-checked", "false");
-  await expect(toggle).toContainText("Off");
   expect(await calls(page, "auto_pr_set")).toHaveLength(0);
 
   await toggle.click();
@@ -167,5 +166,5 @@ test("automatic pull requests are off until switched on per project", async ({
     },
   ]);
   await toggle.click();
-  await expect(toggle).toContainText("Off");
+  await expect(toggle).toHaveAttribute("aria-checked", "false");
 });

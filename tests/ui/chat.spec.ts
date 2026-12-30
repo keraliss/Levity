@@ -121,7 +121,7 @@ test("an unreachable model server shows how to start it", async ({ page }) => {
 test("provider settings load and save through IPC", async ({ page }) => {
   await mockDesktop(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "Layout settings" }).click();
+  await page.getByTitle(/^Settings/).click();
   await page.getByRole("tab", { name: "Models & agents" }).click();
   await expect(page.getByLabel("Provider name")).toHaveCount(3);
   await page.getByRole("button", { name: "Add provider" }).click();
@@ -161,7 +161,7 @@ test("the built-in local provider cannot be removed or changed", async ({
 }) => {
   await mockDesktop(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "Layout settings" }).click();
+  await page.getByTitle(/^Settings/).click();
   await page.getByRole("tab", { name: "Models & agents" }).click();
   await expect(page.getByLabel("Provider kind").first()).toBeDisabled();
   await expect(
@@ -232,13 +232,16 @@ test("an empty model list explains where to put models", async ({ page }) => {
   await newLocal(page);
   await expect(page.getByRole("status")).toContainText("~/models");
   await expect(page.getByRole("status")).toContainText(".gguf");
-  await page.getByRole("button", { name: "Settings", exact: true }).click();
+  await page
+    .getByRole("status")
+    .getByRole("button", { name: "Settings", exact: true })
+    .click();
   await expect(
     page.getByLabel("Model folder 1", { exact: true }),
   ).toBeVisible();
 });
 
-test("a hidden terminal comes back from the bar, shortcut and footer", async ({
+test("a hidden terminal comes back from the top bar and the shortcut", async ({
   page,
 }) => {
   await mockDesktop(page);
@@ -251,8 +254,8 @@ test("a hidden terminal comes back from the bar, shortcut and footer", async ({
   await page.getByRole("button", { name: "Show terminal" }).click();
   await expect(page.locator(".terminal-panel")).toBeVisible();
   await expect(
-    page.getByRole("button", { name: "Toggle terminal" }),
-  ).toHaveClass(/active/);
+    page.getByRole("button", { name: "Hide terminal" }),
+  ).toHaveAttribute("aria-pressed", "true");
   // Cmd+J works even while xterm has focus.
   await page.locator(".terminal-panel .xterm-helper-textarea").focus();
   await page.keyboard.press("Meta+j");
@@ -262,7 +265,7 @@ test("a hidden terminal comes back from the bar, shortcut and footer", async ({
   expect(await calls(page, "terminal_close")).toHaveLength(0);
 });
 
-test("hidden side panels leave a rail that restores them", async ({ page }) => {
+test("hidden side panels come back from the top bar", async ({ page }) => {
   await mockDesktop(page);
   await page.goto("/");
   await page.getByRole("button", { name: "Hide Files" }).click();

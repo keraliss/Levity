@@ -16,10 +16,8 @@ test.beforeEach(async ({ page }) => {
 test("shortcuts are written with the keys of a PC keyboard", async ({
   page,
 }) => {
-  await expect(page.getByTitle("Command palette (Ctrl+K)")).toContainText(
-    "Ctrl K",
-  );
-  await expect(page.getByTitle("Focus mode (Ctrl+Shift+M)")).toBeVisible();
+  await expect(page.getByTitle("Settings, all commands: Ctrl+K")).toBeVisible();
+  await expect(page.getByTitle("Hide terminal (Ctrl+J)")).toBeVisible();
   await expect(page.locator("body")).not.toContainText("⌘");
 });
 
@@ -44,7 +42,7 @@ test("a focused terminal keeps Ctrl with a letter for the shell", async ({
   await page.keyboard.press("Escape");
   await terminal.focus();
   await page.keyboard.press("Control+j");
-  await expect(page.locator(".terminal-bar-hint")).toHaveText("Ctrl J");
+  await expect(page.locator(".terminal-panel")).toBeHidden();
 });
 
 test("Ctrl+Shift+C in a terminal copies instead of going to the commit box", async ({

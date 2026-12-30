@@ -15,6 +15,9 @@ import { languageOf, useHighlighter } from "./highlight";
 import { isImage, Picture } from "./ImageView";
 import { escapeHtml, hunkWordRanges, markHtml } from "./wordDiff";
 
+/** Before on the left, after on the right, unless the user chose one column. */
+const splitKey = "levity.diffView";
+
 type Hl = { hl: ReturnType<typeof useHighlighter>; lang: string };
 
 const statusText: Record<FileDiff["status"], string> = {
@@ -117,7 +120,10 @@ const Split = memo(function Split({ hunk, hl, lang }: { hunk: DiffHunk } & Hl) {
     return out;
   }, [hunk]);
 
-  const renderCell = (cell?: { line: DiffLine; idx: number }) => {
+  const renderCell = (
+    side: "oldNo" | "newNo",
+    cell?: { line: DiffLine; idx: number },
+  ) => {
     if (!cell) {
       return (
         <div className="diff-split-cell diff-empty">
@@ -140,9 +146,7 @@ const Split = memo(function Split({ hunk, hl, lang }: { hunk: DiffHunk } & Hl) {
         : base;
     return (
       <div className={`diff-split-cell diff-${l.kind}`}>
-        <span className="diff-no">
-          {l.kind === "add" ? (l.newNo ?? "") : (l.oldNo ?? "")}
-        </span>
+        <span className="diff-no">{l[side] ?? ""}</span>
         {html === null ? (
           <code>{text}</code>
         ) : (
@@ -156,8 +160,8 @@ const Split = memo(function Split({ hunk, hl, lang }: { hunk: DiffHunk } & Hl) {
     <div className="diff-split">
       {rows.map((r, idx) => (
         <div className="diff-split-row" key={idx}>
-          {renderCell(r.left)}
-          {renderCell(r.right)}
+          {renderCell("oldNo", r.left)}
+          {renderCell("newNo", r.right)}
         </div>
       ))}
     </div>
@@ -194,7 +198,9 @@ export const DiffView = memo(function DiffView({
   onEditor: () => void;
   onClose: () => void;
 }) {
-  const [split, setSplit] = useState(false);
+  const [split, setSplit] = useState(
+    () => localStorage.getItem(splitKey) !== "unified",
+  );
   const hl = useHighlighter();
   const lang = languageOf(path);
   const [added, removed] = useMemo(() => {
@@ -231,7 +237,10 @@ export const DiffView = memo(function DiffView({
         <button
           className="diff-action"
           title={split ? "Switch to unified diff" : "Switch to split diff"}
-          onClick={() => setSplit((v) => !v)}
+          onClick={() => {
+            localStorage.setItem(splitKey, split ? "unified" : "split");
+            setSplit(!split);
+          }}
         >
           {split ? <Rows2 size={13} /> : <Columns2 size={13} />}
           {split ? "Unified" : "Split"}

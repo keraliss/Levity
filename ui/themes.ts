@@ -1,5 +1,12 @@
 export type ThemeId =
-  "graphite" | "aurora" | "tokyo" | "emerald" | "ember" | "porcelain";
+  | "levity"
+  | "paper"
+  | "graphite"
+  | "aurora"
+  | "tokyo"
+  | "emerald"
+  | "ember"
+  | "porcelain";
 
 export type ThemeMeta = {
   id: ThemeId;
@@ -10,6 +17,20 @@ export type ThemeMeta = {
 };
 
 export const THEMES: ThemeMeta[] = [
+  {
+    id: "levity",
+    name: "Levity Dark",
+    tagline: "Takes on the color of the project",
+    mode: "dark",
+    swatches: ["#17191a", "#8fc7b0", "#e8a56c"],
+  },
+  {
+    id: "paper",
+    name: "Levity Light",
+    tagline: "Warm paper, with the color of the project",
+    mode: "light",
+    swatches: ["#fbf7ef", "#3b7159", "#84527a"],
+  },
   {
     id: "graphite",
     name: "Graphite",
@@ -54,9 +75,9 @@ export const THEMES: ThemeMeta[] = [
   },
 ];
 
-// v2: Graphite became the default. A new key moves existing installs (which
-// stored "aurora" on first run) onto it once; any theme can still be picked.
-const STORAGE_KEY = "levity.theme.v2";
+// A new key moves existing installs onto the new default once; any theme can
+// still be picked.
+const STORAGE_KEY = "levity.theme.v3";
 
 export function loadTheme(): ThemeId {
   try {
@@ -65,12 +86,13 @@ export function loadTheme(): ThemeId {
   } catch {
     /* ignore */
   }
-  return "graphite";
+  return "levity";
 }
 
 export function applyTheme(id: ThemeId) {
   const meta = THEMES.find((t) => t.id === id) ?? THEMES[0];
   document.documentElement.dataset.theme = meta.id;
+  document.documentElement.dataset.mode = meta.mode;
   document.documentElement.style.colorScheme = meta.mode;
   try {
     localStorage.setItem(STORAGE_KEY, meta.id);

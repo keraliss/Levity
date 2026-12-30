@@ -12,25 +12,23 @@ test("dark shell, docking, terminal visibility and agent tabs", async ({
   await expect(
     page.getByRole("button", { name: "Codex 1", exact: true }),
   ).toBeVisible();
-  await page.getByRole("button", { name: "Layout settings" }).click();
+  await page.getByTitle(/^Settings/).click();
   await page
     .getByRole("combobox", { name: "files panel side" })
     .selectOption("right");
   await page.keyboard.press("Escape");
   await expect(
-    page.locator("aside").last().getByText("FILES", { exact: true }),
+    page.locator("aside").last().getByRole("tab", { name: "Files" }),
   ).toBeVisible();
   await page.reload();
   await expect(
-    page.locator("aside").last().getByText("FILES", { exact: true }),
+    page.locator("aside").last().getByRole("tab", { name: "Files" }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Hide terminal" }).click();
   await expect(
     page.getByText("Open a local folder to start your shell."),
   ).not.toBeVisible();
-  await page
-    .getByRole("button", { name: "Toggle terminal", exact: true })
-    .click();
+  await page.getByRole("button", { name: "Show terminal" }).click();
   await expect(
     page.getByText("Open a local folder to start your shell."),
   ).toBeVisible();
