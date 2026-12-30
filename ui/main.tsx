@@ -48,6 +48,11 @@ import {
   UploadCloud,
   X,
 } from "lucide-react";
+import {
+  PullRequests,
+  usePullRequests,
+  type PullRequest,
+} from "./PullRequests";
 import { call, desktop, type Entry, type Folder } from "./ipc";
 import { Terminal, type SessionStatus } from "./Terminal";
 import { useConfirmation } from "./useConfirmation";
@@ -925,6 +930,8 @@ function App() {
   useEffect(() => setPublishNotice(null), [folder]);
   // Every refresh (and folder change) reloads the status exactly once.
   useEffect(loadStatus, [loadStatus, refresh]);
+  const pullRequests = usePullRequests(desktop ? folder?.path : undefined);
+  const [changesTab, setChangesTab] = useState<"changes" | "prs">("changes");
   /** Whether agents may open pull requests in the project at `path`. */
   const [autoPr, setAutoPr] = useState<{ path: string; on: boolean } | null>(
     null,
@@ -2637,6 +2644,68 @@ function App() {
         </button>
       </div>
     ));
+  const mergePullRequest = async (pr: PullRequest, ignoreChecks: boolean) => {
+    if (!folder) return;
+    try {
+      const text = await call<string>("pr_merge", {
+        projectPath: folder.path,
+        number: pr.number,
+        ignoreChecks,
+      });
+      setPublishNotice({
+        text: text.replace(pr.url, `#${pr.number}`),
+        url: pr.url,
+      });
+    } catch (e) {
+      report(String(e));
+    } finally {
+      pullRequests.reload();
+      setRefresh((v) => v + 1);
+    }
+  };
+  const autoPrSwitch = branch && autoPr?.path === folder?.path && (
+    <button
+      type="button"
+      role="switch"
+      className="auto-pr"
+      aria-checked={autoPr?.on ?? false}
+      title={
+        autoPr?.on
+          ? "Agents open a pull request when they finish substantial work in this project. Click to turn off."
+          : "Agents leave their work uncommitted in this project. Click to let them open pull requests."
+      }
+      onClick={() => void toggleAutoPr()}
+    >
+      <GitPullRequest size={13} />
+      Open PRs automatically
+      <span className="auto-pr-state">{autoPr?.on ? "On" : "Off"}</span>
+    </button>
+  );
+  const hasRemote = !gitError && !!folder && !!remoteInfo?.remotes.length;
+  const showPrs = hasRemote && changesTab === "prs";
+  const notice = publishNotice && (
+    <div className="publish-notice" role="status">
+      <span>{publishNotice.text}</span>
+      <div className="publish-notice-actions">
+        {publishNotice.url && (
+          <button
+            onClick={() =>
+              void openUrl(publishNotice.url!).catch((e) => report(String(e)))
+            }
+          >
+            Open
+          </button>
+        )}
+        <button
+          title="Dismiss"
+          aria-label="Dismiss notice"
+          onClick={() => setPublishNotice(null)}
+        >
+          <X size={12} />
+        </button>
+      </div>
+    </div>
+  );
   const changesPanel = (
     <section className="panel changes-panel">
       <div className="panel-heading">
@@ -2717,8 +2786,14 @@ function App() {
               )}
             </div>
           )}
-          <button title="Refresh changes" onClick={loadStatus}>
-            <RefreshCw size={13} />
+          <button
+            title={showPrs ? "Refresh pull requests" : "Refresh changes"}
+            onClick={showPrs ? pullRequests.reload : loadStatus}
+          >
+            <RefreshCw
+              size={13}
+              className={showPrs && pullRequests.loading ? "spin" : undefined}
+            />
           </button>
           <button
             title="Hide Changes"
@@ -2728,7 +2803,44 @@ function App() {
           </button>
         </div>
       </div>
-      <div className="changes-scroll">
+      {hasRemote && (
+        <div className="changes-tabs" role="tablist" aria-label="Git">
+          <button
+            role="tab"
+            aria-selected={!showPrs}
+            onClick={() => setChangesTab("changes")}
+          >
+            Changes
+          </button>
+          <button
+            role="tab"
+            aria-selected={showPrs}
+            onClick={() => setChangesTab("prs")}
+          >
+            Pull requests
+            {!!pullRequests.data?.prs.length && (
+              <small>{pullRequests.data.prs.length}</small>
+            )}
+          </button>
+        </div>
+      )}
+      {showPrs && (
+        <div className="changes-scroll">
+          {notice}
+          <PullRequests
+            key={folder?.path}
+            list={pullRequests}
+            branch={branch}
+            busy={busy}
+            confirm={confirm}
+            onAsk={(text) => toChat(text, "insert")}
+            onSwitch={(name) => void switchBranch(name)}
+            onMerge={mergePullRequest}
+            onError={report}
+          />
+        </div>
+      )}
+      <div className="changes-scroll" hidden={showPrs}>
         {gitError ? (
           gitError.toLowerCase().includes("not a git repository") ? (
             <div className="init-repo">
@@ -2754,31 +2866,7 @@ function App() {
           )
         ) : folder ? (
           <>
-            {publishNotice && (
-              <div className="publish-notice" role="status">
-                <span>{publishNotice.text}</span>
-                <div className="publish-notice-actions">
-                  {publishNotice.url && (
-                    <button
-                      onClick={() =>
-                        void openUrl(publishNotice.url!).catch((e) =>
-                          report(String(e)),
-                        )
-                      }
-                    >
-                      Open
-                    </button>
-                  )}
-                  <button
-                    title="Dismiss"
-                    aria-label="Dismiss notice"
-                    onClick={() => setPublishNotice(null)}
-                  >
-                    <X size={12} />
-                  </button>
-                </div>
-              </div>
-            )}
+            {!showPrs && notice}
             {shared.length > 0 && (
               <div className="overlap-banner" role="status">
                 <div className="overlap-title">
@@ -2893,7 +2981,8 @@ function App() {
           ))}
         </button>
       )}
-      <div className="commit-box">
+      {showPrs && <div className="pr-footer">{autoPrSwitch}</div>}
+      <div className="commit-box" hidden={showPrs}>
         <div className="commit-stage-bar">
           <button
             type="button"
@@ -3011,24 +3100,7 @@ function App() {
             </button>
           </div>
         )}
-        {branch && autoPr?.path === folder?.path && (
-          <button
-            type="button"
-            role="switch"
-            className="auto-pr"
-            aria-checked={autoPr?.on ?? false}
-            title={
-              autoPr?.on
-                ? "Agents open a pull request when they finish substantial work in this project. Click to turn off."
-                : "Agents leave their work uncommitted in this project. Click to let them open pull requests."
-            }
-            onClick={() => void toggleAutoPr()}
-          >
-            <GitPullRequest size={13} />
-            Open PRs automatically
-            <span className="auto-pr-state">{autoPr?.on ? "On" : "Off"}</span>
-          </button>
-        )}
+        {autoPrSwitch}
       </div>
     </section>
   );

@@ -625,6 +625,19 @@ export async function mockDesktop(
             return (w.__test.autoPr ??= {})[args.projectPath] ?? false;
           if (command === "auto_pr_set")
             return ((w.__test.autoPr ??= {})[args.projectPath] = args.on);
+          if (command === "pr_list") {
+            if (w.__test.prError) throw new Error(w.__test.prError);
+            return (
+              w.__test.prs ?? { unavailable: null, canMerge: true, prs: [] }
+            );
+          }
+          if (command === "pr_merge") {
+            const pr = w.__test.prs.prs.find(
+              (p: any) => p.number === args.number,
+            );
+            w.__test.prs.prs = w.__test.prs.prs.filter((p: any) => p !== pr);
+            return `Merged ${pr.url}\nThe folder is on main, up to date.`;
+          }
           if (command === "gh_status") return w.__test.ghStatus;
           if (command === "git_publish_github") {
             const url = `https://github.com/${w.__test.ghStatus?.user ?? "user"}/${args.name}`;
@@ -781,9 +794,14 @@ export async function mockDesktop(
           if (command === "usage_menu") return null;
           if (command === "export_usage") return true;
           if (command === "usage_privacy") {
-            if(args.clear) w.__test.usageHistory=[];
-            if(args.next) w.__test.policy=args.next;
-            return {enabled:true,days:0,location:"/demo/usage.jsonl",...w.__test.policy};
+            if (args.clear) w.__test.usageHistory = [];
+            if (args.next) w.__test.policy = args.next;
+            return {
+              enabled: true,
+              days: 0,
+              location: "/demo/usage.jsonl",
+              ...w.__test.policy,
+            };
           }
           if (command === "usage_history") return w.__test.usageHistory ?? [];
           if (command === "cli_usage") {

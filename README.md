@@ -125,7 +125,7 @@ Claude and Codex tabs still run the official CLIs on your subscriptions. See [do
 
 ## Finished work becomes a pull request
 
-Switch on **Open PRs automatically** below the commit box and every agent in that project (Claude, Codex, Antigravity/Gemini and Local) opens a pull request when it finishes a whole piece of work: Levity makes the branch, commits only the files of that work, pushes, and gives you the link. Merge it on GitHub, or tell the agent to merge it. It is off by default and set per project; while it is off, these tools refuse to commit, push or merge anything. Needs the GitHub CLI (`gh auth login`).
+Switch on **Open PRs automatically** below the commit box and every agent in that project (Claude, Codex, Antigravity/Gemini and Local) opens a pull request when it finishes a whole piece of work: Levity makes the branch, commits only the files of that work, pushes, and gives you the link. Follow-ups go into the pull request that is already open; a second one is opened only when you ask for it. The **Pull requests** tab of the Changes panel shows what is open, whether its checks passed and whether it has conflicts. Merge it there, or tell the agent to. It is off by default and set per project; while it is off, these tools refuse to commit, push or merge anything. Needs the GitHub CLI (`gh auth login`).
 
 ## Go to Definition
 

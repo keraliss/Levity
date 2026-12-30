@@ -416,22 +416,32 @@ Conversations that started before this get them in front of the next message. **
 Levity runs git and `gh` itself, because agents may not be able to: the Codex sandbox blocks writes
 to `.git`. The tools are on the MCP bridge and in the Local agent.
 
-- `open_pr { title, body, files, branch?, new_branch?, cwd? }` commits exactly `files`. The commit message is the title; the body goes into the pull request. On the
+- `open_pr { title, body, files, branch?, pull_request?, new_branch?, cwd? }` commits exactly `files`. The commit message is the title; the body goes into the pull request. On the
   default branch, or when the pull request of the current branch is merged or closed, it starts a new
   branch. Otherwise it adds to the open pull request. It pushes to `origin` and opens the pull request
   there; for a fork that is the fork, never its parent.
-- One branch is one pull request. `new_branch` is for a different kind of work and starts from the
-  default branch, taking the uncommitted changes along. If those are to files that the current branch
-  changed too, the work builds on it: `open_pr` changes nothing and says to add it to the open pull
-  request. It never opens a pull request with commits that are in another open one of the user.
+- While the user has a pull request open, `open_pr` does not open another by itself: it commits nothing
+  and lists the open ones. `pull_request` adds the work to one of them: the folder moves to its branch and
+  takes the uncommitted changes along, or nothing changes if they do not fit there.
+- `new_branch` is for when the user asked for a separate pull request. It starts from the default branch.
+  It never opens a pull request with commits that are in another open one of the user.
 - `merge_pr { number?, ignore_checks?, cwd? }` merges when the user asks. It refuses drafts, conflicts
   and failing or running checks, then brings the folder back to the main branch if it is clean.
+
+### Pull requests in the window
+The **Pull requests** tab of the Changes panel lists the open pull requests of `origin` with their checks,
+conflicts, description and files. It works whether or not the switch for agents is on.
+
+- `pr_list { projectPath? }` → `{ unavailable, canMerge, prs }`. `unavailable` says why GitHub has nothing to
+  show (no `origin`, no `gh`). Each entry has `checks { total, failed, running }`. The window asks again when
+  it gets the focus, every minute, and every 20 seconds while checks run.
+- `pr_merge { projectPath?, number, ignoreChecks }` follows the rules of `merge_pr`. The user confirms first.
+- **Ask agent** starts a message about the pull request; **Switch** checks out its branch.
 
 ### Limits
 - Without push access, without `origin`, or offline, the work is committed on a local branch and the
   agent says so.
 - In a repository the user does not administer, the pull request is a draft.
-- With 5 open pull requests of the user in the repository, new work is only committed locally.
 - Titles over 72 characters, empty or very long descriptions, and lines or commits that credit an AI
   tool are refused or removed.
 - Files that hold secrets by name (`.env`, private keys, macaroons) and added lines that look like a
