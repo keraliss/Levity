@@ -1734,6 +1734,41 @@ button.link {
   background: var(--c-surface-2);
 }
 
+.voice {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+.voice-button.recording {
+  width: 24px;
+  height: 24px;
+  color: #fff;
+  background: #c94f4f;
+  /* Grows with the voice. */
+  box-shadow: 0 0 0 calc(var(--level) * 5px) #c94f4f55;
+}
+.voice-time {
+  margin-right: 7px;
+  font-variant-numeric: tabular-nums;
+  color: var(--c-muted);
+}
+.voice-pop {
+  overflow-wrap: anywhere;
+}
+.voice-pop .context-pop-sub {
+  color: var(--c-muted);
+}
+.voice-pop progress {
+  width: 100%;
+  margin: 8px 0;
+  accent-color: var(--accent);
+}
+.voice-problem {
+  margin-bottom: 9px;
+  color: #d6b97a;
+}
+
 /* subscription / quota usage meter */
 .usage-meter {
   display: inline-flex;

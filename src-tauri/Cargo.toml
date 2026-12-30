@@ -25,6 +25,8 @@ base64 = "0.23"
 notify-debouncer-mini = "0.7.0"
 sha2 = "0.10"
 tauri-plugin-updater = { version = "2", default-features = false, features = ["rustls-tls", "system-proxy"] }
+cpal = "0.18"
+whisper-rs = "0.16"
 
 [dev-dependencies]
 tempfile = "3"
@@ -32,3 +34,7 @@ tempfile = "3"
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
 security-framework = "3"
+whisper-rs = { version = "0.16", features = ["metal"] }
+objc2 = "0.6"
+objc2-av-foundation = { version = "0.3", default-features = false, features = ["std", "AVCaptureDevice", "AVMediaFormat", "block2"] }
+block2 = "0.6"
