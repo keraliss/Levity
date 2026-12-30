@@ -44,7 +44,6 @@ pub struct DelegateRequest {
     pub target: String,
     pub prompt: String,
     pub cwd: PathBuf,
-    pub caller_root: Option<PathBuf>,
     pub allow_edits: bool,
     pub timeout: Duration,
     pub caller: Option<String>,
@@ -74,6 +73,9 @@ pub type DelegateFuture = Pin<Box<dyn Future<Output = Result<String, String>> + 
 pub trait AgentDelegate: Send + Sync + 'static {
     fn list_agents(&self) -> Vec<AgentAvailability>;
     fn ask_agent(&self, req: DelegateRequest) -> DelegateFuture;
+    fn ask_agent_from(&self, req: DelegateRequest, _origin: Option<PathBuf>) -> DelegateFuture {
+        self.ask_agent(req)
+    }
     /// True while a delegated Antigravity child runs. Antigravity reads one shared MCP config,
     /// so its calls cannot carry a per-process depth.
     fn delegated_agy_running(&self) -> bool {
@@ -231,6 +233,11 @@ impl AgentDelegate for CliAgentDelegate {
     }
 
     fn ask_agent(&self, req: DelegateRequest) -> DelegateFuture {
+        let root = req.cwd.clone();
+        self.ask_agent_from(req, Some(root))
+    }
+
+    fn ask_agent_from(&self, req: DelegateRequest, caller_root: Option<PathBuf>) -> DelegateFuture {
         let settings = (self.settings_fn)();
         let local_fn = self.local_fn.clone();
         let agy_running = self.agy_running.clone();
@@ -253,8 +260,7 @@ impl AgentDelegate for CliAgentDelegate {
             check_team(&settings, target, &req.cwd)?;
             // A caller cannot claim another project’s reservation by overriding cwd.
             if settings.team_targets.contains_key(target) {
-                let origin = req
-                    .caller_root
+                let origin = caller_root
                     .as_deref()
                     .ok_or("Reserved agents require a caller project root.")?;
                 check_team(&settings, target, origin)?;
@@ -1049,13 +1055,13 @@ async fn dispatch_tool(
                 target,
                 prompt,
                 cwd,
-                caller_root: headers.get("x-levity-cwd").map(PathBuf::from),
                 allow_edits,
                 timeout: Duration::from_secs(timeout_secs),
                 caller,
                 depth,
             };
-            match bridge.delegate.ask_agent(req).await {
+            let origin = headers.get("x-levity-cwd").map(PathBuf::from);
+            match bridge.delegate.ask_agent_from(req, origin).await {
                 Ok(text) => json!({
                     "content": [{ "type": "text", "text": if text.is_empty() { "(empty reply)".to_owned() } else { text } }],
                     "isError": false
@@ -1587,7 +1593,6 @@ mod tests {
             target: "agy".into(),
             prompt: "x".into(),
             cwd: cwd.to_owned(),
-            caller_root: Some(cwd.to_owned()),
             allow_edits: false,
             timeout,
             caller: None,
@@ -1609,9 +1614,8 @@ mod tests {
         let reserved = settings.clone();
         let delegate = CliAgentDelegate::new(Arc::new(move || reserved.clone()), None);
         for origin in [None, Some(other.path().to_owned())] {
-            let mut req = agy_request(root.path(), Duration::from_secs(1));
-            req.caller_root = origin;
-            let error = delegate.ask_agent(req).await.unwrap_err();
+            let req = agy_request(root.path(), Duration::from_secs(1));
+            let error = delegate.ask_agent_from(req, origin).await.unwrap_err();
             assert!(error.contains("excludes") || error.contains("caller project"));
         }
         settings.team_targets.insert("agy".into(), None);

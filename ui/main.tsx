@@ -2233,14 +2233,14 @@ function App() {
       tabs.slice(0, tabs.indexOf(tab) + 1).filter((t) => t.kind === tab.kind)
         .length
     }`;
+  const newSession = () =>
+    addTab(tabs.find((t) => t.id === active)?.kind ?? "Claude");
   const touchedBy = (path: string) =>
     projectTabs.filter((t) => touched[t.id]?.includes(path));
   const touchedAll = new Set(projectTabs.flatMap((t) => touched[t.id] ?? []));
   const shared = [...touchedAll].filter((p) => touchedBy(p).length >= 2);
   const staged = changes.filter((c) => c.x !== " " && c.x !== "?");
   const unstaged = changes.filter((c) => c.y !== " " || c.x === "?");
-  const newSession = () =>
-    addTab(tabs.find((t) => t.id === active)?.kind ?? "Claude");
   const filesPanel = (
     <section className="panel files-panel">
       {folder && !searchingFiles && (
@@ -2947,9 +2947,9 @@ function App() {
     <div className="app">
       <header className="topbar">
         <div className="brand">
-          <div className="brand-mark">
-            l<span>↗</span>
-          </div>
+          <svg className="brand-mark" viewBox="0 0 20 20" aria-hidden="true">
+            <path fill="currentColor" d="M5.5 4H9v9h6.5v3h-7a3 3 0 0 1-3-3Z" />
+          </svg>
           Levity
         </div>
         <div className="workspace-menu">

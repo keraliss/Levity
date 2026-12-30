@@ -1166,7 +1166,6 @@ async fn ask_agent_tool(args: &Value, ctx: &ToolContext) -> Result<String, Strin
             target,
             prompt,
             cwd: ctx.cwd.clone(),
-            caller_root: Some(ctx.cwd.clone()),
             allow_edits,
             timeout: Duration::from_secs(timeout_secs),
             caller: Some("local".into()),
