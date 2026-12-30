@@ -52,6 +52,7 @@ import {
 import { call, desktop, type Entry, type Folder } from "./ipc";
 import { Terminal, type SessionStatus } from "./Terminal";
 import { useConfirmation } from "./useConfirmation";
+import { Popover } from "./Popover";
 import { ChatPanel, type ChatHandle } from "./chat/ChatPanel";
 import { HistoryModal } from "./chat/HistoryModal";
 import { useUsage } from "./useUsage";
@@ -640,6 +641,7 @@ function App() {
   const [branch, setBranch] = useState("");
   const [branchMenu, setBranchMenu] = useState(false);
   const [reviewMenu, setReviewMenu] = useState(false);
+  const reviewPicker = useRef<HTMLDivElement>(null);
   const [branches, setBranches] = useState<string[]>([]);
   const [newBranchName, setNewBranchName] = useState("");
   const [changes, setChanges] = useState<Change[]>([]);
@@ -2924,10 +2926,11 @@ function App() {
         <div className="commit-label-row">
           <label htmlFor="commit">COMMIT MESSAGE</label>
           <div className="commit-ai-actions">
-            <div className="review-picker">
+            <div className="review-picker" ref={reviewPicker}>
               <button
                 type="button"
                 className="draft-ai-btn review-ai-btn"
+                aria-expanded={reviewMenu}
                 disabled={!changes.length || busy}
                 title="Ask Antigravity (Gemini), Claude, or Codex to review your changes"
                 onClick={() => setReviewMenu((v) => !v)}
@@ -2937,7 +2940,11 @@ function App() {
                 <ChevronDown size={10} />
               </button>
               {reviewMenu && (
-                <div className="dropdown review-dropdown">
+                <Popover
+                  anchor={reviewPicker}
+                  onClose={() => setReviewMenu(false)}
+                  className="dropdown review-dropdown"
+                >
                   <button onClick={() => void reviewChangesWith("Antigravity")}>
                     <span className="agent-dot agy" />
                     Antigravity (Gemini)
@@ -2954,7 +2961,7 @@ function App() {
                     <span className="agent-dot local" />
                     Local agent
                   </button>
-                </div>
+                </Popover>
               )}
             </div>
             <button

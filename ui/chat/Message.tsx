@@ -17,6 +17,7 @@ import {
   type ToolStatus,
 } from "../chatApi";
 import { CopyButton, Markdown } from "./markdown";
+import { Popover } from "../Popover";
 
 export type ToolItem = Extract<ChatItem, { type: "tool" }>;
 export type UiItem = (
@@ -551,24 +552,6 @@ function HandoffMenu({
     onOpenChange(next);
   };
 
-  useEffect(() => {
-    if (!open) return;
-    const onDocClick = (e: MouseEvent) => {
-      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
-        toggle(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") toggle(false);
-    };
-    document.addEventListener("mousedown", onDocClick);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDocClick);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
-
   const targets = HANDOFF_TARGETS.filter((t) => t.id !== currentAgent);
   return (
     <div className="handoff-wrap" ref={wrapRef}>
@@ -585,7 +568,9 @@ function HandoffMenu({
         Hand off
       </button>
       {open && (
-        <div
+        <Popover
+          anchor={wrapRef}
+          onClose={() => toggle(false)}
           className="handoff-menu"
           role="menu"
           aria-label="Hand off to agent"
@@ -604,7 +589,7 @@ function HandoffMenu({
               {t.label}
             </button>
           ))}
-        </div>
+        </Popover>
       )}
     </div>
   );

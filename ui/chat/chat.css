@@ -167,7 +167,7 @@
 /* transcript */
 .chat-scroll {
   flex: 1;
-  min-height: 0;
+  min-height: 40px;
   overflow-y: auto;
   position: relative;
   scrollbar-gutter: stable;
@@ -705,7 +705,8 @@
 /* composer */
 .composer {
   container-type: inline-size;
-  flex-shrink: 0;
+  /* A long message gives way before the buttons below it leave a short window. */
+  min-height: 0;
   width: min(var(--chat-width), calc(100% - 32px));
   margin: 0 auto 14px;
   padding: 10px 10px 8px 14px;
@@ -728,7 +729,7 @@
   padding: 2px 0;
   font-size: 13.5px;
   line-height: 1.55;
-  max-height: 260px;
+  max-height: min(260px, 28vh);
   min-height: 24px;
   outline: none;
   color: #e6e6e6;
@@ -738,6 +739,10 @@
 }
 .composer textarea::placeholder {
   color: #6b6b6b;
+}
+.composer-attachments,
+.composer-tools {
+  flex-shrink: 0;
 }
 .composer-attachments {
   display: flex;
@@ -755,6 +760,7 @@
 }
 .composer-tools {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   font-size: 11.5px;
@@ -765,6 +771,7 @@
   flex: 1;
 }
 .tool-button {
+  white-space: nowrap;
   padding: 5px;
   color: var(--c-muted);
   border-radius: 6px;
@@ -887,8 +894,15 @@
   .chip-select-label {
     max-width: 110px;
   }
-  .model-pill .model-status {
+  .model-pill .model-status,
+  .usage-meter .usage-percent,
+  .team-word {
     display: none;
+  }
+}
+@container (max-width: 440px) {
+  .chip-select-label {
+    max-width: 70px;
   }
 }
 .jump-latest {
@@ -1316,19 +1330,10 @@
   font-size: 11px;
 }
 .model-menu {
-  position: absolute;
-  bottom: calc(100% + 6px);
-  left: 0;
   width: 360px;
-  max-width: 80vw;
-  max-height: 320px;
-  overflow-y: auto;
-  background: #222222;
   border: 1px solid #3a3a3a;
   border-radius: 10px;
   padding: 4px;
-  z-index: 20;
-  box-shadow: 0 8px 24px #0008;
 }
 .model-group {
   padding: 6px 8px 2px;
@@ -1496,19 +1501,13 @@ button.link {
   display: inline-flex;
 }
 .handoff-menu {
-  position: absolute;
-  right: 0;
-  bottom: calc(100% + 4px);
   min-width: 148px;
   padding: 4px;
-  background: var(--island-bg-strong, #1c1c1c);
   border: 1px solid var(--island-border-strong, #333333);
   border-radius: 8px;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
   display: flex;
   flex-direction: column;
   gap: 1px;
-  z-index: 30;
 }
 .handoff-menu button {
   display: flex;
@@ -1568,17 +1567,9 @@ button.link {
   position: relative;
 }
 .composer-menu {
-  position: absolute;
-  left: -1px;
-  right: -1px;
-  bottom: calc(100% + 6px);
-  z-index: 20;
-  background: #242424;
   border: 1px solid var(--c-border-strong);
   border-radius: 10px;
-  box-shadow: 0 12px 32px #0007;
   padding: 4px;
-  overflow: hidden;
 }
 .composer-menu-title {
   font-size: 10px;
@@ -1586,10 +1577,6 @@ button.link {
   text-transform: uppercase;
   color: var(--c-faint);
   padding: 4px 8px 5px;
-}
-.composer-menu-list {
-  max-height: 260px;
-  overflow-y: auto;
 }
 .composer-menu-list button {
   width: 100%;
@@ -1743,13 +1730,13 @@ button.link {
   width: 100%;
   padding: 6px 8px;
   border-radius: 6px;
-  background: #323232;
-  border: 1px solid #474747;
-  color: #d7d7d7;
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  color: var(--c-text);
   font-size: 11.5px;
 }
 .context-compact:hover {
-  background: #3b3b3b;
+  background: var(--c-surface-2);
 }
 
 /* subscription / quota usage meter */

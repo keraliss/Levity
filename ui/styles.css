@@ -2393,10 +2393,6 @@ footer > span {
   color: #eeeeee;
 }
 .review-dropdown {
-  bottom: calc(100% + 6px);
-  top: auto;
-  right: 0;
-  left: auto;
   min-width: 175px;
 }
 
