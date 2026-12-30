@@ -1,3 +1,4 @@
+import { useZoom } from "./useZoom";
 import { createRoot } from "react-dom/client";
 import {
   useCallback,
@@ -812,6 +813,7 @@ function App() {
       setActive(projectTabs[0]?.id ?? 0);
   }, [tabs, active, folder]);
   const report = useCallback((e: string) => setError(e), []);
+  const zoom = useZoom(report);
   const loadRecents = () =>
     void recentFolders()
       .then((list) => setRecents(Array.isArray(list) ? list : []))
@@ -4259,6 +4261,27 @@ function App() {
                 category: "Git",
                 label: "Git push",
                 run: () => void action("push"),
+              },
+              {
+                id: "zoom-in",
+                category: "View",
+                label: "Zoom in",
+                shortcut: shortcut("⌘ +"),
+                run: () => zoom("in"),
+              },
+              {
+                id: "zoom-out",
+                category: "View",
+                label: "Zoom out",
+                shortcut: shortcut("⌘ -"),
+                run: () => zoom("out"),
+              },
+              {
+                id: "zoom-reset",
+                category: "View",
+                label: "Reset window zoom",
+                shortcut: shortcut("⌘ 0"),
+                run: () => zoom("reset"),
               },
               {
                 id: "toggle-files",

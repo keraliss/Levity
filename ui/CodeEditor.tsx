@@ -1,3 +1,4 @@
+import { zoomAction } from "./zoom";
 import {
   useLayoutEffect,
   useCallback,
@@ -245,26 +246,6 @@ export function CodeEditor({
     if (!preview) viewRef.current?.requestMeasure();
   }, [fontSize, mode]);
   useEffect(() => {
-    const zoom = (e: KeyboardEvent) => {
-      if (!hasModifier(e) || e.altKey || !["=", "+", "-", "0"].includes(e.key))
-        return;
-      if (
-        e.target instanceof Element &&
-        e.target.closest("input,textarea,.xterm,[contenteditable]") &&
-        !host.current?.contains(e.target)
-      )
-        return;
-      e.preventDefault();
-      setFontSize((n) =>
-        e.key === "0"
-          ? defaultSize
-          : Math.max(minSize, Math.min(maxSize, n + (e.key === "-" ? -1 : 1))),
-      );
-    };
-    window.addEventListener("keydown", zoom);
-    return () => window.removeEventListener("keydown", zoom);
-  }, []);
-  useEffect(() => {
     let live = true;
     if (newFile) setBase("");
     else if (!error)
@@ -508,7 +489,24 @@ export function CodeEditor({
   }, [jumpTo?.line, jumpTo?.column, jumpTo?.matchLength, jumpTo?.seq]);
 
   return (
-    <div className="viewer editor-viewer">
+    <div
+      className="viewer editor-viewer"
+      onKeyDownCapture={(event) => {
+        const e = event.nativeEvent;
+        const action = zoomAction(e, hasModifier(e));
+        if (!action) return;
+        event.preventDefault();
+        event.stopPropagation();
+        setFontSize((n) =>
+          action === "reset"
+            ? defaultSize
+            : Math.max(
+                minSize,
+                Math.min(maxSize, n + (action === "out" ? -1 : 1)),
+              ),
+        );
+      }}
+    >
       <div className="viewer-bar">
         {!preview && definition.controls}
         <EditorNavigation
