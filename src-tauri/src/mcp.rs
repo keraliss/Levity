@@ -44,6 +44,7 @@ pub struct DelegateRequest {
     pub target: String,
     pub prompt: String,
     pub cwd: PathBuf,
+    pub caller_root: Option<PathBuf>,
     pub allow_edits: bool,
     pub timeout: Duration,
     pub caller: Option<String>,
@@ -142,6 +143,26 @@ impl CliAgentDelegate {
     }
 }
 
+fn check_team(settings: &Settings, target: &str, cwd: &Path) -> Result<(), String> {
+    if !settings.team_enabled {
+        return Err("Team Mode is off. Continue without delegating.".into());
+    }
+    match settings.team_targets.get(target) {
+        None => Ok(()),
+        Some(Some(root))
+            if root.is_absolute()
+                && root
+                    .canonicalize()
+                    .is_ok_and(|path| cwd.canonicalize().is_ok_and(|dir| dir == path)) =>
+        {
+            Ok(())
+        }
+        _ => Err(format!(
+            "Team Mode excludes {target} in this directory. Continue without it."
+        )),
+    }
+}
+
 impl AgentDelegate for CliAgentDelegate {
     fn list_agents(&self) -> Vec<AgentAvailability> {
         let settings = (self.settings_fn)();
@@ -193,6 +214,15 @@ impl AgentDelegate for CliAgentDelegate {
                 },
             });
         }
+        for agent in &mut agents {
+            if !settings.team_enabled || matches!(settings.team_targets.get(&agent.id), Some(None))
+            {
+                agent.available = false;
+                agent.detail = "Disabled in Team Mode".into();
+            } else if settings.team_targets.contains_key(&agent.id) && agent.available {
+                agent.detail = "Reserved for a specific project root".into();
+            }
+        }
         agents
     }
 
@@ -220,6 +250,15 @@ impl AgentDelegate for CliAgentDelegate {
                     if local_fn.is_some() { ", local" } else { "" }
                 )
             })?;
+            check_team(&settings, target, &req.cwd)?;
+            // A caller cannot claim another project’s reservation by overriding cwd.
+            if settings.team_targets.contains_key(target) {
+                let origin = req
+                    .caller_root
+                    .as_deref()
+                    .ok_or("Reserved agents require a caller project root.")?;
+                check_team(&settings, target, origin)?;
+            }
             match target {
                 "claude" => {
                     let bin = Self::resolve_binary("claude", &settings)?;
@@ -1010,6 +1049,7 @@ async fn dispatch_tool(
                 target,
                 prompt,
                 cwd,
+                caller_root: headers.get("x-levity-cwd").map(PathBuf::from),
                 allow_edits,
                 timeout: Duration::from_secs(timeout_secs),
                 caller,
@@ -1547,11 +1587,51 @@ mod tests {
             target: "agy".into(),
             prompt: "x".into(),
             cwd: cwd.to_owned(),
+            caller_root: Some(cwd.to_owned()),
             allow_edits: false,
             timeout,
             caller: None,
             depth: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn team_rules_apply_before_launch_and_after_alias_resolution() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut settings: Settings = serde_json::from_str("{}").unwrap();
+        assert!(check_team(&settings, "agy", root.path()).is_ok());
+        settings
+            .team_targets
+            .insert("agy".into(), Some(root.path().into()));
+        assert!(check_team(&settings, "agy", &root.path().join(".")).is_ok());
+        assert!(check_team(&settings, "agy", other.path()).is_err());
+        let reserved = settings.clone();
+        let delegate = CliAgentDelegate::new(Arc::new(move || reserved.clone()), None);
+        for origin in [None, Some(other.path().to_owned())] {
+            let mut req = agy_request(root.path(), Duration::from_secs(1));
+            req.caller_root = origin;
+            let error = delegate.ask_agent(req).await.unwrap_err();
+            assert!(error.contains("excludes") || error.contains("caller project"));
+        }
+        settings.team_targets.insert("agy".into(), None);
+        let saved = serde_json::to_string(&settings).unwrap();
+        let delegate = CliAgentDelegate::new(
+            Arc::new(move || serde_json::from_str(&saved).unwrap()),
+            None,
+        );
+        let mut request = agy_request(root.path(), Duration::from_secs(1));
+        request.target = "Gemini".into();
+        request.allow_edits = true;
+        assert!(
+            delegate
+                .ask_agent(request)
+                .await
+                .unwrap_err()
+                .contains("excludes agy")
+        );
+        settings.team_enabled = false;
+        assert!(check_team(&settings, "codex", root.path()).is_err());
     }
 
     #[tokio::test]

@@ -4274,7 +4274,7 @@ function App() {
             {settingsTab === "usage" ? (
               <Usage {...usage} />
             ) : settingsTab === "models" ? (
-              <ModelSettings onError={report} />
+              <ModelSettings onError={report} project={folder?.path} />
             ) : (
               <>
                 <p>Panel layout is remembered on this device.</p>
