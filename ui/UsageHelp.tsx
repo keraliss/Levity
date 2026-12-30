@@ -17,6 +17,8 @@ const explanations: Record<string, string> = {
     "Times include approval waits and count overlapping requests separately.",
   "API estimate":
     "This adds up available estimates and may differ from your bill.",
+  "API value":
+    "What your token usage would roughly cost at standard pay-as-you-go API rates, including subscription turns.",
   "Usage breakdown": "Choose a measure to compare projects, agents and models.",
   Projects: "Longer bars mean a project used more of the selected total.",
   Agents: "See which assistants accounted for the most usage.",

@@ -23,6 +23,9 @@ import {
   sum,
   duration,
   dollars,
+  formatUsd,
+  simulatedApiCost,
+  simulatedApiValue,
   group,
   chart,
   usageCsv,
@@ -441,6 +444,11 @@ function RequestDetails({ rows }: { rows: Turn[] }) {
           <span>
             API estimate · {t.apiEstimate == null ? "—" : "$" + t.apiEstimate}
           </span>
+          {t.apiEstimate == null && simulatedApiCost(t) != null && (
+            <span>
+              Simulated API value · {formatUsd(simulatedApiCost(t))}
+            </span>
+          )}
         </div>
       ))}
     </div>
@@ -476,10 +484,13 @@ function Activity({
   const initial = chart(selected, range, now, api ? "API cost" : "Requests");
   const { filtered, previous, before, until } = initial;
   const costs = sum(filtered, "apiEstimate") != null;
+  const sim = simulatedApiValue(filtered);
+  const hasValue = !api && sim.total != null;
   const reported = tokens(filtered);
   const metric: Metric =
     choice &&
     (choice !== "API cost" || costs) &&
+    (choice !== "API value" || hasValue) &&
     (choice !== "Tokens" || reported)
       ? choice
       : api && costs
@@ -611,13 +622,44 @@ function Activity({
               </span>
             </h3>
           )}
+          {hasValue && (
+            <div className="usage-value-card">
+              <div className="usage-line">
+                <span>
+                  Estimated API value <UsageHelp topic="API value" />
+                </span>
+                <b>{formatUsd(sim.total)}</b>
+              </div>
+              <p>
+                {sim.planTotal != null && sim.planPriced > 0 ? (
+                  <>
+                    {formatUsd(sim.planTotal)} covered by plans · estimated from{" "}
+                    {count(sim.priced)} of {count(filtered.length)}{" "}
+                    {filtered.length === 1 ? "request" : "requests"} at standard
+                    API rates.
+                  </>
+                ) : (
+                  <>
+                    Estimated from {count(sim.priced)} of{" "}
+                    {count(filtered.length)}{" "}
+                    {filtered.length === 1 ? "request" : "requests"} at standard
+                    API rates.
+                  </>
+                )}
+              </p>
+            </div>
+          )}
           <div className="usage-trend">
             <div className="usage-controls">
               <b>
                 Activity over time <UsageHelp topic="Usage breakdown" />
               </b>
               {(Object.keys(metrics) as Metric[])
-                .filter((k) => k !== "API cost" || costs)
+                .filter(
+                  (k) =>
+                    (k !== "API cost" || costs) &&
+                    (k !== "API value" || hasValue),
+                )
                 .map((k) => (
                   <button
                     key={k}
@@ -692,7 +734,9 @@ function Activity({
                             (Math.max(value, prior ?? 0) / scale) * 100 + "%",
                         }}
                       >
-                        {metric === "API cost" || metric === "Time"
+                        {metric === "API cost" ||
+                        metric === "API value" ||
+                        metric === "Time"
                           ? displayValue(value, metric)
                           : value.toLocaleString(undefined, {
                               notation: "compact",
@@ -745,11 +789,17 @@ function Activity({
           </div>
           <h4>Where you used AI</h4>
           <Rankings rows={filtered} metric={metric} />
-          {(metric === "Tokens" || metric === "API cost") && (
+          {(metric === "Tokens" ||
+            metric === "API cost" ||
+            metric === "API value") && (
             <small>
-              Shares use reported{" "}
-              {metric === "Tokens" ? "tokens" : "API estimates"} only. A dash
-              means unavailable.
+              Shares use{" "}
+              {metric === "Tokens"
+                ? "reported tokens"
+                : metric === "API value"
+                  ? "estimated API values"
+                  : "reported API estimates"}{" "}
+              only. A dash means unavailable.
             </small>
           )}
           <h4>

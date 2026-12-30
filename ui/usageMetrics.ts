@@ -55,9 +55,80 @@ function formatTime(ms: number) {
       ? Math.floor(s / 60) + "m " + (s % 60) + "s"
       : s + "s";
 }
-export function dollars(rows: Turn[]) {
-  const n = sum(rows, "apiEstimate");
+export function formatUsd(n: number | null) {
   return n == null ? "—" : n > 0 && n < 0.01 ? "<$0.01" : "$" + n.toFixed(2);
+}
+export function dollars(rows: Turn[]) {
+  return formatUsd(sum(rows, "apiEstimate"));
+}
+
+// Standard pay-as-you-go API rates in USD per 1M tokens.
+export type ModelRate = { input: number; cached: number; output: number };
+const rates: [RegExp, ModelRate][] = [
+  [/opus-(?:3|4(?![.-][5-9]))/, { input: 15, cached: 1.5, output: 75 }],
+  [/opus/, { input: 5, cached: 0.5, output: 25 }],
+  [/sonnet/, { input: 3, cached: 0.3, output: 15 }],
+  [/haiku/, { input: 1, cached: 0.1, output: 5 }],
+  [/gpt-5(?:\.\d+)?-pro/, { input: 15, cached: 1.5, output: 120 }],
+  [/gpt-5(?:\.\d+)?-nano/, { input: 0.05, cached: 0.005, output: 0.4 }],
+  [/gpt-5(?:\.\d+)?-mini|codex-mini/, { input: 0.25, cached: 0.025, output: 2 }],
+  [/gpt-5\.4/, { input: 2.5, cached: 0.25, output: 15 }],
+  [/gpt-5|codex/, { input: 1.25, cached: 0.125, output: 10 }],
+  [/o[34]-mini/, { input: 1.1, cached: 0.275, output: 4.4 }],
+  [/\bo3\b/, { input: 2, cached: 0.5, output: 8 }],
+  [/gpt-4\.1-nano/, { input: 0.1, cached: 0.025, output: 0.4 }],
+  [/gpt-4\.1-mini/, { input: 0.4, cached: 0.1, output: 1.6 }],
+  [/gpt-4\.1/, { input: 2, cached: 0.5, output: 8 }],
+  [/gpt-4o-mini/, { input: 0.15, cached: 0.075, output: 0.6 }],
+  [/gpt-4o/, { input: 2.5, cached: 1.25, output: 10 }],
+  [/flash-lite/, { input: 0.1, cached: 0.025, output: 0.4 }],
+  [/flash/, { input: 0.3, cached: 0.075, output: 2.5 }],
+  [/gemini/, { input: 1.25, cached: 0.3125, output: 10 }],
+];
+const defaultRates: Partial<Record<Turn["agent"], ModelRate>> = {
+  claude: { input: 3, cached: 0.3, output: 15 },
+  codex: { input: 1.25, cached: 0.125, output: 10 },
+  agy: { input: 1.25, cached: 0.3125, output: 10 },
+};
+
+export function modelRate(t: Pick<Turn, "agent" | "model">): ModelRate | null {
+  if (t.agent === "local") return null;
+  const m = t.model.trim().toLowerCase();
+  if (!m) return defaultRates[t.agent] ?? null;
+  return rates.find(([pattern]) => pattern.test(m))?.[1] ?? null;
+}
+
+export function simulatedApiCost(t: Turn): number | null {
+  if (t.apiEstimate != null) return t.apiEstimate;
+  if (t.input == null && t.output == null) return null;
+  const rate = modelRate(t);
+  if (!rate) return null;
+  const totalIn = t.input ?? 0;
+  const cachedIn = Math.min(t.cached ?? 0, totalIn);
+  const uncachedIn = Math.max(0, totalIn - cachedIn);
+  const out = t.output ?? 0;
+  return (
+    (uncachedIn * rate.input + cachedIn * rate.cached + out * rate.output) /
+    1_000_000
+  );
+}
+
+export function simulatedApiValue(rows: Turn[]) {
+  let total: number | null = null;
+  let priced = 0;
+  let planTotal: number | null = null;
+  let planPriced = 0;
+  for (const t of rows) {
+    const cost = simulatedApiCost(t);
+    if (cost == null) continue;
+    total = (total ?? 0) + cost;
+    priced++;
+    if (billingOf(t) !== "api") {
+      planTotal = (planTotal ?? 0) + cost;
+      planPriced++;
+    }
+  }
+  return { total, priced, planTotal, planPriced };
 }
 export function group(rows: Turn[], key: (t: Turn) => string) {
   const groups = new Map<string, Turn[]>();
@@ -82,6 +153,7 @@ export const metrics = {
   Tokens: tokens,
   Requests: (rows: Turn[]) => rows.length,
   Time: (rows: Turn[]) => sum(rows, "ms"),
+  "API value": (rows: Turn[]) => simulatedApiValue(rows).total,
   "API cost": (rows: Turn[]) => sum(rows, "apiEstimate"),
 };
 export type Metric = keyof typeof metrics;
@@ -106,10 +178,8 @@ export function ranking(
 export function displayValue(n: number | null, metric: Metric) {
   if (n == null) return "—";
   if (metric === "Time") return formatTime(n);
-  return metric === "API cost"
-    ? n > 0 && n < 0.01
-      ? "<$0.01"
-      : "$" + n.toFixed(2)
+  return metric === "API cost" || metric === "API value"
+    ? formatUsd(n)
     : count(n);
 }
 export const ranges = ["Today", "7 days", "30 days", "All"] as const;
