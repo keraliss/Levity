@@ -859,6 +859,8 @@
 }
 .composer .send,
 .composer .stop {
+  /* At the right edge, also when the row has to wrap. */
+  margin-left: auto;
   width: 28px;
   height: 28px;
   border-radius: 8px;
@@ -902,7 +904,11 @@
 }
 @container (max-width: 440px) {
   .chip-select-label {
-    max-width: 70px;
+    max-width: 62px;
+  }
+  /* The default model can still be set in a wider window. */
+  .default-star {
+    display: none;
   }
 }
 .jump-latest {
