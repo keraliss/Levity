@@ -12,8 +12,11 @@ test("Solo applies to one message and restores the project team", async ({
   await team.click();
   const global = page.getByRole("switch", { name: "All projects" });
   const project = page.getByRole("switch", { name: "This project" });
-  const gemini = page.getByRole("switch", { name: /Gemini/ });
-  await expect(page.getByRole("switch", { name: /Claude/ })).toBeChecked();
+  const gemini = page.getByRole("switch", { name: /Antigravity/ });
+  await expect(
+    page.getByRole("switch", { name: /Prefer hosted/ }),
+  ).toBeChecked();
+  await expect(page.getByRole("switch", { name: /Claude Code/ })).toBeChecked();
   await expect(gemini).toBeChecked();
   await gemini.click();
   await project.click();

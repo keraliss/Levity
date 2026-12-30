@@ -417,7 +417,7 @@ function RequestDetails({ rows }: { rows: Turn[] }) {
           )}
           {t.team?.calls.map((c) => (
             <span key={c.helper}>
-              {agents[c.helper]}
+              {c.helper === "agy" ? "Antigravity" : agents[c.helper]}
               {c.model && " · Requested " + c.model} ·{" "}
               {c.success == null
                 ? "Unfinished"

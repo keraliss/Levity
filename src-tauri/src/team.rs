@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 pub struct TeamChoice {
     pub helpers: Vec<String>,
     pub mode: Mode,
+    #[serde(default)]
+    pub hosted: bool,
 }
 
 #[derive(Deserialize)]
@@ -45,6 +47,7 @@ pub struct Budget {
     remaining: Vec<&'static str>,
     limit: usize,
     economy: bool,
+    hosted: bool,
 }
 
 impl TeamChoice {
@@ -85,6 +88,9 @@ impl TeamChoice {
             "This turn: work alone. Do not delegate.".to_owned()
         } else {
             let roles = match remaining.as_slice() {
+                ids if self.hosted && ids.contains(&"agy") => {
+                    "Prefer agy for the first independent check. Set hosted_family to claude for architecture, gpt for independent reasoning, gemini when explicitly requested or auto for best tier fit. These run through Antigravity. Reserve direct claude for a distinct second check or explicit requests. Never retry failures on another account."
+                }
                 ["claude", "agy"] => {
                     "Prefer claude for architecture and dependencies, agy for independent testing and regression analysis. Respect explicit user choices."
                 }
@@ -105,6 +111,7 @@ impl TeamChoice {
                 root: root.to_owned(),
                 remaining,
                 limit,
+                hosted: self.hosted,
                 economy: matches!(self.mode, Mode::Economy),
             },
             instructions,
@@ -119,6 +126,37 @@ pub enum Tier {
     Deep,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Family {
+    Auto,
+    Gemini,
+    Claude,
+    Gpt,
+}
+
+impl Budget {
+    pub fn family(&self, target: &str, requested: Option<&str>) -> Result<Family, String> {
+        if normalize_agent(target) != Some("agy") {
+            return if requested.is_none() {
+                Ok(Family::Gemini)
+            } else {
+                Err("hosted_family requires the agy helper.".into())
+            };
+        }
+        match requested {
+            None | Some("auto") => Ok(if self.hosted {
+                Family::Auto
+            } else {
+                Family::Gemini
+            }),
+            Some("gemini") => Ok(Family::Gemini),
+            Some("claude") if self.hosted => Ok(Family::Claude),
+            Some("gpt") if self.hosted => Ok(Family::Gpt),
+            _ => Err("Hosted model family is unavailable for this project.".into()),
+        }
+    }
+}
+
 impl Tier {
     pub fn claude(self) -> &'static str {
         match self {
@@ -128,33 +166,71 @@ impl Tier {
         }
     }
 
-    pub fn gemini<'a>(self, ids: impl Iterator<Item = &'a str>) -> Option<&'a str> {
-        // Never cross provider families or silently promote a cheap task.
+    pub fn antigravity<'a>(
+        self,
+        family: Family,
+        ids: impl Iterator<Item = &'a str>,
+    ) -> Option<&'a str> {
+        // Explicit families stay pinned. Auto prefers hosted models at equal tier.
         let rank = match self {
             Self::Fast => 0,
             Self::Standard => 1,
             Self::Deep => 2,
         };
         ids.filter_map(|id| {
-            if !id.starts_with("gemini-")
-                || !id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            if !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
             {
                 return None;
             }
-            let tier = if id.contains("helium") || id.contains("flash") || id.ends_with("-low") {
-                0
-            } else if id.ends_with("-high") || id.contains("pro") {
-                2
-            } else if id.contains("neon") || id.ends_with("-medium") {
-                1
+            let has = |part: &str| id.split(['-', '_']).any(|token| token == part);
+            let (kind, tier) = if id.starts_with("claude-") {
+                (
+                    Family::Claude,
+                    if has("opus") {
+                        2
+                    } else if has("sonnet") {
+                        1
+                    } else if has("haiku") {
+                        0
+                    } else {
+                        return None;
+                    },
+                )
+            } else if id.starts_with("gpt-") || id.starts_with("openai-gpt-") {
+                (
+                    Family::Gpt,
+                    if has("high") || has("pro") {
+                        2
+                    } else if has("mini") || has("nano") {
+                        0
+                    } else if has("oss") || has("medium") || has("codex") {
+                        1
+                    } else {
+                        return None;
+                    },
+                )
+            } else if id.starts_with("gemini-") {
+                (
+                    Family::Gemini,
+                    if has("high") || has("pro") {
+                        2
+                    } else if has("helium") || has("flash") || has("low") {
+                        0
+                    } else if has("neon") || has("medium") {
+                        1
+                    } else {
+                        return None;
+                    },
+                )
             } else {
                 return None;
             };
-            (tier <= rank).then_some((tier, id))
+            (tier <= rank && (family == Family::Auto || family == kind))
+                .then_some(((tier, kind != Family::Gemini), id))
         })
-        .max_by_key(|(tier, _)| *tier)
+        .max_by_key(|(score, _)| *score)
         .map(|(_, id)| id)
     }
 }
@@ -215,6 +291,7 @@ mod tests {
     #[test]
     fn team_routes_only_to_available_helpers_and_reuses_questions() {
         let choice = || TeamChoice {
+            hosted: false,
             helpers: vec!["claude".into(), "agy".into()],
             mode: Mode::Parallel,
         };
@@ -246,12 +323,60 @@ mod tests {
             (Tier::Deep, "opus", 1),
         ] {
             assert_eq!(tier.claude(), alias);
-            assert_eq!(tier.gemini(ids.into_iter()), Some(ids[i]));
+            assert_eq!(
+                tier.antigravity(Family::Gemini, ids.into_iter()),
+                Some(ids[i])
+            );
         }
-        assert_eq!(Tier::Fast.gemini(ids[..3].iter().copied()), None);
         assert_eq!(
-            Tier::Deep.gemini(["claude-opus-high", "gemini-invalid"].into_iter()),
+            Tier::Fast.antigravity(Family::Gemini, ids[..3].iter().copied()),
             None
+        );
+        assert_eq!(
+            Tier::Deep.antigravity(
+                Family::Gemini,
+                ["claude-opus-high", "gemini-invalid"].into_iter()
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn team_hosted_routing_requires_permission_and_never_upgrades() {
+        let choice = |hosted| TeamChoice {
+            hosted,
+            helpers: vec!["agy".into()],
+            mode: Mode::Balanced,
+        };
+        let prepare = |hosted| {
+            choice(hosted)
+                .prepare(&Settings::default(), Path::new("/work"))
+                .0
+        };
+        let off = prepare(false);
+        assert!(off.family("agy", Some("claude")).is_err());
+        assert_eq!(off.family("agy", None).unwrap(), Family::Gemini);
+        let on = prepare(true);
+        assert!(on.family("claude", Some("claude")).is_err());
+        let ids = [
+            "claude-opus-5-high",
+            "claude-sonnet-5-medium",
+            "gpt-oss-120b",
+            "gemini-4-neon-medium",
+        ];
+        let pick = |tier: Tier, f| tier.antigravity(on.family("agy", f).unwrap(), ids.into_iter());
+        assert_eq!(pick(Tier::Standard, Some("claude")), Some(ids[1]));
+        assert_eq!(pick(Tier::Standard, Some("gpt")), Some(ids[2]));
+        assert_eq!(pick(Tier::Deep, None), Some(ids[0]));
+        assert_eq!(pick(Tier::Fast, None), None);
+        assert_eq!(pick(Tier::Fast, Some("claude")), None);
+        assert_eq!(
+            Tier::Standard.antigravity(Family::Claude, ["gpt-oss-120b"].into_iter()),
+            None
+        );
+        assert_eq!(
+            Tier::Standard.antigravity(Family::Auto, ["gemini-4-neon-medium"].into_iter()),
+            Some(ids[3])
         );
     }
 
@@ -266,6 +391,7 @@ mod tests {
     #[test]
     fn team_budget_is_per_turn_and_rejects_edits_alias_reuse_and_wrong_root() {
         let choice = TeamChoice {
+            hosted: false,
             helpers: vec!["claude".into(), "agy".into()],
             mode: Mode::Balanced,
         };

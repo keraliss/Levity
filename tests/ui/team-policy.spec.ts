@@ -3,6 +3,7 @@ import { read, restrict, type Project } from "../../ui/chat/teamPolicy";
 
 test("all helpers start enabled unless the project already opted out", () => {
   expect(read(null)).toEqual({
+    hosted: true,
     enabled: true,
     mode: "balanced",
     helpers: ["claude", "agy"],
@@ -44,4 +45,19 @@ test("queued delegation can only narrow", () => {
     [],
   );
   expect(restrict({ ...original, helpers: [] }, current).helpers).toEqual([]);
+});
+
+test("hosted access needs both initial and current project approval", () => {
+  const fresh = read(null);
+  const legacy = read('{"enabled":true,"mode":"balanced","helpers":["agy"]}');
+  expect(restrict(fresh, fresh).hosted).toBe(true);
+  for (const limited of [
+    legacy,
+    { ...fresh, hosted: false },
+    { ...fresh, helpers: ["claude"] },
+    { ...fresh, enabled: false, helpers: [] },
+  ]) {
+    expect(restrict(fresh, limited).hosted).toBeUndefined();
+    expect(restrict(limited, fresh).hosted).toBeUndefined();
+  }
 });

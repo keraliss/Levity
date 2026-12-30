@@ -40,7 +40,13 @@ export function useTeam(path: string | undefined, settings: Settings | null) {
   function take(): Choice | undefined {
     if (!path) return;
     if (once) setSolo(undefined);
-    return { helpers: once ? [] : helpers, mode: project.mode };
+    return {
+      helpers: once ? [] : helpers,
+      mode: project.mode,
+      ...(project.hosted && !once && helpers.includes("agy")
+        ? { hosted: true }
+        : {}),
+    };
   }
   return {
     project,
@@ -179,7 +185,8 @@ export function Team({
               {["claude", "agy"].map((id) => {
                 const locked = !eligible(id);
                 const missing = available && !available.includes(id);
-                const name = id === "agy" ? "Gemini" : "Claude";
+                const name =
+                  id === "agy" ? "Antigravity" : "Claude Code · direct";
                 return (
                   <TeamSwitch
                     key={id}
@@ -206,6 +213,20 @@ export function Team({
                   />
                 );
               })}
+              {helpers.includes("agy") && (
+                <>
+                  <TeamSwitch
+                    label="Prefer hosted Claude & GPT"
+                    checked={project.hosted === true}
+                    onChange={(hosted) => update({ hosted })}
+                  />
+                  <p>
+                    {project.hosted
+                      ? "Antigravity can use Claude and GPT from its shared quota, even with direct Claude off. Google credit settings apply."
+                      : "Antigravity uses Gemini only."}
+                  </p>
+                </>
+              )}
               {!helpers.some((id) => available?.includes(id)) && available && (
                 <p>No helpers available. Codex will work alone.</p>
               )}

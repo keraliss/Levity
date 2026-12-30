@@ -71,6 +71,7 @@ pub struct McpBridgeInfo {
 pub type DelegateFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
 
 pub struct Routing {
+    family: crate::team::Family,
     tier: crate::team::Tier,
     trace: crate::team::Trace,
     index: usize,
@@ -311,13 +312,14 @@ impl AgentDelegate for CliAgentDelegate {
                     if let Some(r) = routing {
                         let started = std::time::Instant::now();
                         let mut req = req;
-                        let model = tokio::time::timeout(req.timeout, gemini_model(&bin, r.tier))
-                            .await
-                            .map_err(|_| "Gemini model discovery timed out.")??;
+                        let model =
+                            tokio::time::timeout(req.timeout, hosted_model(&bin, r.tier, r.family))
+                                .await
+                                .map_err(|_| "Antigravity model discovery timed out.")??;
                         req.timeout = req
                             .timeout
                             .checked_sub(started.elapsed())
-                            .ok_or("Gemini model discovery timed out.")?;
+                            .ok_or("Antigravity model discovery timed out.")?;
                         check_team(&settings_fn(), "agy", &req.cwd)?;
                         r.record(&model);
                         run_agy_model(&bin, &req, &model).await
@@ -372,7 +374,11 @@ async fn send_prompt(stdin: Option<tokio::process::ChildStdin>, prompt: &str) {
     }
 }
 
-async fn gemini_model(bin: &Path, tier: crate::team::Tier) -> Result<String, String> {
+async fn hosted_model(
+    bin: &Path,
+    tier: crate::team::Tier,
+    family: crate::team::Family,
+) -> Result<String, String> {
     type Catalog = Option<(PathBuf, std::time::Instant, Vec<String>)>;
     static CACHE: tokio::sync::Mutex<Catalog> = tokio::sync::Mutex::const_new(None);
     let mut cache = CACHE.lock().await;
@@ -382,16 +388,18 @@ async fn gemini_model(bin: &Path, tier: crate::team::Tier) -> Result<String, Str
     {
         let list = agy_cli::live_models(bin)
             .await
-            .ok_or("Cannot verify Gemini models. Continue locally.")?;
+            .ok_or("Cannot verify Antigravity models. Continue locally.")?;
         *cache = Some((
             bin.to_owned(),
             std::time::Instant::now(),
             list.into_iter().map(|m| m.value).collect(),
         ));
     }
-    tier.gemini(cache.as_ref().unwrap().2.iter().map(String::as_str))
+    tier.antigravity(family, cache.as_ref().unwrap().2.iter().map(String::as_str))
         .map(str::to_owned)
-        .ok_or_else(|| "No eligible Gemini model for this tier. Continue locally.".into())
+        .ok_or_else(|| {
+            "No eligible Antigravity model for this family and tier. Continue locally.".into()
+        })
 }
 
 async fn run_claude_once(
@@ -821,6 +829,10 @@ fn tool_definitions(local: bool) -> Value {
                         "type": "string",
                         "description": "Clear, self-contained task, question, or review request for the target agent."
                     },
+                    "hosted_family": {
+                        "type":"string","enum":["auto","gemini","claude","gpt"],
+                        "description":"Only for agy in Team Mode. Choose a model family on the Antigravity account. Omit for direct agents."
+                    },
                     "model_tier": {
                         "type":"string", "enum":["fast","standard","deep"],
                         "description":"Codex Team Mode only. Default fast for small checks, standard for analysis, deep for difficult reasoning."
@@ -1172,6 +1184,12 @@ async fn dispatch_tool(
                 let Some(budget) = teams.get_mut(auth) else {
                     return tool_error("This team turn has ended.".into());
                 };
+                let family = match budget
+                    .family(&target, args.get("hosted_family").and_then(Value::as_str))
+                {
+                    Ok(f) => f,
+                    Err(e) => return tool_error(e),
+                };
                 let tier = match budget.tier(args.get("model_tier").and_then(Value::as_str)) {
                     Ok(t) => t,
                     Err(e) => return tool_error(e),
@@ -1188,7 +1206,12 @@ async fn dispatch_tool(
                     elapsed_ms: None,
                     success: None,
                 });
-                Some((budget.trace.clone(), index, std::time::Instant::now(), tier))
+                Some((
+                    budget.trace.clone(),
+                    index,
+                    std::time::Instant::now(),
+                    (tier, family),
+                ))
             } else {
                 None
             };
@@ -1202,11 +1225,14 @@ async fn dispatch_tool(
                 depth,
             };
             let origin = headers.get("x-levity-cwd").map(PathBuf::from);
-            let routing = tracking.as_ref().map(|(trace, index, _, tier)| Routing {
-                trace: trace.clone(),
-                index: *index,
-                tier: *tier,
-            });
+            let routing = tracking
+                .as_ref()
+                .map(|(trace, index, _, (tier, family))| Routing {
+                    family: *family,
+                    trace: trace.clone(),
+                    index: *index,
+                    tier: *tier,
+                });
             let answer = bridge.delegate.ask_routed(req, origin, routing).await;
             match if let Some((trace, index, start, _)) = tracking {
                 // The parent may have finalized its report on cancellation.
@@ -1836,6 +1862,8 @@ mod tests {
 if [ "$1" = models ]; then
   echo "gemini-4-neon-high  Neon"
   echo "gemini-4-helium  Helium"
+  echo "claude-sonnet-5-medium  Hosted Claude"
+  echo "gpt-oss-120b  Hosted GPT"
   exit 0
 fi
 echo "$@" > args
@@ -1853,6 +1881,7 @@ echo '{"event":"result","result":{"response":"OK"}}'
         let request = agy_request(dir.path(), Duration::from_secs(10));
         let routing = Routing {
             tier: crate::team::Tier::Fast,
+            family: crate::team::Family::Gemini,
             index: 0,
             trace: trace.clone(),
         };
@@ -1866,6 +1895,23 @@ echo '{"event":"result","result":{"response":"OK"}}'
         );
         let args = || std::fs::read_to_string(dir.path().join("args")).unwrap();
         assert!(args().contains("--model gemini-4-helium"));
+        for (family, expected) in [
+            (crate::team::Family::Claude, "claude-sonnet-5-medium"),
+            (crate::team::Family::Gpt, "gpt-oss-120b"),
+        ] {
+            let routing = Routing {
+                tier: crate::team::Tier::Standard,
+                family,
+                index: 0,
+                trace: trace.clone(),
+            };
+            delegate
+                .ask_routed(request.clone(), Some(dir.path().into()), Some(routing))
+                .await
+                .unwrap();
+            assert!(args().contains(&format!("--model {expected}")));
+            assert_eq!(lock(&trace).calls[0].model.as_deref(), Some(expected));
+        }
         run_claude_once(&dir.path().join("agy"), &request, Some("sonnet"))
             .await
             .unwrap();
