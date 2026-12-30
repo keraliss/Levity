@@ -3,6 +3,7 @@ import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { listen } from "@tauri-apps/api/event";
 import { call } from "./ipc";
+import { textScale } from "./useZoom";
 import { isAppShortcut, isTerminalCopy } from "./keys";
 import "@xterm/xterm/css/xterm.css";
 
@@ -45,20 +46,25 @@ export function Terminal({
   useEffect(() => {
     const term = new XTerm({
       fontFamily: '"SFMono-Regular", Menlo, monospace',
-      fontSize: 12,
+      fontSize: 12 * textScale(),
       lineHeight: 1.5,
       cursorBlink: true,
       scrollback: 10000,
       allowProposedApi: false,
       theme: terminalTheme(),
     });
-    // Follow the app theme: xterm paints on a canvas, so it needs real colours.
+    // Follow the text size and the app theme: xterm paints on a canvas, so it needs real colours.
     const themeObserver = new MutationObserver(() => {
+      const size = 12 * textScale();
+      if (term.options.fontSize !== size) {
+        term.options.fontSize = size;
+        fitRef.current?.();
+      }
       term.options.theme = terminalTheme();
     });
     themeObserver.observe(document.documentElement, {
       attributes: true,
-      attributeFilter: ["data-theme"],
+      attributeFilter: ["data-theme", "style"],
     });
     terminalRef.current = term;
     // Let app shortcuts (toggle terminal, new tab, ...) bubble to the window

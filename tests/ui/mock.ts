@@ -532,7 +532,6 @@ export async function mockDesktop(
         unregisterCallback: (id: number) => callbacks.delete(id),
         invoke: async (command: string, args: any = {}) => {
           calls.push({ command, args });
-          if (command === "plugin:webview|set_webview_zoom") return null;
           if (command === "workspace")
             return initiallyOpen
               ? { name: "sample", path: "/tmp/sample" }
