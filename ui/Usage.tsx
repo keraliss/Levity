@@ -428,6 +428,9 @@ function RequestDetails({ rows }: { rows: Turn[] }) {
           </span>
           <span>Input · {count(t.input)} tokens</span>
           <span>Cached input · {count(t.cached)} tokens</span>
+          {t.input != null && t.cached != null && t.cached <= t.input && (
+            <span>Uncached input · {count(t.input - t.cached)} tokens</span>
+          )}
           <span>Output · {count(t.output)} tokens</span>
           <span>
             API estimate · {t.apiEstimate == null ? "—" : "$" + t.apiEstimate}
@@ -608,6 +611,14 @@ function Activity({
               </div>
             ))}
           </div>
+          {filtered.some(
+            (t) => t.agent === "codex" && t.input == null && t.output == null,
+          ) && (
+            <p>
+              Some Codex requests have no verified token count. Their time and
+              request counts are included.
+            </p>
+          )}
           {!reported && (
             <p>
               No tokens reported for this selection. Request counts and time are
