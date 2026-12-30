@@ -9,11 +9,11 @@
 //! takes several values.
 
 use crate::chat::{Level, ToolStatus};
-use crate::platform::HostEnv;
 use crate::cli::{
     AgentUsage, CliModel, CliOut, CliProcess, QuotaWindow, format_reset_value, now_ms, one_line,
     rel,
 };
+use crate::platform::HostEnv;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -23,6 +23,8 @@ fn toml_string(value: &str) -> String {
 }
 
 pub struct ExecOptions<'a> {
+    /// When to summarize the conversation, as a config option.
+    pub compact: Option<&'a str>,
     pub thread: Option<&'a str>,
     pub sandbox: &'a str,
     pub approval: &'a str,
@@ -50,8 +52,7 @@ pub fn guideline_args(text: &str) -> [String; 2] {
 pub fn bridge_args(url: &str, headers: &[(String, String)], sandbox: &str) -> Vec<String> {
     let mut options = vec![
         format!("url={}", toml_string(url.trim())),
-        // Codex must not give up before the bridge's own longest delegate timeout does.
-        format!("tool_timeout_sec={}", crate::mcp::MAX_TIMEOUT_SECS + 60),
+        format!("tool_timeout_sec={}", crate::mcp::CLIENT_TIMEOUT_SECS),
     ];
     // `codex exec` cannot ask, so it refuses every tool that is not approved up front.
     let mut tools = vec![crate::mcp::LIST_AGENTS, crate::mcp::ASK_AGENT];
@@ -112,6 +113,9 @@ pub fn args(o: &ExecOptions) -> Vec<String> {
             "-c".into(),
             format!("model_reasoning_effort={}", toml_string(o.effort.trim())),
         ]);
+    }
+    if let Some(option) = o.compact {
+        args.extend(["-c".into(), option.to_owned()]);
     }
     if let Some(url) = o.mcp_url.filter(|u| !u.trim().is_empty()) {
         args.extend(bridge_args(url, o.mcp_headers, sandbox));
@@ -811,6 +815,7 @@ mod tests {
 
         let images = [PathBuf::from("/tmp/a.png")];
         let new = args(&ExecOptions {
+            compact: None,
             thread: None,
             sandbox: "workspace-write",
             approval: "on-request",
@@ -827,6 +832,7 @@ mod tests {
             "exec --json --skip-git-repo-check -s workspace-write -c approval_policy=\"on-request\" -m gpt-x -i /tmp/a.png -- -"
         );
         let resume = args(&ExecOptions {
+            compact: None,
             thread: Some("th"),
             sandbox: "read-only",
             approval: "",
@@ -847,6 +853,7 @@ mod tests {
             ("X-Levity-Caller".into(), "codex".into()),
         ];
         let with_mcp = args(&ExecOptions {
+            compact: Some("model_auto_compact_token_limit=150000"),
             thread: None,
             sandbox: "read-only",
             approval: "",
@@ -862,6 +869,7 @@ mod tests {
             with_mcp.contains("-c mcp_servers.levity.url=\"http://127.0.0.1:4567/mcp\""),
             "{with_mcp}"
         );
+        assert!(with_mcp.contains("-c model_auto_compact_token_limit=150000"));
         assert!(
             with_mcp.contains("-c mcp_servers.levity.tool_timeout_sec=660"),
             "{with_mcp}"
@@ -879,6 +887,7 @@ mod tests {
         );
         assert!(!with_mcp.contains("_pr.approval_mode"), "{with_mcp}");
         let writes = args(&ExecOptions {
+            compact: None,
             thread: None,
             sandbox: "",
             approval: "never",
