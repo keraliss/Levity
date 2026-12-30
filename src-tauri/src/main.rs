@@ -18,6 +18,7 @@ mod usage;
 mod usage_desktop;
 mod tools;
 mod update;
+mod voice;
 mod workspace;
 
 use chat::{ChatConfig, ChatEvent, ChatManager, Conversation, ConversationSummary, EventSink};
@@ -2211,6 +2212,9 @@ fn shutdown(app: &tauri::AppHandle) {
         chat.close_all();
         chat.runtime().shutdown_now();
     }
+    if let Some(voice) = app.try_state::<voice::Voice>() {
+        voice.shutdown();
+    }
 }
 #[tauri::command]
 fn chat_start(
@@ -2384,6 +2388,7 @@ fn main() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let chat = ChatManager::new(&data_dir);
+            app.manage(voice::Voice::new(&data_dir));
             app.manage(AppData(data_dir));
             if let Some(root) = app.state::<Workspace>().root_of("main") {
                 set_window_root(app.handle(), "main", &root, false);
@@ -2494,6 +2499,13 @@ fn main() {
             open_url,
             update::update_check,
             update::update_install,
+            voice::voice_status,
+            voice::voice_download,
+            voice::voice_download_cancel,
+            voice::voice_start,
+            voice::voice_level,
+            voice::voice_stop,
+            voice::voice_cancel,
             notify,
             terminal_open,
             terminal_write,
@@ -2534,6 +2546,7 @@ fn main() {
                 }
                 drop(searches);
                 kill_terminals(&state, label);
+                app.state::<voice::Voice>().window_closed(label);
                 // Chat sessions are app-wide; the UI closes its own on window close.
                 if !app.webview_windows().keys().any(|l| l != label) {
                     shutdown(app);
