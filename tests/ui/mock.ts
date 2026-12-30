@@ -782,6 +782,7 @@ export async function mockDesktop(
             return {enabled:true,days:0,location:"/demo/usage.jsonl",...w.__test.policy};
           }
           if (command === "usage_history") return w.__test.usageHistory ?? [];
+          if (command === "usage_prices") return w.__test.usagePrices ?? null;
           if (command === "cli_usage") {
             return (
               w.__test.cliUsage?.[args.agent] ?? {

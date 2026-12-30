@@ -64,6 +64,23 @@ export function dollars(rows: Turn[]) {
 
 // Standard pay-as-you-go API rates in USD per 1M tokens.
 export type ModelRate = { input: number; cached: number; output: number };
+export type PriceTable = Record<string, ModelRate>;
+export type PriceCache = { updatedAt: number; models: PriceTable };
+
+let liveRates: PriceTable | null = null;
+export function setLiveRates(models: PriceTable | null) {
+  liveRates = models && Object.keys(models).length > 0 ? models : null;
+}
+
+function matchLiveRate(m: string, table: PriceTable): ModelRate | null {
+  if (table[m]) return table[m];
+  const stripped = m.replace(/-(?:low|medium|high|xhigh)$/, "");
+  if (stripped !== m && table[stripped]) return table[stripped];
+  const undated = stripped.replace(/-\d{8}$/, "");
+  if (undated !== stripped && table[undated]) return table[undated];
+  return null;
+}
+
 const rates: [RegExp, ModelRate][] = [
   [/opus-(?:3|4(?![.-][5-9]))/, { input: 15, cached: 1.5, output: 75 }],
   [/opus/, { input: 5, cached: 0.5, output: 25 }],
@@ -91,17 +108,27 @@ const defaultRates: Partial<Record<Turn["agent"], ModelRate>> = {
   agy: { input: 1.25, cached: 0.3125, output: 10 },
 };
 
-export function modelRate(t: Pick<Turn, "agent" | "model">): ModelRate | null {
+export function modelRate(
+  t: Pick<Turn, "agent" | "model">,
+  table: PriceTable | null = liveRates,
+): ModelRate | null {
   if (t.agent === "local") return null;
   const m = t.model.trim().toLowerCase();
   if (!m) return defaultRates[t.agent] ?? null;
+  if (table) {
+    const live = matchLiveRate(m, table);
+    if (live) return live;
+  }
   return rates.find(([pattern]) => pattern.test(m))?.[1] ?? null;
 }
 
-export function simulatedApiCost(t: Turn): number | null {
+export function simulatedApiCost(
+  t: Turn,
+  table: PriceTable | null = liveRates,
+): number | null {
   if (t.apiEstimate != null) return t.apiEstimate;
   if (t.input == null && t.output == null) return null;
-  const rate = modelRate(t);
+  const rate = modelRate(t, table);
   if (!rate) return null;
   const totalIn = t.input ?? 0;
   const cachedIn = Math.min(t.cached ?? 0, totalIn);
@@ -113,13 +140,16 @@ export function simulatedApiCost(t: Turn): number | null {
   );
 }
 
-export function simulatedApiValue(rows: Turn[]) {
+export function simulatedApiValue(
+  rows: Turn[],
+  table: PriceTable | null = liveRates,
+) {
   let total: number | null = null;
   let priced = 0;
   let planTotal: number | null = null;
   let planPriced = 0;
   for (const t of rows) {
-    const cost = simulatedApiCost(t);
+    const cost = simulatedApiCost(t, table);
     if (cost == null) continue;
     total = (total ?? 0) + cost;
     priced++;

@@ -69,6 +69,19 @@ test("Usage separates account quotas and API estimates from project activity", a
   await expect(page.locator(".usage-value-card")).toContainText(
     "covered by plans · estimated from 3 of 3 requests",
   );
+  await expect(page.locator(".usage-value-card")).toContainText(
+    "built-in rates",
+  );
+  await page.evaluate(() => {
+    (window as any).__test.usagePrices = {
+      updatedAt: new Date(2026, 2, 15).getTime(),
+      models: { haiku: { input: 10, cached: 1, output: 50 } },
+    };
+  });
+  await page.getByRole("button", { name: "Refresh", exact: true }).click();
+  await expect(page.locator(".usage-value-card")).toContainText(
+    "rates updated",
+  );
   await page.getByRole("button", { name: "API value", exact: true }).click();
   await expect(
     page.getByRole("button", { name: "API value", exact: true }),

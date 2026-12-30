@@ -456,7 +456,7 @@ function RequestDetails({ rows }: { rows: Turn[] }) {
 }
 
 function Activity({
-  data: { error, loaded, rows: original },
+  data: { error, loaded, rows: original, prices },
   labels,
   update,
   api,
@@ -484,7 +484,7 @@ function Activity({
   const initial = chart(selected, range, now, api ? "API cost" : "Requests");
   const { filtered, previous, before, until } = initial;
   const costs = sum(filtered, "apiEstimate") != null;
-  const sim = simulatedApiValue(filtered);
+  const sim = simulatedApiValue(filtered, prices?.models ?? null);
   const hasValue = !api && sim.total != null;
   const reported = tokens(filtered);
   const metric: Metric =
@@ -636,16 +636,23 @@ function Activity({
                     {formatUsd(sim.planTotal)} covered by plans · estimated from{" "}
                     {count(sim.priced)} of {count(filtered.length)}{" "}
                     {filtered.length === 1 ? "request" : "requests"} at standard
-                    API rates.
+                    API rates
                   </>
                 ) : (
                   <>
                     Estimated from {count(sim.priced)} of{" "}
                     {count(filtered.length)}{" "}
                     {filtered.length === 1 ? "request" : "requests"} at standard
-                    API rates.
+                    API rates
                   </>
                 )}
+                {prices?.updatedAt
+                  ? " · rates updated " +
+                    new Date(prices.updatedAt).toLocaleDateString(undefined, {
+                      month: "short",
+                      day: "numeric",
+                    })
+                  : " · built-in rates"}
               </p>
             </div>
           )}

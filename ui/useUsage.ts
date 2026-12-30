@@ -7,6 +7,8 @@ import {
   summary,
   alertTransition,
   providers,
+  setLiveRates,
+  type PriceCache,
   type Turn,
   type Limits,
   type Quotas,
@@ -49,6 +51,7 @@ export function useUsage(visible: boolean, open: () => void) {
   const [warning, setWarning] = useState("");
   const [loaded, setLoaded] = useState(false);
   const [quota, setQuota] = useState<Quotas>({});
+  const [prices, setPrices] = useState<PriceCache | null>(null);
   const [revision, refresh] = useState({ manual: false });
   const active =
     desktop &&
@@ -114,6 +117,15 @@ export function useUsage(visible: boolean, open: () => void) {
         }
       },
     );
+    if (visible) {
+      call<PriceCache | null>("usage_prices", { refresh: revision.manual })
+        .catch(() => null)
+        .then((cache) => {
+          if (!live) return;
+          setLiveRates(cache?.models ?? null);
+          setPrices(cache ?? null);
+        });
+    }
     if (needQuota)
       for (const agent of providers) {
         cliUsage({ agent, refresh: revision.manual })
@@ -125,7 +137,7 @@ export function useUsage(visible: boolean, open: () => void) {
     return () => {
       live = false;
     };
-  }, [active, needQuota, revision]);
+  }, [active, visible, needQuota, revision]);
   const status = useMemo(
     () => summary(error ? [] : rows, quota, limits),
     [rows, error, quota, limits],
@@ -179,6 +191,7 @@ export function useUsage(visible: boolean, open: () => void) {
     warning,
     loaded,
     quota,
+    prices,
     refresh,
     status,
   };

@@ -233,4 +233,18 @@ test("simulated API value prices subscription tokens without affecting billing o
 
   // Budget warnings remain strictly based on reported apiEstimate.
   expect(summary([planClaude, planCodex], {}, limits, now).ratio).toBeNull();
+
+  // Live rates override built-in rates, including reasoning/date suffixes.
+  const live = {
+    "claude-sonnet-4-5": { input: 6, cached: 0.6, output: 30 },
+  };
+  expect(
+    simulatedApiCost({ ...planClaude, model: "claude-sonnet-4-5-high" }, live),
+  ).toBeCloseTo(6.3, 6);
+  expect(
+    simulatedApiCost(
+      { ...planClaude, model: "claude-sonnet-4-5-20251001" },
+      live,
+    ),
+  ).toBeCloseTo(6.3, 6);
 });
