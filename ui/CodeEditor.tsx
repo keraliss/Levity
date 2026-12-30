@@ -91,6 +91,10 @@ const shellColors = syntaxHighlighting(
   ]),
 );
 
+/** Light themes use CodeMirror's own colors, which are made for a light page. */
+const syntaxColors = () =>
+  document.documentElement.style.colorScheme === "light" ? [] : oneDark;
+
 const levityTheme = EditorView.theme(
   {
     "&": {
@@ -226,6 +230,7 @@ export function CodeEditor({
   );
   const wrapping = useMemo(() => new Compartment(), []);
   const gutter = useMemo(() => new Compartment(), []);
+  const colors = useMemo(() => new Compartment(), []);
   const [base, setBase] = useState<string | null>(null);
   const [edit, setEdit] = useState<EditTarget>();
   const [accepted, setAccepted] = useState(saved.accepted);
@@ -274,6 +279,17 @@ export function CodeEditor({
       ),
     });
   }, [base, activeSnippets, error]);
+  useEffect(() => {
+    const changed = new MutationObserver(() =>
+      viewRef.current?.dispatch({
+        effects: colors.reconfigure(syntaxColors()),
+      }),
+    );
+    changed.observe(document.documentElement, {
+      attributeFilter: ["data-theme"],
+    });
+    return () => changed.disconnect();
+  }, [colors]);
   useLayoutEffect(() => {
     saved.mode = mode;
     saved.accepted = accepted;
@@ -361,7 +377,7 @@ export function CodeEditor({
         highlightSelectionMatches(),
         syntaxHighlighting(defaultHighlightStyle, { fallback: true }),
         lang?.name === "Shell" ? shellColors : [],
-        oneDark,
+        colors.of(syntaxColors()),
         levityTheme,
         lang?.support ?? [],
         keymap.of([

@@ -975,15 +975,12 @@ footer {
 :root[data-theme="porcelain"] .cm-host .cm-gutters {
   color: #1f2937 !important;
 }
-:root[data-theme="porcelain"] .diff-hunk-header {
-  background: rgba(15, 23, 42, 0.05);
-  color: #475569;
-}
-:root[data-theme="porcelain"] .diff-add {
-  background: rgba(16, 185, 129, 0.14);
-}
-:root[data-theme="porcelain"] .diff-del {
-  background: rgba(239, 68, 68, 0.12);
+/* Diffs stay dark, like code in answers, so what is on them needs light colors. */
+:root[data-theme="porcelain"] .diff-body {
+  --accent: #a5b4fc;
+  --text-primary: #e5e7eb;
+  --text-secondary: #cbd5e1;
+  --text-muted: #94a3b8;
 }
 
 /* Workspace launch and first turn */
