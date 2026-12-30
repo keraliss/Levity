@@ -3,18 +3,19 @@ export type Choice = {
   helpers: string[];
   hosted?: boolean;
 };
+/** Agents that can help the one that leads a chat. */
+export const members = ["claude", "codex", "agy"];
 export type Project = Choice & { enabled: boolean };
 export function read(raw: string | null): Project {
   const fallback: Project = { mode: "balanced", helpers: [], enabled: true };
-  if (raw === null)
-    return { ...fallback, hosted: true, helpers: ["claude", "agy"] };
+  if (raw === null) return { ...fallback, hosted: true, helpers: [...members] };
   try {
     const parsed = JSON.parse(raw ?? "null");
     if (
       typeof parsed?.enabled !== "boolean" ||
       (parsed.hosted !== undefined && typeof parsed.hosted !== "boolean") ||
       !Array.isArray(parsed.helpers) ||
-      !parsed.helpers.every((h: unknown) => h === "agy" || h === "claude") ||
+      !parsed.helpers.every((h: unknown) => members.includes(h as string)) ||
       !["economy", "balanced", "parallel"].includes(parsed.mode)
     )
       return fallback;

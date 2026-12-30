@@ -329,7 +329,12 @@ impl AgentDelegate for CliAgentDelegate {
                 }
                 "codex" => {
                     let bin = Self::resolve_binary("codex", &settings)?;
-                    run_codex_once(&bin, &req).await
+                    let effort = routing.map_or("", |r| {
+                        let effort = r.tier.codex_effort();
+                        r.record(&format!("default model, {effort} effort"));
+                        effort
+                    });
+                    run_codex_once(&bin, &req, effort).await
                 }
                 "local" => {
                     let Some(f) = local_fn else {
@@ -520,7 +525,7 @@ async fn run_agy_model(bin: &Path, req: &DelegateRequest, model: &str) -> Result
     .await
 }
 
-async fn run_codex_once(bin: &Path, req: &DelegateRequest) -> Result<String, String> {
+async fn run_codex_once(bin: &Path, req: &DelegateRequest, effort: &str) -> Result<String, String> {
     let sandbox = if req.allow_edits {
         "workspace-write"
     } else {
@@ -531,7 +536,7 @@ async fn run_codex_once(bin: &Path, req: &DelegateRequest) -> Result<String, Str
         sandbox,
         approval: "never",
         model: "",
-        effort: "",
+        effort,
         images: &[],
         mcp_url: None,
         mcp_headers: &[],
@@ -542,13 +547,21 @@ async fn run_codex_once(bin: &Path, req: &DelegateRequest) -> Result<String, Str
     collect_mapped("Codex", proc, req, true, |line| mapper.feed_line(line)).await
 }
 
-/// Drop the turn credential even on cancellation or spawn failure.
-pub struct TeamLease<'a> {
-    bridge: &'a McpBridge,
+/// A lead's own credential, with the budget of its current message. Dropping it revokes both, even
+/// on cancellation or spawn failure.
+pub struct TeamLease {
+    bridge: Arc<McpBridge>,
     pub authorization: String,
 }
 
-impl Drop for TeamLease<'_> {
+impl TeamLease {
+    /// Replaces what is left of the previous message's budget.
+    pub fn set(&self, budget: crate::team::Budget) {
+        lock(&self.bridge.teams).insert(self.authorization.clone(), Some(budget));
+    }
+}
+
+impl Drop for TeamLease {
     fn drop(&mut self) {
         lock(&self.bridge.teams).remove(&self.authorization);
     }
@@ -559,7 +572,8 @@ impl Drop for TeamLease<'_> {
 pub struct McpBridge {
     url: String,
     token: String,
-    teams: Mutex<HashMap<String, crate::team::Budget>>,
+    /// By credential. Without a budget, a credential works like the bridge's own token.
+    teams: Mutex<HashMap<String, Option<crate::team::Budget>>>,
     delegate: Arc<dyn AgentDelegate>,
     stop_tx: watch::Sender<bool>,
     /// Tool calls currently running.
@@ -623,12 +637,56 @@ impl McpBridge {
         Ok(bridge)
     }
 
-    pub fn team_lease(&self, budget: crate::team::Budget) -> TeamLease<'_> {
+    pub fn team_lease(self: &Arc<Self>) -> TeamLease {
         let authorization = format!("Bearer {}", uuid::Uuid::new_v4().simple());
-        lock(&self.teams).insert(authorization.clone(), budget);
+        lock(&self.teams).insert(authorization.clone(), None);
         TeamLease {
-            bridge: self,
+            bridge: self.clone(),
             authorization,
+        }
+    }
+
+    /// Every Antigravity process reads the same MCP config, so its calls cannot carry the credential
+    /// of their chat. They belong to the Antigravity message running in that project. With several
+    /// there, one that may still ask `target` answers for it.
+    fn agy_team(&self, cwd: &Path, target: &str) -> Option<String> {
+        let teams = lock(&self.teams);
+        let running: Vec<_> = teams
+            .iter()
+            .filter_map(|(auth, budget)| Some((auth, budget.as_ref()?)))
+            .filter(|(_, budget)| budget.leads("agy", cwd))
+            .collect();
+        running
+            .iter()
+            .find(|(_, budget)| budget.offers(target))
+            .or(running.first())
+            .map(|(auth, _)| (*auth).clone())
+    }
+
+    /// `ask_agent` for the local agent, which runs inside the app instead of calling over HTTP.
+    pub async fn ask_as_team(
+        &self,
+        authorization: &str,
+        cwd: &Path,
+        args: &Value,
+    ) -> Result<String, String> {
+        let headers = HashMap::from([
+            ("authorization".to_owned(), authorization.to_owned()),
+            ("x-levity-caller".to_owned(), "local".to_owned()),
+            (
+                "x-levity-cwd".to_owned(),
+                cwd.to_string_lossy().into_owned(),
+            ),
+        ]);
+        let reply = dispatch_tool(self, "ask_agent", args, &headers).await;
+        let text = reply["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        if reply["isError"] == true {
+            Err(text)
+        } else {
+            Ok(text)
         }
     }
 
@@ -660,13 +718,17 @@ impl McpBridge {
 
     /// Builds an inline JSON string for Claude Code's `--mcp-config`.
     pub fn claude_mcp_config(&self, cwd: &Path) -> String {
+        self.claude_mcp_config_as(&format!("Bearer {}", self.token), cwd)
+    }
+
+    pub fn claude_mcp_config_as(&self, authorization: &str, cwd: &Path) -> String {
         json!({
             "mcpServers": {
                 "levity": {
                     "type": "http",
                     "url": self.url,
                     "headers": {
-                        "Authorization": format!("Bearer {}", self.token),
+                        "Authorization": authorization,
                         "X-Levity-Caller": "claude",
                         "X-Levity-Cwd": cwd.to_string_lossy(),
                         "X-Levity-Depth": "0"
@@ -835,7 +897,7 @@ fn tool_definitions(local: bool) -> Value {
                     },
                     "model_tier": {
                         "type":"string", "enum":["fast","standard","deep"],
-                        "description":"Codex Team Mode only. Default fast for small checks, standard for analysis, deep for difficult reasoning."
+                        "description":"Team Mode only. Default fast for small checks, standard for analysis, deep for difficult reasoning."
                     },
                     "allow_edits": {
                         "type": "boolean",
@@ -1176,44 +1238,56 @@ async fn dispatch_tool(
                 Ok(cwd) => cwd,
                 Err(message) => return tool_error(message),
             };
+            let mut origin = headers.get("x-levity-cwd").map(PathBuf::from);
             let scoped = headers
                 .get("authorization")
-                .filter(|auth| **auth != format!("Bearer {}", bridge.token));
-            let tracking = if let Some(auth) = scoped {
-                let mut teams = lock(&bridge.teams);
-                let Some(budget) = teams.get_mut(auth) else {
-                    return tool_error("This team turn has ended.".into());
-                };
-                let family = match budget
-                    .family(&target, args.get("hosted_family").and_then(Value::as_str))
-                {
-                    Ok(f) => f,
-                    Err(e) => return tool_error(e),
-                };
-                let tier = match budget.tier(args.get("model_tier").and_then(Value::as_str)) {
-                    Ok(t) => t,
-                    Err(e) => return tool_error(e),
-                };
-                if let Err(error) = budget.claim(&target, &cwd, allow_edits, &prompt) {
-                    return tool_error(error);
-                }
-                let mut report = lock(&budget.trace);
-                let index = report.calls.len();
-                report.calls.push(crate::team::Call {
-                    helper: normalize_agent(&target).unwrap().into(),
-                    model: None,
-                    prompt_chars: prompt.chars().count(),
-                    elapsed_ms: None,
-                    success: None,
+                .filter(|auth| **auth != format!("Bearer {}", bridge.token))
+                .cloned()
+                .or_else(|| {
+                    (caller.as_deref() == Some("agy"))
+                        .then(|| bridge.agy_team(&cwd, &target))
+                        .flatten()
                 });
-                Some((
-                    budget.trace.clone(),
-                    index,
-                    std::time::Instant::now(),
-                    (tier, family),
-                ))
-            } else {
-                None
+            let tracking = {
+                let mut teams = lock(&bridge.teams);
+                let budget = match scoped.map(|auth| teams.get_mut(&auth)) {
+                    Some(None) => return tool_error("This team turn has ended.".into()),
+                    Some(Some(budget)) => budget.as_mut(),
+                    None => None,
+                };
+                if let Some(budget) = budget {
+                    origin.get_or_insert_with(|| budget.root().to_owned());
+                    let family = match budget
+                        .family(&target, args.get("hosted_family").and_then(Value::as_str))
+                    {
+                        Ok(f) => f,
+                        Err(e) => return tool_error(e),
+                    };
+                    let tier = match budget.tier(args.get("model_tier").and_then(Value::as_str)) {
+                        Ok(t) => t,
+                        Err(e) => return tool_error(e),
+                    };
+                    if let Err(error) = budget.claim(&target, &cwd, allow_edits, &prompt) {
+                        return tool_error(error);
+                    }
+                    let mut report = lock(&budget.trace);
+                    let index = report.calls.len();
+                    report.calls.push(crate::team::Call {
+                        helper: normalize_agent(&target).unwrap().into(),
+                        model: None,
+                        prompt_chars: prompt.chars().count(),
+                        elapsed_ms: None,
+                        success: None,
+                    });
+                    Some((
+                        budget.trace.clone(),
+                        index,
+                        std::time::Instant::now(),
+                        (tier, family),
+                    ))
+                } else {
+                    None
+                }
             };
             let req = DelegateRequest {
                 target,
@@ -1224,7 +1298,6 @@ async fn dispatch_tool(
                 caller,
                 depth,
             };
-            let origin = headers.get("x-levity-cwd").map(PathBuf::from);
             let routing = tracking
                 .as_ref()
                 .map(|(trace, index, _, (tier, family))| Routing {
@@ -1402,7 +1475,7 @@ mod tests {
         let fake = Arc::new(FakeDelegate {
             seen: Mutex::default(),
         });
-        let bridge = McpBridge {
+        let bridge = Arc::new(McpBridge {
             url: String::new(),
             token: "regular".into(),
             delegate: fake.clone(),
@@ -1411,15 +1484,16 @@ mod tests {
             in_flight: Arc::default(),
             cancels: Mutex::default(),
             agy_config_path: Mutex::default(),
-        };
+        });
         let root = tempfile::tempdir().unwrap();
         let choice: crate::team::TeamChoice = serde_json::from_value(json!({
             "helpers": ["claude", "agy"], "mode": "parallel"
         }))
         .unwrap();
-        let lease = bridge.team_lease(
+        let lease = bridge.team_lease();
+        lease.set(
             choice
-                .prepare(&crate::settings::Settings::default(), root.path())
+                .prepare("codex", &crate::settings::Settings::default(), root.path())
                 .0,
         );
         let headers = HashMap::from([
@@ -1443,7 +1517,7 @@ mod tests {
         );
         {
             let teams = lock(&bridge.teams);
-            let report = lock(&teams[&lease.authorization].trace);
+            let report = lock(&teams[&lease.authorization].as_ref().unwrap().trace);
             assert_eq!(report.calls.len(), 2);
             assert!(
                 report
@@ -1464,6 +1538,73 @@ mod tests {
             true
         );
         assert_eq!(fake.seen.lock().unwrap().len(), 2);
+
+        // Antigravity only has the shared token: its project finds the running message.
+        let choice: crate::team::TeamChoice = serde_json::from_value(json!({
+            "helpers": ["claude", "codex"], "mode": "parallel"
+        }))
+        .unwrap();
+        let prepare = || {
+            choice
+                .prepare("agy", &crate::settings::Settings::default(), root.path())
+                .0
+        };
+        let shared = HashMap::from([
+            ("authorization".to_string(), "Bearer regular".to_string()),
+            ("x-levity-caller".to_string(), "agy".to_string()),
+        ]);
+        let ask = |agent: &str, cwd: &Path, edits: bool| json!({"agent": agent, "prompt": format!("Check {agent}"), "cwd": cwd, "allow_edits": edits});
+        let call = async |args: Value| dispatch_tool(&bridge, "ask_agent", &args, &shared).await;
+        let lease = bridge.team_lease();
+        lease.set(prepare());
+        assert_eq!(
+            call(ask("claude", root.path(), true)).await["isError"],
+            true
+        );
+        assert_eq!(
+            call(ask("claude", root.path(), false)).await["isError"],
+            false
+        );
+        assert_eq!(
+            call(ask("claude", root.path(), false)).await["isError"],
+            true
+        );
+        // The next message starts afresh, on the same credential.
+        lease.set(prepare());
+        assert_eq!(
+            call(ask("claude", root.path(), false)).await["isError"],
+            false
+        );
+        // Other projects, and Antigravity outside a Levity chat, are not part of this team.
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(
+            call(ask("claude", other.path(), true)).await["isError"],
+            false
+        );
+        drop(lease);
+        assert_eq!(
+            call(ask("claude", root.path(), true)).await["isError"],
+            false
+        );
+
+        // The local agent calls from inside the app.
+        let lease = bridge.team_lease();
+        lease.set(
+            choice
+                .prepare("local", &crate::settings::Settings::default(), root.path())
+                .0,
+        );
+        let local = async || {
+            bridge
+                .ask_as_team(
+                    &lease.authorization,
+                    root.path(),
+                    &ask("codex", root.path(), false),
+                )
+                .await
+        };
+        assert!(local().await.unwrap().contains("reply from codex"));
+        assert!(local().await.is_err());
     }
 
     #[tokio::test]

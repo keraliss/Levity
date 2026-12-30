@@ -6,7 +6,7 @@ test("all helpers start enabled unless the project already opted out", () => {
     hosted: true,
     enabled: true,
     mode: "balanced",
-    helpers: ["claude", "agy"],
+    helpers: ["claude", "codex", "agy"],
   });
   for (const enabled of [true, false]) {
     const saved = { enabled, mode: "economy", helpers: [] };

@@ -1,4 +1,5 @@
-//! A Codex turn gets its own delegation budget. Never persist it on a session.
+//! Whichever agent leads a chat gets its own delegation budget per message. Never persist it on a
+//! session.
 use crate::{mcp::normalize_agent, settings::Settings};
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
@@ -38,10 +39,14 @@ pub struct Call {
     pub success: Option<bool>,
 }
 
+/// Agents that can help another one. The lead of a chat is never its own helper.
+const HELPERS: [&str; 3] = ["claude", "codex", "agy"];
+
 pub type Trace = std::sync::Arc<std::sync::Mutex<Report>>;
 
 pub struct Budget {
     pub trace: Trace,
+    lead: String,
     questions: Vec<String>,
     root: PathBuf,
     remaining: Vec<&'static str>,
@@ -53,23 +58,25 @@ pub struct Budget {
 impl TeamChoice {
     pub fn route(
         mut self,
+        lead: &str,
         settings: &Settings,
         root: &Path,
         available: impl Fn(&str) -> bool,
     ) -> (Budget, String) {
         self.helpers.retain(|id| {
-            matches!(id.as_str(), "claude" | "agy")
+            HELPERS.contains(&id.as_str())
                 && crate::mcp::check_team(settings, id, root).is_ok()
                 && available(id)
         });
-        self.prepare(settings, root)
+        self.prepare(lead, settings, root)
     }
 
-    pub(crate) fn prepare(&self, settings: &Settings, root: &Path) -> (Budget, String) {
+    pub(crate) fn prepare(&self, lead: &str, settings: &Settings, root: &Path) -> (Budget, String) {
         let mut remaining = Vec::new();
         if settings.team_enabled {
-            for id in ["claude", "agy"] {
-                if self.helpers.iter().any(|h| h == id)
+            for id in HELPERS {
+                if id != lead
+                    && self.helpers.iter().any(|h| h == id)
                     && crate::mcp::check_team(settings, id, root).is_ok()
                 {
                     remaining.push(id);
@@ -87,14 +94,23 @@ impl TeamChoice {
         let instructions = if remaining.is_empty() {
             "This turn: work alone. Do not delegate.".to_owned()
         } else {
-            let roles = match remaining.as_slice() {
-                ids if self.hosted && ids.contains(&"agy") => {
-                    "Prefer agy for the first independent check. Set hosted_family to claude for architecture, gpt for independent reasoning, gemini when explicitly requested or auto for best tier fit. These run through Antigravity. Reserve direct claude for a distinct second check or explicit requests. Never retry failures on another account."
-                }
-                ["claude", "agy"] => {
-                    "Prefer claude for architecture and dependencies, agy for independent testing and regression analysis. Respect explicit user choices."
-                }
-                _ => "Assign the single highest-value independent check.",
+            let roles = if self.hosted && remaining.contains(&"agy") {
+                "Prefer agy for the first independent check. Set hosted_family to claude for architecture, gpt for independent reasoning, gemini when explicitly requested or auto for best tier fit. These run through Antigravity. Reserve the other helpers for a distinct second check or explicit requests. Never retry failures on another account.".to_owned()
+            } else if remaining.len() == 1 {
+                "Assign the single highest-value independent check.".to_owned()
+            } else {
+                let strengths: Vec<_> = remaining
+                    .iter()
+                    .map(|id| match *id {
+                        "claude" => "claude for architecture and dependencies",
+                        "codex" => "codex for implementation correctness and debugging",
+                        _ => "agy for independent testing and regression analysis",
+                    })
+                    .collect();
+                format!(
+                    "Prefer {}. Respect explicit user choices.",
+                    strengths.join(", ")
+                )
             };
             format!(
                 "This turn: {direction} Handle simple tasks yourself. Split complex requests into dependencies and independent checks. Keep the critical path local. {roles} Use only Levity ask_agent, once per listed helper ({}), read-only. Choose model_tier fast for small tasks, standard for normal analysis, deep only for difficult reasoning. Economy always uses fast. Give each a distinct question, paths and relevant findings, not the transcript. Request a concise answer. Reconcile conflicting evidence against the code. You own all edits and verification. If a helper fails, continue locally and report gaps.",
@@ -107,6 +123,7 @@ impl TeamChoice {
                     eligible: remaining.iter().map(|s| s.to_string()).collect(),
                     calls: Vec::new(),
                 })),
+                lead: lead.to_owned(),
                 questions: Vec::new(),
                 root: root.to_owned(),
                 remaining,
@@ -158,6 +175,15 @@ impl Budget {
 }
 
 impl Tier {
+    /// Codex keeps the user's default model; the tier sets how hard it thinks.
+    pub fn codex_effort(self) -> &'static str {
+        match self {
+            Self::Fast => "low",
+            Self::Standard => "medium",
+            Self::Deep => "high",
+        }
+    }
+
     pub fn claude(self) -> &'static str {
         match self {
             Self::Fast => "haiku",
@@ -235,7 +261,26 @@ impl Tier {
     }
 }
 
+/// The same folder, however its path is written (`/tmp` and `/private/tmp`, a trailing `/.`).
+fn real(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_owned())
+}
+
 impl Budget {
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// True for the running message of `lead` in the project that contains `cwd`.
+    pub fn leads(&self, lead: &str, cwd: &Path) -> bool {
+        self.lead == lead && real(cwd).starts_with(real(&self.root))
+    }
+
+    pub fn offers(&self, target: &str) -> bool {
+        let target = normalize_agent(target);
+        self.limit > 0 && self.remaining.iter().any(|id| Some(*id) == target)
+    }
+
     pub fn tier(&self, requested: Option<&str>) -> Result<Tier, String> {
         let tier = match requested.unwrap_or("fast") {
             "fast" => Tier::Fast,
@@ -253,14 +298,13 @@ impl Budget {
         edits: bool,
         prompt: &str,
     ) -> Result<(), String> {
-        if edits || cwd != self.root {
+        if edits || real(cwd) != real(&self.root) {
             return Err("Team helpers must use plan mode in the current project root.".into());
         }
         if prompt.trim().is_empty() || prompt.chars().count() > 6000 {
             return Err("Send a focused question of 1–6000 characters.".into());
         }
-        let target = normalize_agent(target);
-        if self.limit == 0 || !self.remaining.iter().any(|id| Some(*id) == target) {
+        if !self.offers(target) {
             return Err("Helper unavailable or already used this turn. Continue locally.".into());
         }
         let question = prompt.trim().to_owned();
@@ -268,6 +312,7 @@ impl Budget {
             return Err("Already delegated this question. Reuse its result.".into());
         }
         self.questions.push(question);
+        let target = normalize_agent(target);
         self.remaining.retain(|id| Some(*id) != target);
         self.limit -= 1;
         Ok(())
@@ -297,16 +342,45 @@ mod tests {
         };
         let root = Path::new("/work");
         let settings = Settings::default();
-        let (mut one, rules) = choice().route(&settings, root, |id| id == "agy");
+        let (mut one, rules) = choice().route("codex", &settings, root, |id| id == "agy");
         assert!(!rules.contains("claude"));
         assert!(one.claim("claude", root, false, "Check it").is_err());
-        let (mut both, rules) = choice().route(&settings, root, |_| true);
+        let (mut both, rules) = choice().route("codex", &settings, root, |_| true);
         assert!(rules.contains("architecture"));
         both.claim("claude", root, false, "Check it").unwrap();
         assert!(both.claim("agy", root, false, " Check it ").is_err());
         both.claim("agy", root, false, "Test it").unwrap();
-        let (_, rules) = choice().route(&settings, root, |_| false);
+        let (_, rules) = choice().route("codex", &settings, root, |_| false);
         assert!(rules.contains("work alone"));
+    }
+
+    #[test]
+    fn every_agent_can_lead_the_others_but_never_itself() {
+        let choice = |hosted| TeamChoice {
+            hosted,
+            helpers: ["claude", "codex", "agy"].map(String::from).to_vec(),
+            mode: Mode::Parallel,
+        };
+        let root = Path::new("/work");
+        let settings = Settings::default();
+        for (lead, helpers) in [
+            ("claude", vec!["codex", "agy"]),
+            ("codex", vec!["claude", "agy"]),
+            ("agy", vec!["claude", "codex"]),
+            ("local", vec!["claude", "codex", "agy"]),
+        ] {
+            for hosted in [false, true] {
+                let (mut budget, rules) = choice(hosted).route(lead, &settings, root, |_| true);
+                assert_eq!(budget.trace.lock().unwrap().eligible, helpers);
+                assert!(rules.contains(&format!("({})", helpers.join(", "))));
+                assert!(budget.claim(lead, root, false, "Myself").is_err());
+                assert!(budget.leads(lead, &root.join("src")));
+                assert!(!budget.leads(lead, Path::new("/work-2")));
+                budget.claim(helpers[0], root, false, "One").unwrap();
+                budget.claim(helpers[1], root, false, "Two").unwrap();
+                assert!(helpers.iter().all(|id| !budget.offers(id)));
+            }
+        }
     }
 
     #[test]
@@ -350,7 +424,7 @@ mod tests {
         };
         let prepare = |hosted| {
             choice(hosted)
-                .prepare(&Settings::default(), Path::new("/work"))
+                .prepare("codex", &Settings::default(), Path::new("/work"))
                 .0
         };
         let off = prepare(false);
@@ -397,14 +471,14 @@ mod tests {
         };
         let settings = Settings::default();
         let root = Path::new("/work");
-        let (mut b, _) = choice.prepare(&settings, root);
+        let (mut b, _) = choice.prepare("codex", &settings, root);
         assert!(b.claim("agy", root, true, "test").is_err());
         assert!(b.claim("agy", Path::new("/other"), false, "test").is_err());
         assert!(b.claim("agy", root, false, &"x".repeat(6001)).is_err());
         assert!(b.claim("gemini", root, false, "test").is_ok());
         assert!(b.claim("agy", root, false, "test").is_err());
         assert!(b.claim("claude", root, false, "review").is_ok());
-        let (mut fresh, _) = choice.prepare(&settings, root);
+        let (mut fresh, _) = choice.prepare("codex", &settings, root);
         assert!(fresh.claim("agy", root, false, "test").is_ok());
     }
 
@@ -415,17 +489,17 @@ mod tests {
                 .unwrap();
         let mut settings = Settings::default();
         let root = Path::new("/work");
-        let (mut b, _) = choice.prepare(&settings, root);
+        let (mut b, _) = choice.prepare("codex", &settings, root);
         assert_eq!(b.tier(Some("deep")).unwrap(), Tier::Fast);
         assert!(b.tier(Some("arbitrary")).is_err());
         assert!(b.claim("codex", root, false, "test").is_err());
         assert!(b.claim("claude", root, false, "review").is_ok());
         assert!(b.claim("agy", root, false, "test").is_err());
         settings.team_targets.insert("claude".into(), None);
-        let (mut b, _) = choice.prepare(&settings, root);
+        let (mut b, _) = choice.prepare("codex", &settings, root);
         assert!(b.claim("claude", root, false, "test").is_err());
         settings.team_enabled = false;
-        let (mut b, _) = choice.prepare(&settings, root);
+        let (mut b, _) = choice.prepare("codex", &settings, root);
         assert!(b.claim("agy", root, false, "test").is_err());
     }
 }

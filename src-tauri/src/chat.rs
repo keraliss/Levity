@@ -42,6 +42,17 @@ pub enum Agent {
     Agy,
 }
 
+impl Agent {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatConfig {
@@ -301,6 +312,9 @@ pub struct StoredConversation {
     /// The state of the project's pull request switch that the agent was last told.
     #[serde(default)]
     pub auto_pr: Option<bool>,
+    /// The team rules that the agent was last told in a message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_rules: Option<String>,
     /// Prompt tokens of the last model call (local agents), for auto-compaction.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_tokens: Option<u64>,
@@ -517,6 +531,9 @@ struct ClaudeProcess {
     decisions: mpsc::UnboundedReceiver<(String, String, Decision)>,
     commands: mpsc::UnboundedReceiver<ClaudeCommand>,
     requests: u64,
+    /// The process keeps one credential; every message brings a new budget. What is left of it stays
+    /// valid between messages, for background subagents.
+    team: Option<crate::mcp::TeamLease>,
     _pid: PidGuard,
 }
 
@@ -607,6 +624,8 @@ pub fn with_network_hint(agent: Agent, error: String) -> String {
 #[derive(Default)]
 struct TurnProgress {
     team: Option<crate::team::Trace>,
+    /// The local agent's credential for this message's team.
+    team_authorization: Option<String>,
     resumed_codex: bool,
     cached: Option<u64>,
     api_key: bool,
@@ -783,6 +802,41 @@ impl Turn {
             self.cwd.display()
         )
     }
+
+    /// The budget of this message and the rules that go with it, when `lead` has a team.
+    fn lead_team(
+        &self,
+        team: Option<crate::team::TeamChoice>,
+        lead: Agent,
+    ) -> Option<(crate::team::Budget, String)> {
+        self.mcp.as_ref()?;
+        let (budget, rules) = team?.route(lead.name(), &self.settings, &self.cwd, |id| {
+            crate::mcp::CliAgentDelegate::resolve_binary(id, &self.settings).is_ok()
+        });
+        lock(&self.progress).team = Some(budget.trace.clone());
+        Some((budget, rules))
+    }
+
+    /// `text` with the team rules in front, for a CLI whose system prompt cannot change per message.
+    /// They are repeated only when they differ from what the conversation was last told.
+    fn with_team(&self, text: String, rules: Option<&str>, new_conversation: bool) -> String {
+        let Some(rules) = rules else { return text };
+        let mut data = self.data();
+        if text.trim_start().starts_with('/') {
+            // A command goes as it is, and may drop the rules from the context (`/compact`).
+            data.team_rules = None;
+            return text;
+        }
+        if data.team_rules.replace(rules.to_owned()).as_deref() == Some(rules) && !new_conversation
+        {
+            return text;
+        }
+        format!(
+            "<levity_team>\n{rules}\n\nThese replace earlier Levity team rules and apply to every user message, each with a fresh allowance, until new ones arrive. Project folder (`cwd` for ask_agent): {}\n</levity_team>\n\n{text}",
+            self.cwd.display()
+        )
+    }
+
     fn notice(&self, level: Level, text: String) {
         self.data().items.push(ChatItem::Notice {
             level,
@@ -1382,6 +1436,7 @@ impl ChatManager {
                     codex_thread: None,
                     agy_conversation: None,
                     auto_pr: None,
+                    team_rules: None,
                     context_tokens: None,
                     created_at: now,
                     updated_at: now,
@@ -1465,13 +1520,13 @@ impl ChatManager {
             };
             let outcome = match agent {
                 Agent::Local => tokio::select! {
-                    result = run_turn(&turn, &path) => result.map_err(Some),
+                    result = run_turn(&turn, &path, team) => result.map_err(Some),
                     _ = cancel.cancelled() => Err(None),
                 },
                 // The CLIs are interrupted through their protocol, not by dropping the future.
-                Agent::Claude => claude_turn(&turn, &text, &images, &cancel).await,
+                Agent::Claude => claude_turn(&turn, &text, &images, &cancel, team).await,
                 Agent::Codex => codex_turn(&turn, &text, &images, &cancel, team).await,
-                Agent::Agy => agy_turn(&turn, &text, &images, &cancel).await,
+                Agent::Agy => agy_turn(&turn, &text, &images, &cancel, team).await,
             };
             if let (Ok(()), Some(before)) = (&outcome, before)
                 && let Some(after) = pull_request::snapshot(turn.cwd.clone()).await
@@ -2095,7 +2150,20 @@ async fn serve(
     Ok((served, Some(turn.runtime.busy())))
 }
 
-async fn run_turn(turn: &Turn, path: &Path) -> Result<(), String> {
+async fn run_turn(
+    turn: &Turn,
+    path: &Path,
+    team: Option<crate::team::TeamChoice>,
+) -> Result<(), String> {
+    let team = turn
+        .lead_team(team, Agent::Local)
+        .zip(turn.mcp.as_ref())
+        .map(|((budget, rules), bridge)| {
+            let lease = bridge.team_lease();
+            lease.set(budget);
+            lock(&turn.progress).team_authorization = Some(lease.authorization.clone());
+            (lease, rules)
+        });
     let turn_has_images = matches!(
         turn.data().messages.last(),
         Some(Message::User { images, .. }) if !images.is_empty()
@@ -2128,6 +2196,12 @@ async fn run_turn(turn: &Turn, path: &Path) -> Result<(), String> {
         );
         if config.tools
             && let Some(rules) = turn.guidelines()
+        {
+            system.push_str("\n\n");
+            system.push_str(rules);
+        }
+        if config.tools
+            && let Some((_, rules)) = &team
         {
             system.push_str("\n\n");
             system.push_str(rules);
@@ -2671,6 +2745,10 @@ async fn run_tool(turn: &Turn, config: &ChatConfig, call: ToolCall) {
                 cwd: turn.cwd.clone(),
                 client: turn.client.clone(),
                 delegate: turn.mcp.as_ref().map(|b| b.delegate().clone()),
+                team: turn
+                    .mcp
+                    .clone()
+                    .zip(lock(&turn.progress).team_authorization.clone()),
             };
             let result = tools::execute(&call.name, &call.arguments, &ctx).await;
             let status = if result.ok {
@@ -2720,6 +2798,7 @@ impl ClaudeProcess {
         key: Vec<String>,
         resuming: bool,
         live: LiveOptions,
+        team: Option<crate::mcp::TeamLease>,
     ) -> Self {
         let (decide, decisions) = mpsc::unbounded_channel();
         let (command_tx, commands) = mpsc::unbounded_channel();
@@ -2738,6 +2817,7 @@ impl ClaudeProcess {
             decisions,
             commands,
             requests: 0,
+            team,
         }
     }
 
@@ -2987,6 +3067,7 @@ async fn claude_turn(
     text: &str,
     images: &[Image],
     cancel: &CancellationToken,
+    team: Option<crate::team::TeamChoice>,
 ) -> Result<(), Option<String>> {
     let config = turn.data().config.clone();
     let binary = turn.cli_binary("claude").map_err(Some)?;
@@ -3018,7 +3099,12 @@ async fn claude_turn(
     }
     if slot.is_none() {
         let resume = turn.data().claude_session.clone();
-        let mcp_cfg = turn.mcp.as_ref().map(|b| b.claude_mcp_config(&turn.cwd));
+        let lease = turn.mcp.as_ref().map(|b| b.team_lease());
+        let mcp_cfg = turn
+            .mcp
+            .as_ref()
+            .zip(lease.as_ref())
+            .map(|(b, lease)| b.claude_mcp_config_as(&lease.authorization, &turn.cwd));
         let args = claude_cli::args_with_mcp(
             &mode,
             &model,
@@ -3037,13 +3123,27 @@ async fn claude_turn(
             requests: 0,
             pending_modes: 0,
         };
-        *slot = Some(ClaudeProcess::new(turn, proc, key, resume.is_some(), live));
+        *slot = Some(ClaudeProcess::new(
+            turn,
+            proc,
+            key,
+            resume.is_some(),
+            live,
+            lease,
+        ));
     }
     let Some(claude) = slot.as_mut() else {
         return Err(Some("Claude did not start".into()));
     };
     let new_conversation = turn.data().claude_session.is_none();
-    let text = &turn.with_rules(text, new_conversation);
+    let mut rules = None;
+    if let (Some((budget, text)), Some(lease)) = (turn.lead_team(team, Agent::Claude), &claude.team)
+    {
+        lease.set(budget);
+        rules = Some(text);
+    }
+    let text = turn.with_rules(text, new_conversation);
+    let text = &turn.with_team(text, rules.as_deref(), new_conversation);
     // A reused process may still run with an older permission mode or model.
     let end = match claude.live.sync(&mut claude.proc, &mode, &model).await {
         Ok(()) => drive_claude(turn, claude, ClaudeStart::User(text, images), cancel).await,
@@ -3394,12 +3494,11 @@ async fn codex_turn(
         .unwrap_or_default();
     let mut guidelines = turn.guidelines().map(str::to_owned);
     let mut lease = None;
-    if let (Some(choice), Some(bridge)) = (team, turn.mcp.as_ref()) {
-        let (budget, instructions) = choice.route(&turn.settings, &turn.cwd, |id| {
-            crate::mcp::CliAgentDelegate::resolve_binary(id, &turn.settings).is_ok()
-        });
-        lock(&turn.progress).team = Some(budget.trace.clone());
-        let scoped = bridge.team_lease(budget);
+    if let (Some((budget, instructions)), Some(bridge)) =
+        (turn.lead_team(team, Agent::Codex), turn.mcp.as_ref())
+    {
+        let scoped = bridge.team_lease();
+        scoped.set(budget);
         for (name, value) in &mut mcp_headers {
             if name == "Authorization" {
                 value.clone_from(&scoped.authorization);
@@ -3548,6 +3647,7 @@ async fn agy_turn(
     text: &str,
     images: &[Image],
     cancel: &CancellationToken,
+    team: Option<crate::team::TeamChoice>,
 ) -> Result<(), Option<String>> {
     if !images.is_empty() {
         const NO_IMAGES: &str = "Antigravity can't receive images from Levity yet";
@@ -3570,6 +3670,16 @@ async fn agy_turn(
         _ => turn.settings.agy_auto_approve,
     };
     let prompt = turn.with_rules(text, conversation.is_none());
+    let team =
+        turn.lead_team(team, Agent::Agy)
+            .zip(turn.mcp.as_ref())
+            .map(|((budget, rules), bridge)| {
+                let lease = bridge.team_lease();
+                lease.set(budget);
+                (lease, rules)
+            });
+    let rules = team.as_ref().map(|(_, rules)| rules.as_str());
+    let prompt = turn.with_team(prompt, rules, conversation.is_none());
     let args = agy_cli::args(&agy_cli::AgyOptions {
         prompt: &prompt,
         conversation: conversation.as_deref(),
@@ -4759,6 +4869,104 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
         assert_eq!(turn.with_rules("more", false), "more");
         pull_request::set_enabled(&dir, false).unwrap();
         assert!(turn.with_rules("x", false).contains("are OFF"));
+        bridge.shutdown();
+    }
+
+    /// Records each message and asks Antigravity twice through the MCP config it was started with.
+    const LEADING_CLAUDE: &str = r#"
+import sys, json, os, urllib.request
+here = os.path.dirname(sys.argv[0])
+server = json.loads(sys.argv[sys.argv.index("--mcp-config") + 1])["mcpServers"]["levity"]
+def ask(prompt):
+    body = {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_agent","arguments":{"agent":"agy","prompt":prompt}}}
+    req = urllib.request.Request(server["url"], json.dumps(body).encode(), {**server["headers"], "Content-Type":"application/json"})
+    return json.loads(urllib.request.urlopen(req).read())["result"]
+def out(v):
+    sys.stdout.write(json.dumps(v) + "\n"); sys.stdout.flush()
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("type") == "control_request":
+        out({"type":"control_response","response":{"subtype":"success","request_id":msg["request_id"],"response":{}}})
+        continue
+    content = msg["message"]["content"]
+    text = content if isinstance(content, str) else " ".join(b.get("text","") for b in content)
+    replies = [ask("one"), ask("two")]
+    open(os.path.join(here, "log"), "a").write(json.dumps({"pid":os.getpid(),"text":text,"errors":[r["isError"] for r in replies]}) + "\n")
+    out({"type":"system","subtype":"init","session_id":"sess-1"})
+    out({"type":"result","subtype":"success","is_error":False,"usage":{}})
+"#;
+
+    #[tokio::test]
+    async fn claude_leads_a_team_with_a_fresh_budget_for_every_message() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let manager = ChatManager::new(data.path());
+        manager.set_cli_path("claude", script(bin.path(), "claude", LEADING_CLAUDE));
+        let agy = script(
+            bin.path(),
+            "agy",
+            r#"
+import sys
+if sys.argv[1] == "models":
+    print("gemini-4-helium  Helium")
+else:
+    print('{"event":"result","result":{"response":"OK"}}')
+"#,
+        );
+        let settings = Settings {
+            agy_path: agy.to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        *lock(&manager.settings) = settings.clone();
+        let delegate = crate::mcp::CliAgentDelegate::new(Arc::new(move || settings.clone()), None);
+        let bridge = crate::mcp::McpBridge::start(Arc::new(delegate))
+            .await
+            .unwrap();
+        manager.set_mcp_bridge(bridge.clone());
+        let config = ChatConfig {
+            agent: Agent::Claude,
+            ..Default::default()
+        };
+        let id = manager.start(config, None).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink: Arc<dyn EventSink> = Arc::new(Collect(tx));
+        for (text, helpers) in [
+            ("first", serde_json::json!(["agy"])),
+            ("second", serde_json::json!(["agy"])),
+            ("alone", serde_json::json!([])),
+        ] {
+            let team = serde_json::json!({"mode": "balanced", "helpers": helpers});
+            manager
+                .send_with_team(
+                    serde_json::from_value(team).unwrap(),
+                    &id,
+                    text.into(),
+                    vec![],
+                    Some(project.path().to_owned()),
+                    sink.clone(),
+                )
+                .unwrap();
+            events_until_idle(&mut rx).await;
+        }
+        let log = std::fs::read_to_string(bin.path().join("log")).unwrap();
+        let log: Vec<Value> = log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let text = |i: usize| log[i]["text"].as_str().unwrap();
+        // One process, one helper call per message, and the rules only when they change.
+        assert!(log.iter().all(|l| l["pid"] == log[0]["pid"]));
+        assert_eq!(log[0]["errors"], serde_json::json!([false, true]));
+        assert_eq!(log[1]["errors"], serde_json::json!([false, true]));
+        assert_eq!(log[2]["errors"], serde_json::json!([true, true]));
+        assert!(text(0).contains("once per listed helper (agy)") && text(0).ends_with("first"));
+        assert_eq!(text(1), "second");
+        assert!(text(2).contains("Do not delegate") && text(2).ends_with("alone"));
+        // The transcript shows only what the user wrote.
+        let stored = manager.read_stored(&id).unwrap();
+        assert!(matches!(&stored.items[0], ChatItem::User { text, .. } if text == "first"));
+        manager.close(&id).unwrap();
         bridge.shutdown();
     }
 

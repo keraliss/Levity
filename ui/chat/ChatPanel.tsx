@@ -807,7 +807,9 @@ export const ChatPanel = memo(function ChatPanel({
   // The agent of a resumed conversation wins over the tab's.
   const kind: ChatAgent = config?.agent ?? agent;
   const isLocal = kind === "local";
-  const team = useTeam(kind === "codex" ? folder?.path : undefined, settings);
+  // A plain chat with a local model has no tools to ask anyone with.
+  const canLead = !isLocal || config?.tools === true;
+  const team = useTeam(canLead ? folder?.path : undefined, settings, kind);
   const kindRef = useRef<ChatAgent>(kind);
   kindRef.current = kind;
 
@@ -2314,8 +2316,8 @@ export const ChatPanel = memo(function ChatPanel({
               )}
             </>
           )}
-          {kind === "codex" && folder && (
-            <Team team={team} save={saveSettings} />
+          {canLead && folder && (
+            <Team team={team} name={agentNames[kind]} save={saveSettings} />
           )}
           <span className="composer-spacer" />
           {!isLocal && (

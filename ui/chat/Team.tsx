@@ -1,9 +1,20 @@
 import { useState, useSyncExternalStore, useEffect, useRef } from "react";
 import { Users } from "lucide-react";
-import { mcpBridgeInfo, type Settings } from "../chatApi";
+import { mcpBridgeInfo, type ChatAgent, type Settings } from "../chatApi";
 import "./team.css";
 
-import { read, restrict, type Choice, type Project } from "./teamPolicy";
+import {
+  members,
+  read,
+  restrict,
+  type Choice,
+  type Project,
+} from "./teamPolicy";
+const memberNames: Record<string, string> = {
+  claude: "Claude Code · direct",
+  codex: "Codex",
+  agy: "Antigravity",
+};
 const event = "levity-team-change";
 function subscribe(cb: () => void) {
   window.addEventListener(event, cb);
@@ -13,7 +24,12 @@ function subscribe(cb: () => void) {
     window.removeEventListener("storage", cb);
   };
 }
-export function useTeam(path: string | undefined, settings: Settings | null) {
+/** The project's team as `lead` sees it: everyone else in it can help. */
+export function useTeam(
+  path: string | undefined,
+  settings: Settings | null,
+  lead: ChatAgent,
+) {
   const key = "levity.team." + path;
   const raw = useSyncExternalStore(
     subscribe,
@@ -36,7 +52,9 @@ export function useTeam(path: string | undefined, settings: Settings | null) {
     window.dispatchEvent(new Event(event));
   }
   const helpers =
-    allowed && project.enabled ? project.helpers.filter(eligible) : [];
+    allowed && project.enabled
+      ? project.helpers.filter((id) => id !== lead && eligible(id))
+      : [];
   function take(): Choice | undefined {
     if (!path) return;
     if (once) setSolo(undefined);
@@ -49,6 +67,7 @@ export function useTeam(path: string | undefined, settings: Settings | null) {
     };
   }
   return {
+    lead,
     project,
     update,
     eligible,
@@ -90,9 +109,12 @@ export function TeamSwitch({
 
 export function Team({
   team,
+  name,
   save,
 }: {
   team: ReturnType<typeof useTeam>;
+  /** Display name of the leading agent. */
+  name: string;
   save: (change: Partial<Settings>) => Promise<unknown>;
 }) {
   const [saving, setSaving] = useState(false);
@@ -142,7 +164,7 @@ export function Team({
         className="tool-button"
         aria-label="Team Mode"
         aria-expanded={open}
-        title="Team Mode for Codex"
+        title={`Team Mode: ${name} leads`}
         onClick={() => setOpen(!open)}
       >
         <Users size={14} />
@@ -155,7 +177,7 @@ export function Team({
               : "Solo"}
       </button>
       {open && (
-        <div role="group" aria-label="Codex team" className="team-options">
+        <div role="group" aria-label={`${name} team`} className="team-options">
           <strong>Team Mode</strong>
           <TeamSwitch
             label="All projects"
@@ -179,40 +201,41 @@ export function Team({
           {allowed && project.enabled ? (
             <>
               <p>
-                Codex chooses a helper and model for independent checks. Helpers
-                receive project context and use their own quotas.
+                {name} leads and chooses a helper and model for independent
+                checks. Helpers receive project context and use their own
+                quotas.
               </p>
-              {["claude", "agy"].map((id) => {
-                const locked = !eligible(id);
-                const missing = available && !available.includes(id);
-                const name =
-                  id === "agy" ? "Antigravity" : "Claude Code · direct";
-                return (
-                  <TeamSwitch
-                    key={id}
-                    label={
-                      name +
-                      (locked
-                        ? " · Restricted"
-                        : missing
-                          ? " · Unavailable"
-                          : "")
-                    }
-                    checked={helpers.includes(id)}
-                    disabled={
-                      locked ||
-                      (!helpers.includes(id) && !available?.includes(id))
-                    }
-                    onChange={(on) =>
-                      update({
-                        helpers: on
-                          ? [...project.helpers, id]
-                          : project.helpers.filter((h) => h !== id),
-                      })
-                    }
-                  />
-                );
-              })}
+              {members
+                .filter((id) => id !== team.lead)
+                .map((id) => {
+                  const locked = !eligible(id);
+                  const missing = available && !available.includes(id);
+                  return (
+                    <TeamSwitch
+                      key={id}
+                      label={
+                        memberNames[id] +
+                        (locked
+                          ? " · Restricted"
+                          : missing
+                            ? " · Unavailable"
+                            : "")
+                      }
+                      checked={helpers.includes(id)}
+                      disabled={
+                        locked ||
+                        (!helpers.includes(id) && !available?.includes(id))
+                      }
+                      onChange={(on) =>
+                        update({
+                          helpers: on
+                            ? [...project.helpers, id]
+                            : project.helpers.filter((h) => h !== id),
+                        })
+                      }
+                    />
+                  );
+                })}
               {helpers.includes("agy") && (
                 <>
                   <TeamSwitch
@@ -228,7 +251,7 @@ export function Team({
                 </>
               )}
               {!helpers.some((id) => available?.includes(id)) && available && (
-                <p>No helpers available. Codex will work alone.</p>
+                <p>No helpers available. {name} will work alone.</p>
               )}
               <select
                 aria-label="Team strategy"
@@ -250,7 +273,7 @@ export function Team({
           ) : (
             <p>
               {allowed
-                ? "Codex works alone in this project."
+                ? `${name} works alone in this project.`
                 : "Delegation is off across Levity. Project choices are saved."}
             </p>
           )}

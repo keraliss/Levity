@@ -41,3 +41,34 @@ test("Solo applies to one message and restores the project team", async ({
       .toEqual({ mode: "economy", helpers });
   }
 });
+
+for (const [lead, helpers] of [
+  ["Claude", ["codex", "agy"]],
+  ["Codex", ["claude", "agy"]],
+  ["Antigravity", ["claude", "codex"]],
+] as const) {
+  test(`${lead} leads a team of the other agents`, async ({ page }) => {
+    await mockDesktop(page);
+    await page.goto("/");
+    await page.getByRole("button", { name: "New agent", exact: true }).click();
+    await page.getByRole("button", { name: `New ${lead}` }).click();
+    await page.getByRole("button", { name: "Team Mode", exact: true }).click();
+    const panel = page.getByRole("group", { name: / team$/ });
+    await expect(panel).toBeInViewport({ ratio: 1 });
+    for (const [id, name] of [
+      ["claude", /Claude Code/],
+      ["codex", /^Codex/],
+      ["agy", /^Antigravity/],
+    ] as const)
+      await expect(panel.getByRole("switch", { name })).toHaveCount(
+        (helpers as readonly string[]).includes(id) ? 1 : 0,
+      );
+    await page.keyboard.press("Escape");
+    const input = page.getByRole("textbox", { name: "Message", exact: true });
+    await input.fill("hi");
+    await input.press("Enter");
+    await expect
+      .poll(async () => (await calls(page, "chat_send"))[0]?.args.team?.helpers)
+      .toEqual(helpers);
+  });
+}
