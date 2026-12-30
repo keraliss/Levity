@@ -3,13 +3,16 @@ import { UsageHelp } from "./UsageHelp";
 import {
   agentName,
   byHour,
+  compact,
   count,
   displayValue,
   duration,
+  exactValue,
   folderName,
   formatUsd,
   group,
   highlights,
+  metricName,
   metrics,
   modelName,
   projectName,
@@ -202,7 +205,7 @@ export function Breakdown({
                     <b>{displayValue(total, cost)}</b>
                   </td>
                   <td>{formatUsd(total == null ? null : total / priced)}</td>
-                  <td title={count(tokens(list))}>{short(tokens(list))}</td>
+                  <td title={count(tokens(list))}>{compact(tokens(list))}</td>
                   <td>{count(list.length)}</td>
                   <td>{duration(list)}</td>
                 </tr>
@@ -220,14 +223,6 @@ export function Breakdown({
   );
 }
 
-const short = (n: number | null) =>
-  n == null
-    ? "—"
-    : n.toLocaleString(undefined, {
-        notation: "compact",
-        maximumFractionDigits: 1,
-      });
-
 /** At which time of day the requests ended, over all days of the selection. */
 export function Hours({ rows, metric }: { rows: Turn[]; metric: Metric }) {
   const hours = byHour(rows, metric);
@@ -238,6 +233,7 @@ export function Hours({ rows, metric }: { rows: Turn[]; metric: Metric }) {
         <b>
           Time of day <UsageHelp topic="Time of day" />
         </b>
+        <span>Bars show {metricName(metric)}</span>
       </div>
       <div
         className="usage-bars"
@@ -248,8 +244,8 @@ export function Hours({ rows, metric }: { rows: Turn[]; metric: Metric }) {
           <div
             key={hour}
             title={`${hour}:00–${hour + 1}:00 · ${
-              value == null ? "No requests" : displayValue(value, metric)
-            }`}
+              value == null ? "No requests" : exactValue(value, metric)
+            } ${value == null ? "" : metricName(metric)}`.trim()}
           >
             {hour % 6 === 0 && <small>{hour}:00</small>}
             <span style={{ height: (100 * (value ?? 0)) / peak + "%" }} />

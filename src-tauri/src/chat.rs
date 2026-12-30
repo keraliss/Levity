@@ -1963,12 +1963,11 @@ fn finish_turn(turn: &Turn, outcome: Result<(), Option<String>>, started: Instan
             },
         }
     };
-    let context_tokens = if progress.resumed_codex && record.input.is_some() {
-        let thread = turn.data().codex_thread.clone();
-        thread.and_then(|id| crate::usage::codex::resumed(&mut record, &id))
-    } else {
-        progress.context_tokens
-    };
+    let thread = turn.data().codex_thread.clone();
+    let context_tokens = thread
+        .and_then(|id| crate::usage::codex::complete(&mut record, &id))
+        // A resumed thread reports the total of all its turns.
+        .or(progress.context_tokens.filter(|_| !progress.resumed_codex));
     save(turn, path);
     if let Some(dir) = path.parent()
         && let Err(e) = crate::usage::append(dir, &record)
@@ -3695,6 +3694,10 @@ async fn agy_turn(
     drop(proc.stdin.take());
     let prefix = uuid::Uuid::new_v4().simple().to_string()[..8].to_owned();
     let mut mapper = AgyMapper::new(&turn.cwd, &prefix);
+    mapper.resumed = conversation.is_some();
+    if config.model.is_empty() {
+        lock(&turn.progress).model = agy_cli::configured_default_model().unwrap_or_default();
+    }
     let _pid = PidGuard::new(&turn.session.cli_pid, proc.pid);
     let mut done: Option<Option<String>> = None;
     let mut watch = CliWatch::new();

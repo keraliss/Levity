@@ -18,7 +18,9 @@ import {
   folderName,
   agentName,
   modelName,
+  compact,
   count,
+  exactValue,
   tokens,
   ranges,
   sum,
@@ -636,9 +638,9 @@ function Activity({
           )}
           <div className="usage-grid">
             {Object.entries({
-              "Reported tokens": count(reported),
-              Requests: filtered.length,
-              Sessions: sessions.length,
+              "Reported tokens": compact(reported),
+              Requests: count(filtered.length),
+              Sessions: count(sessions.length),
               "Time on requests": duration(filtered),
               ...(source === "api" || costs
                 ? { "API estimate": dollars(filtered) }
@@ -646,7 +648,15 @@ function Activity({
             }).map(([label, value]) => (
               <div key={label}>
                 {label} <UsageHelp topic={label} />
-                <strong>{value}</strong>
+                <strong
+                  title={
+                    label === "Reported tokens" && reported != null
+                      ? count(reported) + " tokens"
+                      : undefined
+                  }
+                >
+                  {value}
+                </strong>
                 {previous.length > 0 && compared[label] && (
                   <small title="Compared with the previous period">
                     {change(
@@ -714,7 +724,9 @@ function Activity({
                     title={
                       before.toLocaleDateString() +
                       " – " +
-                      until.toLocaleString()
+                      until.toLocaleString() +
+                      " · " +
+                      exactValue(measure(previous), metric)
                     }
                   >
                     {change(measure(filtered), measure(previous))} vs. previous
@@ -743,18 +755,18 @@ function Activity({
                         " · " +
                         (empty
                           ? "No requests"
-                          : displayValue(value, metric) + " " + metric) +
+                          : exactValue(value, metric) + " " + metric) +
                         segments
                           .map(
                             (a) =>
                               " · " +
                               a.name +
                               " " +
-                              displayValue(a.amount, metric),
+                              exactValue(a.amount, metric),
                           )
                           .join("") +
                         (previous.length
-                          ? " · previous " + displayValue(prior, metric)
+                          ? " · previous " + exactValue(prior, metric)
                           : "")
                       }
                     >
@@ -765,14 +777,7 @@ function Activity({
                               (Math.max(value, prior ?? 0) / scale) * 100 + "%",
                           }}
                         >
-                          {metric === "API cost" ||
-                          metric === "API value" ||
-                          metric === "Time"
-                            ? displayValue(value, metric)
-                            : value.toLocaleString(undefined, {
-                                notation: "compact",
-                                maximumFractionDigits: 1,
-                              })}
+                          {displayValue(value, metric)}
                         </b>
                       )}
                       {(bars.length <= 7 ||
@@ -807,7 +812,10 @@ function Activity({
                 {assistants.map((a) => (
                   <span key={a.id}>
                     <i style={{ background: "var(--dot-" + a.id + ")" }} />
-                    {a.name} <b>{displayValue(a.value, metric)}</b>
+                    {a.name}{" "}
+                    <b title={exactValue(a.value, metric)}>
+                      {displayValue(a.value, metric)}
+                    </b>
                   </span>
                 ))}
                 {previous.length > 0 && (
@@ -820,14 +828,13 @@ function Activity({
             </div>
             {range !== "Today" && <Hours rows={filtered} metric={metric} />}
           </div>
-          {filtered.some(
-            (t) => t.agent === "codex" && t.input == null && t.output == null,
-          ) && (
-            <p>
-              Some Codex requests have no verified token count. Their time and
-              request counts are included.
-            </p>
-          )}
+          {filtered.some((t) => t.input == null && t.output == null) &&
+            reported != null && (
+              <p>
+                Some requests have no token count, because the agent did not
+                report one. Their time and request counts are included.
+              </p>
+            )}
           {!reported && (
             <p>
               No tokens reported for this selection. Request counts and time are
@@ -889,7 +896,7 @@ function Activity({
                           .map(([m]) => m)
                           .join(", ")}
                       </td>
-                      <td>{list.length}</td>
+                      <td>{count(list.length)}</td>
                       <td>{duration(list)}</td>
                       <td>{count(tokens(list))}</td>
                       {(source === "api" || costs) && <td>{dollars(list)}</td>}

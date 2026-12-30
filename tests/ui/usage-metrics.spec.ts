@@ -7,7 +7,10 @@ import {
   projectName,
   chart,
   change,
+  compact,
+  count,
   displayValue,
+  exactValue,
   formatUsd,
   modelRate,
   simulatedApiCost,
@@ -34,6 +37,21 @@ const turn: Turn = {
   apiEstimate: null,
 };
 const limits = { menu: true, quota: 20, budget: 10 };
+
+test("token numbers are short on screen, exact in titles and a dash without data", () => {
+  expect(
+    [950, 18_840, 1_634_292, 163_342_922, 1_200_000_000].map(compact),
+  ).toEqual(["950", "18.8K", "1.63M", "163M", "1.2B"]);
+  expect(count(163_342_922)).toBe("163,342,922");
+  expect(displayValue(163_342_922, "Tokens")).toBe("163M");
+  expect(exactValue(163_342_922, "Tokens")).toBe("163,342,922");
+  expect(displayValue(1234, "Requests")).toBe("1,234");
+  expect([compact(null), count(null), exactValue(null, "Tokens")]).toEqual([
+    "—",
+    "—",
+    "—",
+  ]);
+});
 
 test("trends align local periods and exclude the remainder of yesterday", () => {
   const earlier = { ...turn, ended: +new Date(2026, 1, 28, 12), input: 50 };
