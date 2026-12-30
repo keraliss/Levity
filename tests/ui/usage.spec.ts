@@ -50,13 +50,27 @@ test("Usage separates account quotas and API estimates from project activity", a
     (window as any).__test.usageHistory = [
       row,
       row,
-      { ...row, session: "other", project: "/b", apiEstimate: 0.42 },
+      {
+        ...row,
+        agent: "codex",
+        session: "other",
+        project: "/b",
+        apiEstimate: 0.42,
+      },
       { ...row, ended: Date.now() - 15 * 86400000 },
     ];
   });
   await page.getByRole("button", { name: "Refresh", exact: true }).click();
   const totals = page.locator(".usage strong");
   await expect(totals).toHaveText(["450", "3", "2", "1m 30s", "$0.42"]);
+  await expect(page.locator(".usage-summary")).toContainText(
+    "3 requests in 2 conversations · 1 active day",
+  );
+  await expect(
+    page.getByLabel("Requests over time").locator(".usage-stack i"),
+  ).toHaveCount(2);
+  await expect(page.locator(".usage-axis")).toContainText("Claude 2");
+  await expect(page.locator(".usage-axis")).toContainText("Codex 1");
   const help = page.getByRole("button", { name: "About Reported tokens" });
   await help.hover();
   await expect(page.getByRole("tooltip")).toContainText("small pieces of text");

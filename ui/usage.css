@@ -357,3 +357,50 @@
   background: var(--island-surface);
   margin-right: 6px;
 }
+.plan-limit b {
+  white-space: nowrap;
+}
+.usage-summary {
+  font-size: 18px;
+  color: var(--text-primary);
+  margin: 20px 0 12px;
+}
+.usage-summary span {
+  color: var(--text-secondary);
+  font-weight: 400;
+}
+.usage-trend {
+  padding: 14px 18px;
+  background: var(--island-surface);
+  border-radius: 10px;
+}
+.usage-trend .usage-controls {
+  margin: 0;
+}
+.usage-bars .usage-stack {
+  background: transparent;
+  display: flex;
+  flex-direction: column-reverse;
+  overflow: hidden;
+}
+.usage-trend .usage-axis {
+  justify-content: center;
+  gap: 12px 20px;
+  flex-wrap: wrap;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+.usage-axis i {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  margin-right: 6px;
+  background: var(--text-muted);
+}
+@media (max-width: 740px) {
+  .usage .usage-grid {
+    grid-template-columns: repeat(auto-fit, minmax(min(240px, 100%), 1fr));
+    grid-auto-flow: row;
+  }
+}
