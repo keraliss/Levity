@@ -63,6 +63,9 @@ pub enum Approval {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
+    pub team_enabled: bool,
+    /// Missing key allows all projects, null disables, an absolute path reserves one root.
+    pub team_targets: std::collections::BTreeMap<String, Option<PathBuf>>,
     pub providers: Vec<Provider>,
     pub default_provider: String,
     pub default_model: String,
@@ -149,6 +152,8 @@ pub fn default_providers() -> Vec<Provider> {
 impl Default for Settings {
     fn default() -> Self {
         Settings {
+            team_enabled: true,
+            team_targets: Default::default(),
             providers: default_providers(),
             default_provider: LOCAL_PROVIDER.into(),
             default_model: String::new(),

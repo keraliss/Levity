@@ -106,6 +106,7 @@ import { sha256Hex } from "./sha256";
 import { THEMES, applyTheme, loadTheme, type ThemeId } from "./themes";
 import "./styles.css";
 import "./themes.css";
+import "./workspace.css";
 
 type Change = { path: string; x: string; y: string };
 type Tab = {
@@ -668,6 +669,13 @@ function App() {
   const historyByProject = useRef(new Map<string, DefinitionLocation[]>());
   const editorMemory = useRef(new Map<string, EditorMemory>());
   const [focusMode, setFocusMode] = useState(false);
+  const projectStrip = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    projectStrip.current?.querySelector(".selected")?.scrollIntoView({
+      block: "nearest",
+      inline: "nearest",
+    });
+  }, [folder?.path, projects.length]);
   const tabStrip = useRef<HTMLDivElement>(null);
   const [activeView, setActiveView] = useState<string | null>(null);
   const projectTabs = tabs.filter(
@@ -2209,7 +2217,7 @@ function App() {
         if (key === "j") setLayout((l) => ({ ...l, terminal: !l.terminal }));
         if (key === "t") {
           if (e.shiftKey) setMenu(true);
-          else addTab(tabs.find((t) => t.id === active)?.kind || "Claude");
+          else newSession();
         }
         if (key === "p") void openQuick();
         if (key === "w") {
@@ -2348,6 +2356,8 @@ function App() {
       tabs.slice(0, tabs.indexOf(tab) + 1).filter((t) => t.kind === tab.kind)
         .length
     }`;
+  const newSession = () =>
+    addTab(tabs.find((t) => t.id === active)?.kind ?? "Claude");
   const touchedBy = (path: string) =>
     projectTabs.filter((t) => touched[t.id]?.includes(path));
   const touchedAll = new Set(projectTabs.flatMap((t) => touched[t.id] ?? []));
@@ -2358,6 +2368,58 @@ function App() {
   const unstaged = settled.filter((c) => c.y !== " " || c.x === "?");
   const filesPanel = (
     <section className="panel files-panel">
+      {folder && !searchingFiles && (
+        <nav className="session-nav" aria-label="Project sessions">
+          <button onClick={newSession}>
+            <Plus size={15} /> New session <kbd>{shortcut("⌘T")}</kbd>
+          </button>
+          <button onClick={() => setHistory(true)}>
+            <History size={15} /> Past sessions
+          </button>
+          <details open>
+            <summary>
+              Projects <small>{projects.length}</small>
+            </summary>
+            {projects.map((p) => (
+              <div key={p.path}>
+                <button
+                  title={p.path}
+                  aria-current={folder.path === p.path}
+                  onClick={() => void switchProjectTab(p)}
+                >
+                  {folder.path === p.path ? (
+                    <FolderOpen size={15} />
+                  ) : (
+                    <FolderIcon size={15} />
+                  )}
+                  <span>{p.name}</span>
+                </button>
+                {folder.path === p.path &&
+                  projectTabs.map((t) => (
+                    <button
+                      key={t.id}
+                      className="session-link"
+                      aria-label={"Resume " + tabLabel(t)}
+                      aria-current={!viewer && active === t.id}
+                      title={tabLabel(t)}
+                      onClick={() => {
+                        setActive(t.id);
+                        setViewer(null);
+                      }}
+                    >
+                      <span>{tabLabel(t)}</span>
+                      {t.terminal ? (
+                        <TerminalSquare size={13} />
+                      ) : (
+                        <i className={"agent-dot " + agentOf(t.kind)} />
+                      )}
+                    </button>
+                  ))}
+              </div>
+            ))}
+          </details>
+        </nav>
+      )}
       <div className="panel-heading">
         <div role="tablist" aria-label="Project explorer">
           <button
@@ -2812,6 +2874,25 @@ function App() {
           </div>
         )}
       </div>
+      {folder && projectTabs.length > 0 && (
+        <button
+          className="activity-preview"
+          aria-label="View activity across projects"
+          onClick={() => setActivityOpen(true)}
+        >
+          <span>Activity</span>
+          {projectTabs.map((t) => (
+            <span key={t.id}>
+              <i className={"agent-dot " + agentOf(t.kind)} />
+              <span>{tabLabel(t)}</span>
+              <small>
+                {(t.terminal ? sessionStates[t.id] : chatStates[t.id]) ||
+                  "idle"}
+              </small>
+            </span>
+          ))}
+        </button>
+      )}
       <div className="commit-box">
         <div className="commit-stage-bar">
           <button
@@ -3015,10 +3096,10 @@ function App() {
     <div className="app">
       <header className="topbar">
         <div className="brand">
-          <div className="brand-mark">
-            l<span>↗</span>
-          </div>
-          levity<span className="alpha">BETA</span>
+          <svg className="brand-mark" viewBox="0 0 20 20" aria-hidden="true">
+            <path fill="currentColor" d="M5.5 4H9v9h6.5v3h-7a3 3 0 0 1-3-3Z" />
+          </svg>
+          Levity
         </div>
         <div className="workspace-menu">
           <button
@@ -3033,7 +3114,7 @@ function App() {
             }}
           >
             <FolderIcon size={14} />
-            {folder?.name || "Open a project"}
+            <span>{folder?.name || "Open a project"}</span>
             <ChevronDown size={12} />
           </button>
           {folderMenu && (
@@ -3137,6 +3218,7 @@ function App() {
         </div>
         {projects.length > 0 && (
           <div
+            ref={projectStrip}
             className="project-tabs"
             role="tablist"
             aria-label="Open projects"
@@ -3179,15 +3261,17 @@ function App() {
                 </div>
               );
             })}
-            <button
-              className="project-tab-add"
-              title="Open another project in a new tab"
-              aria-label="Open another project in a new tab"
-              onClick={() => void openProjectTab()}
-            >
-              <Plus size={13} />
-            </button>
           </div>
+        )}
+        {projects.length > 0 && (
+          <button
+            className="project-tab-add"
+            title="Open another project in a new tab"
+            aria-label="Open another project in a new tab"
+            onClick={() => void openProjectTab()}
+          >
+            <Plus size={15} />
+          </button>
         )}
         <div className="topbar-right">
           <div className="theme-picker">
@@ -3251,8 +3335,6 @@ function App() {
           >
             Commands <kbd>{shortcut("⌘ K")}</kbd>
           </button>
-          <span className="local-dot" />
-          Local workspace
           <button
             title={`Focus mode (${shortcut("⌘⇧M")})`}
             aria-pressed={focusMode}
@@ -3391,7 +3473,6 @@ function App() {
                 </div>
               )}
             </div>
-            <span className="tab-trailing">SHARED FOLDER</span>
           </div>
           <div className="chat-area">
             {folder &&
@@ -3728,20 +3809,23 @@ function App() {
                   <span>
                     {tabs.find((t) => t.id === active)?.kind ||
                       "No agent selected"}
-                    <ChevronDown size={11} />
                   </span>
                 </div>
                 <div className="welcome">
-                  <div className="welcome-icon">
-                    <Sparkles size={25} strokeWidth={1.3} />
-                  </div>
-                  <div className="eyebrow">A LITTLE LESS FRICTION.</div>
-                  <h1>Room to build.</h1>
-                  <p>
-                    Your files, agents, and terminal.
-                    <br />
-                    One folder. One place to think.
-                  </p>
+                  <header className="launch-heading">
+                    <div className="eyebrow">LEVITY WORKSPACE</div>
+                    <h1>Room to build.</h1>
+                    <svg viewBox="0 0 180 80" aria-hidden="true">
+                      {Array.from({ length: 10 }, (_, i) => (
+                        <path
+                          key={i}
+                          d="M0 50 Q45 50 70 22 T126 24 T180 10"
+                          transform={`translate(0 ${i * 3})`}
+                          opacity={1 - i * 0.09}
+                        />
+                      ))}
+                    </svg>
+                  </header>
                   <div className="welcome-actions">
                     <button onClick={() => void openFolder()}>
                       <FolderOpen size={17} />
@@ -3819,16 +3903,8 @@ function App() {
                       </div>
                     </div>
                   )}
-                  <div className="preview-note">
-                    Claude, Codex, Antigravity and local models chat natively
-                    here. Open any agent in a terminal tab when you want its
-                    interactive CLI.
-                  </div>
                 </div>
-                <div
-                  className="agent-launch"
-                  hidden={!folder && recents.length > 0}
-                >
+                <div className="agent-launch" hidden={!folder}>
                   <button
                     className="commit"
                     disabled={!tabs.length}
@@ -4486,7 +4562,7 @@ function App() {
             {settingsTab === "usage" ? (
               <Usage {...usage} />
             ) : settingsTab === "models" ? (
-              <ModelSettings onError={report} />
+              <ModelSettings onError={report} project={folder?.path} />
             ) : (
               <>
                 <p>Panel layout is remembered on this device.</p>

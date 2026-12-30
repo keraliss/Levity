@@ -178,6 +178,7 @@ export function chart(
     until,
     bars: [...buckets].map(([k, items]) => ({
       label: labels.get(k),
+      items,
       value: measure(items),
       prior: measure(baseline.get(k) ?? []),
       empty: !items.length,

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { Plus, X } from "lucide-react";
 import {
   SETTINGS_SAVED,
@@ -88,7 +88,13 @@ function ModelSelect({
   );
 }
 
-export function ModelSettings({ onError }: { onError: (e: string) => void }) {
+export function ModelSettings({
+  onError,
+  project,
+}: {
+  project?: string;
+  onError: (e: string) => void;
+}) {
   const [draft, setDraft] = useState<Settings | null>(null);
   const [bridge, setBridge] = useState<McpBridgeInfo | null>(null);
   const [agentModels, setAgentModels] = useState<
@@ -125,6 +131,9 @@ export function ModelSettings({ onError }: { onError: (e: string) => void }) {
     try {
       await settingsSet(draft);
       setDraft(await settingsGet());
+      mcpBridgeInfo()
+        .then(setBridge)
+        .catch(() => {});
       setSaved(true);
       window.dispatchEvent(new Event(SETTINGS_SAVED));
     } catch (e) {
@@ -445,6 +454,56 @@ export function ModelSettings({ onError }: { onError: (e: string) => void }) {
         Changes to Claude, Codex, and Antigravity options apply to newly started
         tabs, not ones already running.
       </p>
+      <div className="form-section">TEAM MODE</div>
+      <p className="form-hint">
+        Agents can send project context to other providers through Levity and
+        use their quotas. These settings apply to new delegations across all
+        windows. Direct chats stay available. Reservations require both agents
+        to report the same project root.
+      </p>
+      <div className="form-grid">
+        <label htmlFor="team-mode">Allow delegation</label>
+        <select
+          id="team-mode"
+          value={draft.teamEnabled === false ? "off" : "on"}
+          onChange={(e) => set({ teamEnabled: e.target.value === "on" })}
+        >
+          <option value="on">On</option>
+          <option value="off">Off</option>
+        </select>
+        {Object.entries({
+          claude: "Claude Code",
+          codex: "Codex",
+          agy: "Antigravity",
+        }).map(([id, name]) => {
+          const rule = draft.teamTargets?.[id];
+          return (
+            <Fragment key={id}>
+              <label htmlFor={`team-${id}`}>{name}</label>
+              <select
+                id={`team-${id}`}
+                style={{ minWidth: 0 }}
+                disabled={draft.teamEnabled === false}
+                value={rule === null ? "off" : (rule ?? "all")}
+                onChange={(e) => {
+                  const teamTargets = { ...draft.teamTargets };
+                  const value = e.target.value;
+                  if (value === "all") delete teamTargets[id];
+                  else teamTargets[id] = value === "off" ? null : value;
+                  set({ teamTargets });
+                }}
+              >
+                <option value="all">All projects</option>
+                <option value="off">Off</option>
+                {rule && rule !== project && (
+                  <option value={rule}>Only in {rule}</option>
+                )}
+                {project && <option value={project}>Only in {project}</option>}
+              </select>
+            </Fragment>
+          );
+        })}
+      </div>
       {bridge && (
         <>
           <div className="form-section">AGENT-TO-AGENT MCP BRIDGE</div>

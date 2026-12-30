@@ -1,4 +1,5 @@
 //! One local record per finished turn, independent of conversation retention.
+pub mod codex;
 use crate::chat::Agent;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -26,12 +27,24 @@ pub struct Record {
     pub model: String,
     pub ended: u64,
     pub ms: u64,
+    #[serde(default)]
+    pub per_turn: bool,
     pub input: Option<u64>,
     pub cached: Option<u64>,
     pub output: Option<u64>,
     #[serde(default)]
     pub billing: Billing,
     pub api_estimate: Option<f64>,
+}
+
+impl Record {
+    pub fn hide_unverified(&mut self) {
+        if self.agent == Agent::Codex && !self.per_turn {
+            self.input = None;
+            self.cached = None;
+            self.output = None;
+        }
+    }
 }
 
 static ACCESS: Mutex<()> = Mutex::new(());
@@ -92,13 +105,14 @@ fn open(dir: &Path, append: bool) -> io::Result<Option<fs::File>> {
     Ok(Some(file))
 }
 
-fn read(dir: &Path, days: u32) -> io::Result<Vec<Record>> {
+fn read(dir: &Path, days: u32, repair: bool) -> io::Result<Vec<Record>> {
     let Some(file) = open(dir, false)? else {
         return Ok(vec![]);
     };
     let cutoff = crate::chat::now_ms().saturating_sub(u64::from(days) * 86_400_000);
     let mut rows = Vec::new();
     let mut expired = false;
+    let mut malformed = false;
     for line in io::BufReader::new(file).lines() {
         if let Ok(row) = serde_json::from_str::<Record>(&line?) {
             if days > 0 && row.ended < cutoff {
@@ -106,24 +120,32 @@ fn read(dir: &Path, days: u32) -> io::Result<Vec<Record>> {
             } else {
                 rows.push(row)
             }
+        } else {
+            malformed = true;
         }
     }
-    if expired {
-        let mut bytes = Vec::new();
-        for row in &rows {
-            serde_json::to_writer(&mut bytes, row)?;
-            bytes.push(b'\n');
-        }
-        crate::chat::write_private(&dir.join(LOG), &bytes).map_err(io::Error::other)?;
+    let corrected = repair && codex::repair(dir, &mut rows);
+    // A correction must not discard malformed or partially written records.
+    if expired || (corrected && !malformed) {
+        rewrite(dir, &rows)?;
     }
     Ok(rows)
+}
+
+fn rewrite(dir: &Path, rows: &[Record]) -> io::Result<()> {
+    let mut bytes = Vec::new();
+    for row in rows {
+        serde_json::to_writer(&mut bytes, row)?;
+        bytes.push(b'\n');
+    }
+    crate::chat::write_private(&dir.join(LOG), &bytes).map_err(io::Error::other)
 }
 
 pub fn maintain(dir: &Path) -> io::Result<()> {
     let _guard = ACCESS.lock().unwrap_or_else(|e| e.into_inner());
     let p = policy(dir)?;
     if p.days > 0 {
-        read(dir, p.days)?;
+        read(dir, p.days, false)?;
     } else {
         open(dir, false)?;
     }
@@ -137,7 +159,7 @@ pub fn append(dir: &Path, record: &Record) -> io::Result<()> {
         return Ok(());
     }
     if p.days > 0 {
-        read(dir, p.days)?;
+        read(dir, p.days, false)?;
     }
     fs::create_dir_all(dir)?;
     let mut bytes = serde_json::to_vec(record)?;
@@ -149,7 +171,12 @@ pub fn append(dir: &Path, record: &Record) -> io::Result<()> {
 
 pub fn history(dir: &Path) -> io::Result<Vec<Record>> {
     let _guard = ACCESS.lock().unwrap_or_else(|e| e.into_inner());
-    read(dir, policy(dir)?.days)
+    let mut rows = read(dir, policy(dir)?.days, true)?;
+    // Keep unresolved snapshots on disk for a later retry, never count them.
+    for r in &mut rows {
+        r.hide_unverified();
+    }
+    Ok(rows)
 }
 
 pub fn privacy(dir: &Path, next: Option<Policy>, clear: bool) -> io::Result<Policy> {
@@ -165,7 +192,7 @@ pub fn privacy(dir: &Path, next: Option<Policy>, clear: bool) -> io::Result<Poli
         crate::chat::write_private(&dir.join(CONFIG), &serde_json::to_vec(&p)?)
             .map_err(io::Error::other)?;
         if p.days > 0 {
-            read(dir, p.days)?;
+            read(dir, p.days, false)?;
         }
     }
     policy(dir)
@@ -186,6 +213,7 @@ mod tests {
             model: "".into(),
             ended: 1,
             ms: 2,
+            per_turn: true,
             input: None,
             output: None,
             cached: None,

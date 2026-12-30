@@ -414,3 +414,25 @@ test("background agents get a calm dot, a footer count and a close warning", asy
   );
   await expect(dialog(page)).toContainText(warning);
 });
+
+test("session sidebar and top tabs share the same open projects", async ({
+  page,
+}) => {
+  await mockDesktop(page);
+  await page.goto("/");
+  const nav = page.getByRole("navigation", { name: "Project sessions" });
+  await nav.getByRole("button", { name: /New session/ }).click();
+  const sessions = nav.locator(".session-link");
+  await expect(sessions).toHaveCount(2);
+  await sessions.first().click();
+  await openWallet(page);
+  await expect(sessions).toHaveCount(1);
+  await nav.getByRole("button", { name: "sample" }).click();
+  await expect(page.getByRole("tab", { name: "sample" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await expect(sessions).toHaveCount(2);
+  await expect(sessions.first()).toHaveAttribute("aria-current", "true");
+  await expect(page.getByRole("tab", { name: "wallet" })).toBeVisible();
+});

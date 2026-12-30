@@ -1,7 +1,7 @@
 // Decides whether the current commit on main becomes a release, and with which version.
 // Run without GitHub's variables it only prints the decision, so it is safe to try locally.
 import { execFileSync } from "node:child_process";
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
 export const POINTS_PER_RELEASE = 5;
@@ -202,6 +202,15 @@ function main() {
   const manual = GITHUB_EVENT_NAME === "workflow_dispatch";
   if (GITHUB_REF && GITHUB_REF !== "refs/heads/main") {
     throw new Error("Releases are only made from main.");
+  }
+
+  if (existsSync(".github/release-hold.md")) {
+    const message = "Releases paused. See .github/release-hold.md for the resume checklist.";
+    console.log(message);
+    if (GITHUB_STEP_SUMMARY) appendFileSync(GITHUB_STEP_SUMMARY, message + "\n");
+    if (GITHUB_OUTPUT) appendFileSync(GITHUB_OUTPUT, "release=false\n");
+    if (manual) process.exitCode = 1;
+    return;
   }
 
   const tag = lastRelease();

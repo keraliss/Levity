@@ -606,6 +606,7 @@ pub fn with_network_hint(agent: Agent, error: String) -> String {
 /// Per-turn mutable state shared between the running loop and cleanup after cancel/error.
 #[derive(Default)]
 struct TurnProgress {
+    resumed_codex: bool,
     cached: Option<u64>,
     api_key: bool,
     plan_window: bool,
@@ -1858,7 +1859,7 @@ fn finish_turn(turn: &Turn, outcome: Result<(), Option<String>>, started: Instan
             SessionState::Error
         }
     };
-    let record = {
+    let mut record = {
         let data = turn.data();
         crate::usage::Record {
             session: data.id.clone(),
@@ -1873,6 +1874,7 @@ fn finish_turn(turn: &Turn, outcome: Result<(), Option<String>>, started: Instan
             },
             ended: now_ms(),
             ms: started.elapsed().as_millis() as u64,
+            per_turn: !progress.resumed_codex,
             input: progress.prompt_tokens,
             cached: progress.cached,
             output: progress.completion_tokens,
@@ -1891,15 +1893,22 @@ fn finish_turn(turn: &Turn, outcome: Result<(), Option<String>>, started: Instan
             },
         }
     };
+    let context_tokens = if progress.resumed_codex && record.input.is_some() {
+        let thread = turn.data().codex_thread.clone();
+        thread.and_then(|id| crate::usage::codex::resumed(&mut record, &id))
+    } else {
+        progress.context_tokens
+    };
     save(turn, path);
     if let Some(dir) = path.parent()
         && let Err(e) = crate::usage::append(dir, &record)
     {
         turn.notice(Level::Error, format!("Could not save usage: {e}"));
     }
+    record.hide_unverified();
     *lock(&turn.session.turn) = None;
     let context_limit = progress.context_limit.or_else(|| {
-        progress.context_tokens?;
+        context_tokens?;
         let data = turn.data();
         let agent_key = match data.config.agent {
             Agent::Claude => "claude",
@@ -1921,11 +1930,11 @@ fn finish_turn(turn: &Turn, outcome: Result<(), Option<String>>, started: Instan
         }
     });
     turn.emit(ChatEvent::TurnEnd {
-        prompt_tokens: progress.prompt_tokens,
-        completion_tokens: progress.completion_tokens,
+        prompt_tokens: record.input,
+        completion_tokens: record.output,
         ms: record.ms,
         cost_usd: progress.cost_usd,
-        context_tokens: progress.context_tokens,
+        context_tokens,
         context_limit,
     });
     turn.emit(ChatEvent::State { state });
@@ -3361,6 +3370,7 @@ async fn codex_turn(
     let binary = turn.cli_binary("codex").map_err(Some)?;
     let files = TempImages::write(images).map_err(Some)?;
     let thread = turn.data().codex_thread.clone();
+    lock(&turn.progress).resumed_codex = thread.is_some();
     let mcp_headers = turn
         .mcp
         .as_ref()

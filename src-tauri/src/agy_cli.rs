@@ -203,9 +203,10 @@ pub fn parse_usage_output(raw: &str) -> AgentUsage {
     let mut windows = Vec::new();
     let mut plan: Option<String> = None;
 
-    if let Some(start) = cleaned.find(['{', '['])
-        && let Ok(v) = serde_json::from_str::<Value>(&cleaned[start..])
-    {
+    let json = cleaned
+        .find(['{', '['])
+        .and_then(|start| serde_json::from_str::<Value>(&cleaned[start..]).ok());
+    if let Some(v) = &json {
         plan = v
             .get("plan")
             .or_else(|| v.get("tier"))
@@ -308,7 +309,7 @@ pub fn parse_usage_output(raw: &str) -> AgentUsage {
                 }
             }
         } else if let Some(obj) = v.as_object() {
-            if let Some(w) = parse_item(&v, None) {
+            if let Some(w) = parse_item(v, None) {
                 windows.push(w);
             } else {
                 for (k, val) in obj {
@@ -322,9 +323,17 @@ pub fn parse_usage_output(raw: &str) -> AgentUsage {
 
     // Plain-text fallback if JSON had no windows (e.g. "Gemini 4 Neon  80% remaining").
     if windows.is_empty() {
-        for line in cleaned.lines() {
+        // agy wraps its tab-separated quota table in a JSON response string.
+        let table = match &json {
+            Some(v) => v
+                .get("response")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+            None => &cleaned,
+        };
+        for line in table.lines() {
             let line = line.trim();
-            if line.is_empty() || !line.contains('%') {
+            if line.contains(['{', '}', '[', ']']) {
                 continue;
             }
             let Some(pct_idx) = line.find('%') else {
@@ -332,15 +341,32 @@ pub fn parse_usage_output(raw: &str) -> AgentUsage {
             };
             let before = line[..pct_idx].trim_end();
             let num_start = before
-                .rfind(|c: char| !c.is_ascii_digit() && c != '.')
-                .map(|i| i + 1)
-                .unwrap_or(0);
+                .trim_end_matches(|c: char| c.is_ascii_digit() || c == '.')
+                .len();
             let Ok(num) = before[num_start..].parse::<f64>() else {
                 continue;
             };
             let label = before[..num_start].trim().trim_end_matches(':').trim();
+            let (label, remaining) = match label.rsplit_once('\t') {
+                Some((group, limit)) if limit.trim().ends_with(" Remaining") => {
+                    let limit = limit.trim().trim_end_matches(" Remaining");
+                    let name = match limit {
+                        "Weekly Limit" => "Weekly limit",
+                        "5 Hour Limit" | "5-Hour Limit" => "5-hour limit",
+                        other => other,
+                    };
+                    let label = if group.trim() == "Gemini Models" {
+                        name.to_owned()
+                    } else {
+                        format!("{} · {name}", group.trim())
+                    };
+                    (label, true)
+                }
+                _ => (label.to_owned(), false),
+            };
             let after = line[pct_idx + 1..].to_lowercase();
-            let used_percent = if after.contains("remaining") || after.contains("left") {
+            let used_percent = if remaining || after.contains("remaining") || after.contains("left")
+            {
                 (100.0 - num).clamp(0.0, 100.0)
             } else {
                 num.clamp(0.0, 100.0)
@@ -349,7 +375,7 @@ pub fn parse_usage_output(raw: &str) -> AgentUsage {
                 label: if label.is_empty() {
                     "Quota".into()
                 } else {
-                    label.to_owned()
+                    label
                 },
                 used_percent,
                 status: Some(if used_percent >= 100.0 {
@@ -832,6 +858,18 @@ mod tests {
             "result repeated plain-text answer: {b:?}"
         );
         assert!(b.contains(&CliOut::TurnDone(None)));
+    }
+
+    #[test]
+    fn wrapped_quota_table_uses_remaining_percentages() {
+        let raw = r#"{"conversation_id":"","status":"SUCCESS","response":"Gemini Models\tWeekly Limit Remaining\t100%\nOther Models\tWeekly Limit Remaining\t35%"}"#;
+        let usage = parse_usage_output(raw);
+        assert_eq!(usage.windows.len(), 2);
+        assert_eq!(usage.windows[0].label, "Weekly limit");
+        assert_eq!(usage.windows[0].used_percent, 0.0);
+        assert_eq!(usage.windows[1].label, "Other Models · Weekly limit");
+        assert_eq!(usage.windows[1].used_percent, 65.0);
+        assert!(parse_usage_output(r#"{"error":"50%"}"#).windows.is_empty());
     }
 
     #[test]

@@ -379,7 +379,7 @@ export function Usage(data: UsageData) {
         <>
           <Plans {...data} />
           <button className="view-insights" onClick={() => setView("Insights")}>
-            See usage by project, agent and model →
+            Explore your activity →
           </button>
         </>
       ) : null}
@@ -428,6 +428,9 @@ function RequestDetails({ rows }: { rows: Turn[] }) {
           </span>
           <span>Input · {count(t.input)} tokens</span>
           <span>Cached input · {count(t.cached)} tokens</span>
+          {t.input != null && t.cached != null && t.cached <= t.input && (
+            <span>Uncached input · {count(t.input - t.cached)} tokens</span>
+          )}
           <span>Output · {count(t.output)} tokens</span>
           <span>
             API estimate · {t.apiEstimate == null ? "—" : "$" + t.apiEstimate}
@@ -464,7 +467,7 @@ function Activity({
       (!project || projectName(t) === project),
   );
   const now = new Date();
-  const initial = chart(selected, range, now);
+  const initial = chart(selected, range, now, api ? "API cost" : "Requests");
   const { filtered, previous, before, until } = initial;
   const costs = sum(filtered, "apiEstimate") != null;
   const reported = tokens(filtered);
@@ -475,17 +478,25 @@ function Activity({
       ? choice
       : api && costs
         ? "API cost"
-        : reported
-          ? "Tokens"
-          : "Requests";
+        : "Requests";
   const measure = metrics[metric];
   const bars =
-    metric === "Tokens"
+    metric === (api ? "API cost" : "Requests")
       ? initial.bars
       : chart(selected, range, now, metric).bars;
   const peak = Math.max(0, ...bars.map((b) => b.value ?? 0));
   const scale = Math.max(peak, ...bars.map((b) => b.prior ?? 0)) || 1;
   const sessions = group(filtered, (t) => t.session);
+  const days = new Set(filtered.map((t) => new Date(t.ended).toDateString()))
+    .size;
+  const assistants = group(filtered, (t) => t.agent)
+    .map(([id, turns]) => ({
+      id,
+      name: agentName(turns[0]),
+      value: measure(turns),
+    }))
+    .filter((a) => a.value != null)
+    .sort((a, b) => (b.value ?? 0) - (a.value ?? 0));
   async function exportRows(full: boolean) {
     setExporting(false);
     message("");
@@ -505,7 +516,7 @@ function Activity({
       ) : (
         <div className="usage-controls">
           <b>
-            Usage by billing type <UsageHelp topic="Billing type" />
+            Payment method <UsageHelp topic="Billing type" />
           </b>
           {(["all", "plan", "api", "unknown"] as const).map((key, i) => (
             <button
@@ -567,13 +578,6 @@ function Activity({
           <button onClick={() => setExporting(false)}>Cancel</button>
         </div>
       )}
-      {!api && loaded && !error && (
-        <SessionLabels
-          rows={original.filter((t) => !project || projectName(t) === project)}
-          labels={labels}
-          update={update}
-        />
-      )}
       {result && <p role="status">{result}</p>}
       {error ? (
         <p role="alert">Could not read usage history. {error}</p>
@@ -589,6 +593,159 @@ function Activity({
         </p>
       ) : (
         <>
+          {!api && (
+            <h3 className="usage-summary">
+              {count(filtered.length)}{" "}
+              {filtered.length === 1 ? "request" : "requests"} in{" "}
+              {count(sessions.length)}{" "}
+              {sessions.length === 1 ? "conversation" : "conversations"}
+              <span>
+                {" "}
+                · {days} active {days === 1 ? "day" : "days"}
+              </span>
+            </h3>
+          )}
+          <div className="usage-trend">
+            <div className="usage-controls">
+              <b>
+                Activity over time <UsageHelp topic="Usage breakdown" />
+              </b>
+              {(Object.keys(metrics) as Metric[])
+                .filter((k) => k !== "API cost" || costs)
+                .map((k) => (
+                  <button
+                    key={k}
+                    disabled={k === "Tokens" && !reported}
+                    aria-pressed={metric === k}
+                    onClick={() => choose(k)}
+                  >
+                    {k}
+                  </button>
+                ))}
+            </div>
+            <div className="usage-line chart-title">
+              <b>
+                {metric}{" "}
+                {range === "Today"
+                  ? "by hour"
+                  : range === "All"
+                    ? "by month"
+                    : "by day"}{" "}
+                <UsageHelp topic="Usage over time" />
+              </b>
+              {previous.length > 0 && (
+                <span
+                  title={
+                    before.toLocaleDateString() + " – " + until.toLocaleString()
+                  }
+                >
+                  {change(measure(filtered), measure(previous))} vs. previous
+                  period ({displayValue(measure(previous), metric)})
+                </span>
+              )}
+            </div>
+            <div
+              className="usage-bars"
+              role="group"
+              aria-label={metric + " over time"}
+            >
+              {bars.map(({ label, value, empty, prior, items }, index) => {
+                const segments = assistants
+                  .map((a) => ({
+                    ...a,
+                    amount: measure(items.filter((t) => t.agent === a.id)) ?? 0,
+                  }))
+                  .filter((a) => a.amount > 0);
+                return (
+                  <div
+                    key={label}
+                    title={
+                      label +
+                      " · " +
+                      (empty
+                        ? "No requests"
+                        : displayValue(value, metric) + " " + metric) +
+                      segments
+                        .map(
+                          (a) =>
+                            " · " +
+                            a.name +
+                            " " +
+                            displayValue(a.amount, metric),
+                        )
+                        .join("") +
+                      (previous.length
+                        ? " · previous " + displayValue(prior, metric)
+                        : "")
+                    }
+                  >
+                    {bars.length <= 7 && !empty && value != null && (
+                      <b
+                        style={{
+                          bottom:
+                            (Math.max(value, prior ?? 0) / scale) * 100 + "%",
+                        }}
+                      >
+                        {metric === "API cost" || metric === "Time"
+                          ? displayValue(value, metric)
+                          : value.toLocaleString(undefined, {
+                              notation: "compact",
+                              maximumFractionDigits: 1,
+                            })}
+                      </b>
+                    )}
+                    {(bars.length <= 7 ||
+                      index % Math.ceil(bars.length / 6) === 0) && (
+                      <small>{label}</small>
+                    )}
+                    {previous.length > 0 && (
+                      <span
+                        className="usage-prior"
+                        style={{ height: ((prior ?? 0) / scale) * 100 + "%" }}
+                      />
+                    )}
+                    <span
+                      className="usage-stack"
+                      style={{ height: ((value ?? 0) / scale) * 100 + "%" }}
+                    >
+                      {segments.map((a) => (
+                        <i
+                          key={a.id}
+                          style={{
+                            height: (a.amount / (value || 1)) * 100 + "%",
+                            background: "var(--dot-" + a.id + ")",
+                          }}
+                        />
+                      ))}
+                    </span>
+                  </div>
+                );
+              })}
+            </div>
+            <div className="usage-axis">
+              {assistants.map((a) => (
+                <span key={a.id}>
+                  <i style={{ background: "var(--dot-" + a.id + ")" }} />
+                  {a.name} <b>{displayValue(a.value, metric)}</b>
+                </span>
+              ))}
+              {previous.length > 0 && (
+                <span>
+                  <i />
+                  Previous period
+                </span>
+              )}
+            </div>
+          </div>
+          <h4>Where you used AI</h4>
+          <Rankings rows={filtered} metric={metric} />
+          {(metric === "Tokens" || metric === "API cost") && (
+            <small>
+              Shares use reported{" "}
+              {metric === "Tokens" ? "tokens" : "API estimates"} only. A dash
+              means unavailable.
+            </small>
+          )}
           <h4>
             Activity <UsageHelp topic="Activity" />
           </h4>
@@ -608,117 +765,20 @@ function Activity({
               </div>
             ))}
           </div>
+          {filtered.some(
+            (t) => t.agent === "codex" && t.input == null && t.output == null,
+          ) && (
+            <p>
+              Some Codex requests have no verified token count. Their time and
+              request counts are included.
+            </p>
+          )}
           {!reported && (
             <p>
               No tokens reported for this selection. Request counts and time are
               still available.
             </p>
           )}
-          <div className="usage-controls">
-            <b>
-              Usage breakdown <UsageHelp topic="Usage breakdown" />
-            </b>
-            {(Object.keys(metrics) as Metric[])
-              .filter((k) => k !== "API cost" || costs)
-              .map((k) => (
-                <button
-                  key={k}
-                  disabled={k === "Tokens" && !reported}
-                  aria-pressed={metric === k}
-                  onClick={() => choose(k)}
-                >
-                  {k}
-                </button>
-              ))}
-          </div>
-          <Rankings rows={filtered} metric={metric} />
-          {(metric === "Tokens" || metric === "API cost") && (
-            <small>
-              Shares use reported{" "}
-              {metric === "Tokens" ? "tokens" : "API estimates"} only. A dash
-              means unavailable.
-            </small>
-          )}
-          <div className="usage-line chart-title">
-            <b>
-              {metric}{" "}
-              {range === "Today"
-                ? "by hour"
-                : range === "All"
-                  ? "by month"
-                  : "by day"}{" "}
-              <UsageHelp topic="Usage over time" />
-            </b>
-            {previous.length > 0 && (
-              <span
-                title={
-                  before.toLocaleDateString() + " – " + until.toLocaleString()
-                }
-              >
-                {change(measure(filtered), measure(previous))} vs. previous
-                period ({displayValue(measure(previous), metric)})
-              </span>
-            )}
-          </div>
-          <div
-            className="usage-bars"
-            role="group"
-            aria-label={metric + " over time"}
-          >
-            {bars.map(({ label, value, empty, prior }, index) => (
-              <div
-                key={label}
-                title={
-                  label +
-                  " · " +
-                  (empty
-                    ? "No turns"
-                    : displayValue(value, metric) + " " + metric) +
-                  (previous.length
-                    ? " · previous " + displayValue(prior, metric)
-                    : "")
-                }
-              >
-                {bars.length <= 7 && value != null && (
-                  <b
-                    style={{
-                      bottom: (Math.max(value, prior ?? 0) / scale) * 100 + "%",
-                    }}
-                  >
-                    {metric === "API cost" || metric === "Time"
-                      ? displayValue(value, metric)
-                      : value.toLocaleString(undefined, {
-                          notation: "compact",
-                          maximumFractionDigits: 1,
-                        })}
-                  </b>
-                )}
-                {(bars.length <= 7 ||
-                  index % Math.ceil(bars.length / 6) === 0) && (
-                  <small>{label}</small>
-                )}
-                {previous.length > 0 && (
-                  <span
-                    className="usage-prior"
-                    style={{ height: ((prior ?? 0) / scale) * 100 + "%" }}
-                  />
-                )}
-                <span
-                  style={{
-                    height: ((value ?? 0) / scale) * 100 + "%",
-                  }}
-                />
-              </div>
-            ))}
-          </div>
-          <div className="usage-axis">
-            <span>
-              Peak · {displayValue(peak, metric)} {metric}
-            </span>
-            {previous.length > 0 && (
-              <span>Grey bars show the previous period</span>
-            )}
-          </div>
           <details>
             <summary>Technical details</summary>
             <h4>
@@ -792,6 +852,13 @@ function Activity({
             </table>
           </details>
         </>
+      )}
+      {!api && loaded && !error && (
+        <SessionLabels
+          rows={original.filter((t) => !project || projectName(t) === project)}
+          labels={labels}
+          update={update}
+        />
       )}
     </section>
   );
