@@ -94,6 +94,7 @@ import { SearchPanel } from "./SearchPanel";
 import { folderFiles, invalidateFiles, toLf, withEndings } from "./files";
 import { sha256Hex } from "./sha256";
 import { THEMES, applyTheme, loadTheme, type ThemeId } from "./themes";
+import { diffContext, untrackedContext } from "./context";
 import "./styles.css";
 import "./themes.css";
 import "./workspace.css";
@@ -2205,7 +2206,7 @@ function App() {
     onReview: (text: string) => {
       if (viewer)
         toChat(
-          `Please review this diff for \`${viewer.path}\`. Point out bugs, risky changes and anything unclear.\n\n\`\`\`diff\n${text}\n\`\`\``,
+          `Please review this diff for \`${viewer.path}\`. Point out bugs, risky changes and anything unclear.\n\n\`\`\`diff\n${diffContext(text)}\n\`\`\``,
           "send",
           undefined,
           viewer.projectPath,
@@ -2420,9 +2421,11 @@ function App() {
       const useStaged = staged.length > 0;
       const diff = await call<string>("git_diff", {
         path: "",
+        projectPath: folder?.path,
         staged: useStaged,
       });
-      const snippet = diff.slice(0, 12000);
+      if (folderRef.current?.path !== folder?.path) return;
+      const snippet = diffContext(diff, 9000);
       toChat(
         `Draft a concise, clear git commit message (subject line ≤ 72 chars + optional short bullet body) for these ${useStaged ? "staged" : "working tree"} changes. Reply with ONLY the commit message:\n\n\`\`\`diff\n${snippet || "(untracked/binary changes)"}\n\`\`\``,
         "send",
@@ -2438,13 +2441,13 @@ function App() {
       const useStaged = staged.length > 0;
       const diff = await call<string>("git_diff", {
         path: "",
+        projectPath: folder?.path,
         staged: useStaged,
       });
       const untracked = changes.filter((c) => c.x === "?").map((c) => c.path);
-      const untrackedNote = untracked.length
-        ? `\n\nUntracked files:\n${untracked.map((p) => `- ${p}`).join("\n")}`
-        : "";
-      const snippet = diff.slice(0, 16000);
+      const untrackedNote = untrackedContext(untracked);
+      if (folderRef.current?.path !== folder?.path) return;
+      const snippet = diffContext(diff);
       toChat(
         `Please review these ${useStaged ? "staged" : "working tree"} changes thoroughly. Flag any bugs, edge cases, regressions, security issues, or unclear logic — and suggest concrete fixes.\n\n\`\`\`diff\n${snippet || "(no tracked diff)"}\n\`\`\`${untrackedNote}`,
         "send",

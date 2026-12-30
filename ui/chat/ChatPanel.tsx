@@ -90,6 +90,7 @@ import {
   questionsOf,
 } from "./Prompt";
 import { startsTurn, Transcript } from "./Transcript";
+import { handoff } from "../context";
 import "./chat.css";
 
 export type ChatHandle = {
@@ -1608,20 +1609,7 @@ export const ChatPanel = memo(function ChatPanel({
   const retryLast = useStable(retry);
   const handoffMessage = useStable((target: ChatAgent, text: string) => {
     if (!onHandoff) return;
-    const sourceLabel = agentNames[kind];
-    const filesList = touched ? touched.split("\n") : [];
-    const filesNote = filesList.length
-      ? `\n\nFiles touched by ${sourceLabel}:\n${filesList
-          .map((p) => `- \`${p}\``)
-          .join("\n")}`
-      : "";
-    const body =
-      text.length > 16000 ? `${text.slice(0, 16000)}\n…[truncated]` : text;
-    onHandoff(
-      target,
-      `Handoff from ${sourceLabel}:${filesNote}\n\n${body}\n\n`,
-      "insert",
-    );
+    onHandoff(target, handoff(agentNames[kind], text, touched || ""), "insert");
   });
 
   // Auto-grow composer.
