@@ -2,20 +2,14 @@
    Levity — Arc / Raycast Floating-Island Glass UI (5 Curated Themes)
    ========================================================================== */
 
-/* Graphite (default): true neutral greys, no blue cast, amber accent. */
+/* Graphite */
 :root,
 :root[data-theme="graphite"] {
-  --bg-backdrop:
-    radial-gradient(
-      ellipse 60% 50% at 12% 6%,
-      rgba(224, 164, 88, 0.07),
-      transparent 65%
-    ),
-    #111111;
-  --island-bg: rgba(26, 26, 26, 0.86);
-  --island-bg-strong: rgba(30, 30, 30, 0.94);
-  --island-surface: rgba(38, 38, 38, 0.8);
-  --island-elevated: rgba(46, 46, 46, 0.9);
+  --bg-backdrop: #111219;
+  --island-bg: #191a23;
+  --island-bg-strong: #20212c;
+  --island-surface: #252631;
+  --island-elevated: #31323e;
   --island-border: rgba(255, 255, 255, 0.08);
   --island-border-top: rgba(255, 255, 255, 0.1);
   --island-border-strong: rgba(255, 255, 255, 0.16);
@@ -23,15 +17,15 @@
     0 14px 38px rgba(0, 0, 0, 0.5), inset 0 1px 0 var(--island-border-top);
   --bg-hover: rgba(255, 255, 255, 0.06);
   --bg-active: rgba(255, 255, 255, 0.1);
-  --text-primary: #ececec;
+  --text-primary: #f2f2f7;
   --text-secondary: #c4c4c4;
-  --text-muted: #8c8c8c;
+  --text-muted: #a5a6b7;
   --text-faint: #5e5e5e;
-  --accent: #e0a458;
-  --accent-2: #d08c4a;
-  --accent-ink: #1a1206;
-  --accent-soft: rgba(224, 164, 88, 0.16);
-  --aurora-1: rgba(224, 164, 88, 0.06);
+  --accent: #b9a6f9;
+  --accent-2: #a998ed;
+  --accent-ink: #19142a;
+  --accent-soft: rgba(185, 166, 249, 0.16);
+  --aurora-1: rgba(185, 166, 249, 0.06);
   --aurora-2: rgba(255, 255, 255, 0.03);
   --ok: #7fbf8a;
   --warn: #e0b560;

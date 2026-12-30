@@ -13,9 +13,9 @@ export const THEMES: ThemeMeta[] = [
   {
     id: "graphite",
     name: "Graphite",
-    tagline: "Neutral greys, no blue cast, warm amber accent",
+    tagline: "Cool charcoal and soft lavender",
     mode: "dark",
-    swatches: ["#111111", "#e0a458", "#8c8c8c"],
+    swatches: ["#111219", "#b9a6f9", "#a5a6b7"],
   },
   {
     id: "aurora",
