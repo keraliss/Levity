@@ -416,15 +416,20 @@ Conversations that started before this get them in front of the next message. **
 Levity runs git and `gh` itself, because agents may not be able to: the Codex sandbox blocks writes
 to `.git`. The tools are on the MCP bridge and in the Local agent.
 
-- `open_pr { title, body, files, branch?, pull_request?, new_branch?, cwd? }` commits exactly `files`. The commit message is the title; the body goes into the pull request. On the
+- `open_pr { title, body, files, branch?, pull_request?, separate_from?, cwd? }` commits exactly `files`. The commit message is the title; the body goes into the pull request. On the
   default branch, or when the pull request of the current branch is merged or closed, it starts a new
-  branch. Otherwise it adds to the open pull request. It pushes to `origin` and opens the pull request
+  branch. Otherwise it adds to the open pull request and to its description. It pushes to `origin` and opens the pull request
   there; for a fork that is the fork, never its parent.
-- While the user has a pull request open, `open_pr` does not open another by itself: it commits nothing
-  and lists the open ones. `pull_request` adds the work to one of them: the folder moves to its branch and
-  takes the uncommitted changes along, or nothing changes if they do not fit there.
-- `new_branch` is for when the user asked for a separate pull request. It starts from the default branch.
-  It never opens a pull request with commits that are in another open one of the user.
+- One topic is one pull request. The test is whether the user would merge or reject the two together. If at
+  least half of `files` are in the pull request of the current branch, the work continues it. Otherwise,
+  while the user has pull requests open, `open_pr` commits nothing and lists them with the files in
+  common, and the agent decides without asking the user:
+  - `pull_request` adds the work to one of them. The folder moves to its branch and takes the uncommitted
+    changes along, or nothing changes if they do not fit there.
+  - `separate_from` is for a different topic and names every open pull request, so that none is overlooked.
+    The new branch starts from the default branch. Work that needs unmerged code of another pull request
+    waits until that is merged.
+- No commit is in two open pull requests of the user.
 - `merge_pr { number?, ignore_checks?, cwd? }` merges when the user asks. It refuses drafts, conflicts
   and failing or running checks, then brings the folder back to the main branch if it is clean.
 

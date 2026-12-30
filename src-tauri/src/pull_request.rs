@@ -22,8 +22,9 @@ Automatic pull requests are ON for this project. The user often forgets to commi
 
 When:
 - Open one when a whole piece of work is done: a feature, a fix or a refactor that you have run or tested. Not one per message or per file.
-- Never pile up pull requests. While the user has one open, finished work goes into an open one: call `open_pr` again to add to the one of the current branch, or pass `pull_request` with the number of the one that is about the same topic. Fixes, follow-ups and small extras always go there.
-- A second pull request needs the user's word. If the work fits none of the open ones, leave it uncommitted, finish your reply, and say in one sentence which pull requests are open and that this work waits for one of them to be merged or for the user to ask for a separate one. Pass `new_branch: true` only after the user asked for a separate pull request in this conversation. It starts from the main branch, without the unmerged work; run the tests again there.
+- One topic is one pull request. Decide it by this test: would the user want to merge or reject the two together? Follow-ups, fixes, review comments and further parts of the same feature or screen are the same topic. So are several small fixes of one kind, such as interface polish. Then add to the open pull request: call `open_pr` again, with `pull_request` and its number if it is not the one of the current branch.
+- A different topic gets its own pull request, never a place in an unrelated one: pass `separate_from` with the numbers of all open pull requests, after comparing the work with each. It starts from the main branch, without the unmerged work; run the tests again there. That you did it later, or in another conversation, does not make it a different topic.
+- Decide this yourself. Do not ask the user where work belongs or whether to merge or close other pull requests; they see them in Levity.
 - Not for questions, plans, reviews, experiments, tiny edits, or work that is unfinished or failing. If you are unsure whether it is done, do not open one; ask.
 - Keep it small enough to review: aim below 200 changed lines, and above 400 split it or say in the description why not. Keep refactoring apart from behavior changes.
 
@@ -54,7 +55,7 @@ The user decides when anything leaves this machine. Leave finished work uncommit
 pub const MCP_INSTRUCTIONS: &str = "`open_pr` ships finished work, but only in projects where the user switched on Open PRs automatically in Levity. Where it is off (the default) it refuses: then leave the work uncommitted, and do not commit, push or open a pull request with git or gh unless the user explicitly asks. Call `merge_pr` only when the user explicitly asks to merge.";
 
 pub fn open_pr_description() -> &'static str {
-    "Ship finished work, in projects where the user switched on automatic pull requests (it refuses elsewhere): creates a branch when needed, commits the listed files, pushes, and opens a pull request, or adds to an open one. While the user has open pull requests it opens another only if they asked for it. Not for questions, plans, tiny edits or unfinished work."
+    "Ship finished work, in projects where the user switched on automatic pull requests (it refuses elsewhere): creates a branch when needed, commits the listed files, pushes, and opens a pull request, or adds to an open one. One topic is one pull request: work on the topic of an open one joins it, a different topic gets its own. Not for questions, plans, tiny edits or unfinished work."
 }
 
 pub fn merge_pr_description() -> &'static str {
@@ -72,7 +73,7 @@ pub fn open_pr_properties() -> Value {
         },
         "branch": {"type": "string", "description": "Name for a new branch, e.g. fix/login-timeout. Default: made from the title."},
         "pull_request": {"type": "integer", "description": "Add the work to this open pull request: Levity switches the folder to its branch and takes the uncommitted changes along. Default: the one of the current branch."},
-        "new_branch": {"type": "boolean", "description": "Only if the user asked for a separate pull request in this conversation: start a new branch from the main branch, although other pull requests are open."}
+        "separate_from": {"type": "array", "items": {"type": "integer"}, "description": "Only for a different topic than every open pull request: the numbers of all of them, after comparing. Starts a new branch from the main branch with its own pull request."}
     })
 }
 
@@ -91,7 +92,7 @@ pub struct OpenRequest {
     pub files: Vec<String>,
     pub branch: String,
     pub pull_request: Option<u64>,
-    pub new_branch: bool,
+    pub separate_from: Option<Vec<u64>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -188,6 +189,18 @@ struct OpenPr {
     head_ref_name: String,
     head_ref_oid: String,
     is_cross_repository: bool,
+    files: Vec<PrFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PrFile {
+    path: String,
+}
+
+impl OpenPr {
+    fn has(&self, file: &str) -> bool {
+        self.files.iter().any(|f| f.path == file)
+    }
 }
 
 /// `gh` for one repository.
@@ -233,7 +246,7 @@ impl<'a> GitHub<'a> {
                 "--state",
                 "open",
                 "--json",
-                "number,title,url,headRefName,headRefOid,isCrossRepository",
+                "number,title,url,headRefName,headRefOid,isCrossRepository,files",
             ])
             .await?;
         let mut prs: Vec<OpenPr> =
@@ -241,6 +254,22 @@ impl<'a> GitHub<'a> {
         // The branch of a fork is not on `origin`.
         prs.retain(|pr| !pr.is_cross_repository);
         Ok(prs)
+    }
+
+    /// Adds what was added to a pull request to its description.
+    async fn describe(&self, number: u64, title: &str, text: &str) -> Result<(), String> {
+        let number = number.to_string();
+        let out = self.pr(&["view", &number, "--json", "body"]).await?;
+        let pr: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+        let old = pr["body"].as_str().unwrap_or("").trim_end();
+        // A second try after a failed one says the same again.
+        if old.contains(text.trim()) {
+            return Ok(());
+        }
+        let body = format!("{old}\n\n### {title}\n\n{}", text.trim());
+        self.pr(&["edit", &number, "--body", body.trim_start()])
+            .await
+            .map(|_| ())
     }
 
     /// Pull requests from `branch`, newest first, without those of forks that share its name.
@@ -551,11 +580,38 @@ fn list_some(files: &[String]) -> String {
 
 /// Commits exactly `files`; whatever else is staged stays staged.
 fn list_prs(prs: &[OpenPr]) -> String {
-    let lines: Vec<String> = prs
+    prs.iter()
+        .map(|pr| {
+            format!(
+                "\n- #{} {} (branch {})",
+                pr.number, pr.title, pr.head_ref_name
+            )
+        })
+        .collect()
+}
+
+/// Asks the agent to compare its work with every open pull request.
+fn which_topic(prs: &[OpenPr], files: &[String]) -> String {
+    let list: String = prs
         .iter()
-        .map(|pr| format!("#{} {} (branch {})", pr.number, pr.title, pr.head_ref_name))
+        .map(|pr| {
+            let shared: Vec<&str> = files
+                .iter()
+                .filter(|f| pr.has(f))
+                .map(String::as_str)
+                .collect();
+            let shared = match shared.len() {
+                0 => "no file in common".to_owned(),
+                n => format!("{n} of your {} files: {}", files.len(), shared.join(", ")),
+            };
+            format!("{}; {shared}", list_prs(std::slice::from_ref(pr)))
+        })
         .collect();
-    list_some(&lines)
+    let numbers: Vec<String> = prs.iter().map(|pr| pr.number.to_string()).collect();
+    format!(
+        "Nothing was committed yet. Compare this work with the open pull requests of the user:{list}\n\nWould the user want to merge or reject it together with one of them? A follow-up, a fix or another part of the same feature or screen is the same topic: call open_pr again with `pull_request` and that number. A file in common alone does not make it the same topic. If it is a different topic than all of them, call open_pr again with `separate_from: [{}]`; it gets its own pull request. Decide it yourself, without asking the user.",
+        numbers.join(", ")
+    )
 }
 
 async fn commit(dir: &Path, title: &str, body: &str, files: &[String]) -> Result<(), String> {
@@ -646,8 +702,8 @@ async fn open(dir: &Path, gh: Option<&Path>, req: &OpenRequest) -> Result<String
     let start = current_branch(dir).await;
     let mut joined = None;
     if let Some(number) = req.pull_request {
-        if req.new_branch {
-            return Err("Pass either `pull_request` or `new_branch`, not both.".into());
+        if req.separate_from.is_some() {
+            return Err("Pass either `pull_request` or `separate_from`, not both.".into());
         }
         let g = github
             .as_ref()
@@ -692,7 +748,7 @@ async fn open(dir: &Path, gh: Option<&Path>, req: &OpenRequest) -> Result<String
         existing = prs.into_iter().find(|pr| pr.state == "OPEN");
     }
     let on_main = |b: &String| *b == default || b == "main" || b == "master";
-    let start_new = req.new_branch
+    let start_new = req.separate_from.is_some()
         || previous.as_ref().is_none_or(on_main)
         // Its pull request was merged or closed: more commits there would reach nobody.
         || (finished && existing.is_none());
@@ -700,20 +756,32 @@ async fn open(dir: &Path, gh: Option<&Path>, req: &OpenRequest) -> Result<String
         existing = None;
     }
     let mine = match &github {
-        Ok(g) if existing.is_none() && g.repo.can_push() => g.my_open_prs().await?,
+        Ok(g) if g.repo.can_push() => g.my_open_prs().await?,
         _ => Vec::new(),
     };
-    // Agents decided too often that their work is a topic of its own. Only the user does.
-    if !mine.is_empty() && !req.new_branch {
-        return Err(format!(
-            "Nothing was committed: the user already has {} open in this repository, and another one needs their word.{}\nIf one of them is about the same topic, call open_pr again with `pull_request` and its number. Otherwise leave the work uncommitted and tell the user. Pass `new_branch: true` only if they asked for a separate pull request.",
-            if mine.len() == 1 {
-                "a pull request".to_owned()
-            } else {
-                format!("{} pull requests", mine.len())
-            },
-            list_prs(&mine)
-        ));
+    // Pull requests are relative to the repository, `files` to the project folder.
+    let prefix = git_line(dir, &["rev-parse", "--show-prefix"])
+        .await
+        .unwrap_or_default();
+    let files: Vec<String> = req
+        .files
+        .iter()
+        .map(|f| format!("{prefix}{}", f.trim_start_matches("./")))
+        .collect();
+    // Both mistakes are easy to make: a pull request for every bit of work, and unrelated work in
+    // whatever is open. So where it is not evident, the agent has to compare before it goes on.
+    let evident = match (&req.separate_from, &existing) {
+        (Some(compared), _) => mine.iter().all(|pr| compared.contains(&pr.number)),
+        _ if req.pull_request.is_some() => true,
+        // Work on the files of the current pull request continues it.
+        (None, Some(current)) => mine
+            .iter()
+            .find(|pr| pr.number == current.number)
+            .is_none_or(|pr| files.iter().filter(|f| pr.has(f)).count() * 2 >= files.len()),
+        (None, None) => false,
+    };
+    if !mine.is_empty() && !evident {
+        return Err(which_topic(&mine, &files));
     }
     let new_name = if start_new {
         Some(free_branch(dir, &req.branch, title).await?)
@@ -736,10 +804,12 @@ async fn open(dir: &Path, gh: Option<&Path>, req: &OpenRequest) -> Result<String
         .is_ok();
     }
     // No commit is in two pull requests.
-    if let Some(pr) = builds_on(dir, &remote_default, &mine).await {
+    if existing.is_none()
+        && let Some(pr) = builds_on(dir, &remote_default, &mine).await
+    {
         return Err(format!(
-            "Nothing was committed: this work cannot start from {default}, because its files differ there or its commits are already part of pull request #{} ({}). Call open_pr again with `pull_request: {}` to add it there.",
-            pr.number, pr.url, pr.number
+            "Nothing was committed: this work needs pull request #{} ({}), because its files differ on {default} or its commits are already part of it. If it is the same topic, call open_pr again with `pull_request: {}`. If not, leave it uncommitted and tell the user that it can get its own pull request once #{} is merged.",
+            pr.number, pr.url, pr.number, pr.number
         ));
     }
     let branch = match (new_name, &previous) {
@@ -812,6 +882,11 @@ async fn open(dir: &Path, gh: Option<&Path>, req: &OpenRequest) -> Result<String
                 .map_err(kept)?;
             if let Some(pr) = existing {
                 report.push_str(&format!("\nAdded to pull request: {}", pr.url));
+                if let Err(e) = g.describe(pr.number, title, &description).await {
+                    report.push_str(&format!(
+                        "\nIts description does not mention this work yet: {e}"
+                    ));
+                }
             } else {
                 let mut args = vec![
                     "create",
@@ -1151,6 +1226,7 @@ case "$1 $2" in
   "repo view") echo '{{"nameWithOwner":"me/app","viewerPermission":"{permission}","defaultBranchRef":{{"name":"main"}},"mergeCommitAllowed":true,"squashMergeAllowed":true}}' ;;
   "pr list") case "$*" in *--author*) cat mine 2>/dev/null || echo '[]'; exit ;; esac; cat prs 2>/dev/null || echo '[]' ;;
   "pr view") cat pr ;;
+  "pr edit") ;;
   "pr create") echo 'https://github.com/me/app/pull/7' ;;
 esac
 "#,
@@ -1186,6 +1262,10 @@ esac
                         "url": format!("https://github.com/me/app/pull/{n}"),
                         "headRefName": branch,
                         "headRefOid": run(&self.dir, &["rev-parse", branch]),
+                        "files": run(&self.dir, &["diff", "--name-only", &format!("origin/main...{branch}")])
+                            .lines()
+                            .map(|path| json!({ "path": path }))
+                            .collect::<Vec<_>>(),
                     })
                 })
                 .collect();
@@ -1198,7 +1278,7 @@ esac
             run(&self.dir, &["branch", "--show-current"])
         }
         async fn open(&self, title: &str, files: &[&str]) -> Result<String, String> {
-            self.open_with(title, files, false).await
+            self.open_with(title, files, None).await
         }
         async fn add_to(&self, number: u64, files: &[&str]) -> Result<String, String> {
             let req = OpenRequest {
@@ -1214,13 +1294,13 @@ esac
             &self,
             title: &str,
             files: &[&str],
-            new_branch: bool,
+            separate_from: Option<&[u64]>,
         ) -> Result<String, String> {
             let req = OpenRequest {
                 title: title.into(),
                 body: "Why and how.".into(),
                 files: files.iter().map(|f| f.to_string()).collect(),
-                new_branch,
+                separate_from: separate_from.map(<[u64]>::to_vec),
                 ..Default::default()
             };
             open(&self.dir, Some(&self.gh), &req).await
@@ -1297,7 +1377,10 @@ esac
         // Separate work starts from main and has only its own commit.
         f.mine(&[(7, "topic")]);
         f.write("b.txt", "b\n");
-        let report = f.open_with("Unrelated", &["b.txt"], true).await.unwrap();
+        let report = f
+            .open_with("Unrelated", &["b.txt"], Some(&[7]))
+            .await
+            .unwrap();
         assert_eq!(f.branch(), "unrelated");
         assert_eq!(
             run(&f.dir, &["log", "--format=%s", "origin/main..HEAD"]),
@@ -1324,7 +1407,10 @@ esac
 
         // It changes a file of the open pull request, so it belongs there.
         f.write("a.txt", "three\n");
-        let err = f.open_with("More", &["a.txt"], true).await.unwrap_err();
+        let err = f
+            .open_with("More", &["a.txt"], Some(&[7]))
+            .await
+            .unwrap_err();
         assert!(
             err.contains("#7") && err.contains("`pull_request: 7`"),
             "{err}"
@@ -1334,7 +1420,7 @@ esac
         assert_eq!(run(&f.dir, &["status", "--porcelain"]), "M a.txt");
         assert_eq!(run(&f.dir, &["branch", "--list", "more"]), "");
         // Neither can its commits be published a second time.
-        assert!(f.open_with("Again", &[], true).await.is_err());
+        assert!(f.open_with("Again", &[], Some(&[7])).await.is_err());
 
         // A branch that an agent made from there by itself, even after the topic went on.
         run(&f.dir, &["commit", "-qam", "Topic goes on"]);
@@ -1344,11 +1430,13 @@ esac
         f.write("b.txt", "b\n");
         let err = f.open("Stacked", &["b.txt"]).await.unwrap_err();
         assert!(
-            err.contains("branch topic") && err.contains("`new_branch: true`"),
+            err.contains("branch topic") && err.contains("`separate_from: [7]`"),
             "{err}"
         );
         assert_eq!(f.log().matches("pr create").count(), 1);
-        f.open_with("Stacked", &["b.txt"], true).await.unwrap();
+        f.open_with("Stacked", &["b.txt"], Some(&[7]))
+            .await
+            .unwrap();
         assert_eq!(
             run(&f.dir, &["rev-list", "--count", "origin/main..HEAD"]),
             "1"
@@ -1358,7 +1446,10 @@ esac
         // A refused commit brings the folder back.
         run(&f.dir, &["switch", "-q", "topic"]);
         f.write("c.txt", &format!("token = \"ghp_{}\"\n", "a1".repeat(18)));
-        let err = f.open_with("Secret", &["c.txt"], true).await.unwrap_err();
+        let err = f
+            .open_with("Secret", &["c.txt"], Some(&[7]))
+            .await
+            .unwrap_err();
         assert!(err.contains("secret"), "{err}");
         assert_eq!(f.branch(), "topic");
         assert_eq!(run(&f.dir, &["branch", "--list", "secret"]), "");
@@ -1387,17 +1478,23 @@ esac
     }
 
     #[tokio::test]
-    async fn another_pull_request_needs_the_word_of_the_user() {
+    async fn work_joins_its_topic_and_other_topics_get_their_own() {
         let f = Fixture::new("ADMIN");
         f.write("a.txt", "two\n");
         f.open("Topic", &["a.txt"]).await.unwrap();
         f.mine(&[(7, "topic")]);
         run(&f.dir, &["switch", "-q", "main"]);
 
-        // Whatever the agent thinks of its topic: nothing is committed, pushed or opened.
+        // Not evident where it belongs: nothing is committed until the agent has compared.
         f.write("b.txt", "b\n");
         let err = f.open("One more", &["b.txt"]).await.unwrap_err();
-        assert!(err.contains("- #7 Title of topic (branch topic)"), "{err}");
+        assert!(
+            err.contains("- #7 Title of topic (branch topic); no file in common"),
+            "{err}"
+        );
+        // Saying that it is separate counts only after a look at every open one.
+        let err = f.open_with("One more", &["b.txt"], Some(&[])).await;
+        assert!(err.unwrap_err().contains("`separate_from: [7]`"));
         assert_eq!(f.branch(), "main");
         assert_eq!(run(&f.dir, &["status", "--porcelain"]), "?? b.txt");
         assert_eq!(run(&f.dir, &["branch", "--list", "one-more"]), "");
@@ -1423,16 +1520,41 @@ esac
         );
         run(&other, &["push", "-q"]);
         f.prs("OPEN");
+        std::fs::write(f.root.join("pr"), r#"{"body":"First."}"#).unwrap();
         assert!(f.add_to(8, &["b.txt"]).await.unwrap_err().contains("#8"));
         let report = f.add_to(7, &["b.txt"]).await.unwrap();
         assert!(report.contains("Added to pull request"), "{report}");
         assert!(report.contains("moved from main to topic"), "{report}");
+        assert!(
+            f.log()
+                .contains("pr edit --repo me/app 7 --body First.\n\n### Add to it\n\nWhy and how."),
+            "{}",
+            f.log()
+        );
         assert_eq!(f.branch(), "topic");
         assert_eq!(
             run(&f.dir, &["log", "--format=%s", "origin/main..origin/topic"]),
             "Add to it\nElsewhere\nTopic"
         );
         assert_eq!(f.log().matches("pr create").count(), 1);
+
+        // On its branch, its own files go on without a question, but unrelated work does not slip in.
+        f.mine(&[(7, "topic")]);
+        f.write("a.txt", "three\n");
+        f.write("a_test.txt", "t\n");
+        let report = f.open("Goes on", &["a.txt", "a_test.txt"]).await.unwrap();
+        assert!(report.contains("Added to pull request"), "{report}");
+        for name in ["x.txt", "y.txt"] {
+            f.write(name, "other\n");
+        }
+        f.write("a.txt", "four\n");
+        let err = f.open("Voice", &["a.txt", "x.txt", "y.txt"]).await;
+        let err = err.unwrap_err();
+        assert!(err.contains("1 of your 3 files: a.txt"), "{err}");
+        assert_eq!(run(&f.dir, &["log", "-1", "--format=%s"]), "Goes on");
+        run(&f.dir, &["checkout", "-q", "a.txt"]);
+        std::fs::remove_file(f.dir.join("x.txt")).unwrap();
+        std::fs::remove_file(f.dir.join("y.txt")).unwrap();
 
         // Changes that do not fit there stay where they are, and so does the folder.
         run(&f.dir, &["switch", "-q", "main"]);
@@ -1450,11 +1572,13 @@ esac
         );
         assert_eq!(f.branch(), "main");
 
-        // The user asked for a separate one.
+        // A different topic gets its own.
         std::fs::remove_file(f.dir.join("c.txt")).unwrap();
         std::fs::write(f.root.join("prs"), "[]").unwrap();
         f.write("d.txt", "d\n");
-        f.open_with("Separate", &["d.txt"], true).await.unwrap();
+        f.open_with("Separate", &["d.txt"], Some(&[7]))
+            .await
+            .unwrap();
         assert_eq!(f.branch(), "separate");
         assert_eq!(f.log().matches("pr create").count(), 2);
     }
