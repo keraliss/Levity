@@ -1410,7 +1410,6 @@ impl ChatManager {
         Ok(id)
     }
 
-    #[cfg(test)]
     pub fn send(
         &self,
         id: &str,
