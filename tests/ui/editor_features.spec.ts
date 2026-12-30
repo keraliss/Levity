@@ -108,7 +108,7 @@ test("inline edit is reviewed and applied without saving", async ({ page }) => {
   expect(await calls(page, "write_file")).toHaveLength(0);
 });
 
-test("breadcrumb navigation and Explain prepare a prompt for the selected code", async ({
+test("Explain asks right away, and Add to chat only adds the selected code", async ({
   page,
 }) => {
   await page.locator(".tree-row", { hasText: "README.md" }).click();
@@ -116,9 +116,16 @@ test("breadcrumb navigation and Explain prepare a prompt for the selected code",
   await page.locator(".editor-menu button", { hasText: "main.ts" }).click();
   await page.locator(".cm-content").focus();
   await page.keyboard.press("Shift+ArrowRight");
-  await page.getByTitle("Explain selection in chat").click();
+  await page.getByRole("button", { name: "Add to chat" }).click();
   await expect(
     page.locator(".local-live:visible textarea[aria-label='Message']").first(),
-  ).toHaveValue(/Explain this selection.*main.ts.*L1/);
+  ).toHaveValue(/^`@.*main\.ts` \(L1\):\n```/);
   expect(await calls(page, "chat_send")).toHaveLength(0);
+  await page.locator(".document-tab").getByText("main.ts").click();
+  await page.locator(".cm-content").focus();
+  await page.keyboard.press("Shift+ArrowRight");
+  await page.getByRole("button", { name: "Explain" }).click();
+  await expect
+    .poll(async () => (await calls(page, "chat_send"))[0]?.args.text)
+    .toMatch(/^Explain this selection.*main\.ts.*L1/);
 });

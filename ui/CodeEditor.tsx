@@ -168,7 +168,7 @@ export function CodeEditor({
   jumpTo,
   onChange,
   onSave,
-  onAskAi,
+  onAsk,
   onRefresh,
   onEditor,
   onClose,
@@ -191,7 +191,8 @@ export function CodeEditor({
   jumpTo?: { line: number; column?: number; matchLength?: number; seq: number };
   onChange: (next: string) => void;
   onSave: (content: string) => Promise<boolean | void>;
-  onAskAi: (prompt: string) => void;
+  /** Asks right away, or adds the text to the message being written. */
+  onAsk: (text: string, mode: "send" | "insert") => void;
   onRefresh: () => void;
   onEditor: () => void;
   onClose: () => void;
@@ -309,8 +310,8 @@ export function CodeEditor({
     });
   };
 
-  const callbacks = useRef({ onChange, onSave, onAskAi, path, onOpen });
-  callbacks.current = { onChange, onSave, onAskAi, path, onOpen };
+  const callbacks = useRef({ onChange, onSave, onAsk, path, onOpen });
+  callbacks.current = { onChange, onSave, onAsk, path, onOpen };
 
   const openRelative = useCallback(
     (target: string) => callbacks.current.onOpen(target),
@@ -331,7 +332,7 @@ export function CodeEditor({
     }
   };
 
-  const triggerAskAi = (explain = false) => {
+  const triggerAsk = (explain = false) => {
     const view = viewRef.current;
     if (!view) return;
     const sel = view.state.selection.main;
@@ -342,11 +343,12 @@ export function CodeEditor({
       const snippet = view.state.sliceDoc(sel.from, sel.to);
       const range =
         fromLine === toLine ? `L${fromLine}` : `L${fromLine}-L${toLine}`;
-      callbacks.current.onAskAi(
-        `${explain ? "Explain this selection, including its purpose and any pitfalls." : "Regarding"} \`@${p}\` (${range}):\n\`\`\`\n${snippet}\n\`\`\`\n`,
+      callbacks.current.onAsk(
+        `${explain ? "Explain this selection, including its purpose and any pitfalls. " : ""}\`@${p}\` (${range}):\n\`\`\`\n${snippet}\n\`\`\`\n`,
+        explain ? "send" : "insert",
       );
     } else {
-      callbacks.current.onAskAi(`Regarding \`@${p}\`: `);
+      callbacks.current.onAsk(`@${p} `, "insert");
     }
   };
 
@@ -405,7 +407,7 @@ export function CodeEditor({
           {
             key: "Mod-l",
             run: () => {
-              triggerAskAi();
+              triggerAsk();
               return true;
             },
           },
@@ -624,26 +626,26 @@ export function CodeEditor({
         )}
         {selection && !preview && (
           <button
-            title="Explain selection in chat"
-            onClick={() => triggerAskAi(true)}
+            title="An agent explains the selected lines"
+            onClick={() => triggerAsk(true)}
           >
             Explain
           </button>
         )}
         <button
           className="editor-ask-ai"
-          aria-label="Ask AI"
+          aria-label="Add to chat"
           title={
             selection
-              ? `Ask AI about lines ${selection.fromLine}–${selection.toLine} (${shortcut("⌘L")})`
-              : `Ask AI about this file (${shortcut("⌘L")})`
+              ? `Add lines ${selection.fromLine}–${selection.toLine} to your message (${shortcut("⌘L")})`
+              : `Add this file to your message (${shortcut("⌘L")})`
           }
-          onClick={() => triggerAskAi()}
+          onClick={() => triggerAsk()}
         >
           <Sparkles size={13} />
           {selection
-            ? `Ask AI (L${selection.fromLine}${selection.toLine !== selection.fromLine ? `–${selection.toLine}` : ""})`
-            : "Ask AI"}
+            ? `Add L${selection.fromLine}${selection.toLine !== selection.fromLine ? `–${selection.toLine}` : ""} to chat`
+            : "Add to chat"}
         </button>
         <button
           className={`editor-save ${dirty ? "active" : ""}`}

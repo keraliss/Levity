@@ -29,7 +29,7 @@ export function SearchPanel({
   focus,
   onClose,
   onOpenFile,
-  onAskAi,
+  onAddToChat,
 }: {
   projectPath: string;
   query: string;
@@ -43,7 +43,7 @@ export function SearchPanel({
     column: number,
     matchLength: number,
   ) => void;
-  onAskAi: (prompt: string, projectPath: string) => void;
+  onAddToChat: (text: string, projectPath: string) => void;
 }) {
   const [selected, setSelected] = useState<SearchMatch | null>(null);
   const [revision, refresh] = useState(0);
@@ -203,7 +203,7 @@ export function SearchPanel({
             disabled={!isFresh}
             title={
               isFresh
-                ? "Send these search matches to the active agent"
+                ? "Add these matches to your message"
                 : "Waiting for search results to update…"
             }
             onClick={() => {
@@ -212,14 +212,14 @@ export function SearchPanel({
                 .slice(0, 25)
                 .map((r) => `- \`${r.path}:${r.line}\`: ${r.text}`)
                 .join("\n");
-              onAskAi(
+              onAddToChat(
                 `Search results for \`${bound.query}\`:\n${summary}\n\n`,
                 bound.projectPath,
               );
             }}
           >
             <Sparkles size={11} />
-            Ask AI
+            Add to chat
           </button>
         )}
         <button

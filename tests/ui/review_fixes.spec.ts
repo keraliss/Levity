@@ -219,7 +219,7 @@ test("runtime listener survives mounting a second subscriber before listener res
   await expect(page.locator(".runtime-chip")).toContainText("Qwen3.5-9B");
 });
 
-test("search disables stale actions, jumps to match line, and routes Ask AI to current project", async ({
+test("search disables stale actions, jumps to match line, and adds matches to a chat of the current project", async ({
   page,
 }) => {
   await mockDesktop(page);
@@ -247,10 +247,10 @@ test("search disables stale actions, jumps to match line, and routes Ask AI to c
   const modal = page.getByRole("region", { name: "Search in files" });
   const input = modal.locator("input");
   await input.fill("first");
-  const askBtn = modal.getByRole("button", { name: /Ask AI/ });
+  const askBtn = modal.getByRole("button", { name: "Add to chat" });
   await expect(askBtn).toBeEnabled();
 
-  // Type a replacement query -> Ask AI and result rows become disabled while stale.
+  // Type a replacement query -> Add to chat and result rows become disabled while stale.
   await input.fill("second");
   await expect(askBtn).toBeDisabled();
   await expect(modal.locator(".search-row").first()).toBeDisabled();
@@ -282,11 +282,11 @@ test("search disables stale actions, jumps to match line, and routes Ask AI to c
   await page.locator(".new-agent > button").click();
   await page.getByRole("button", { name: "Claude in terminal" }).click();
 
-  // Search in project B and click Ask AI -> must create/use a chat in project B, NOT jump to project A.
+  // Search in project B and click Add to chat -> must create/use a chat in project B, NOT jump to project A.
   await page.keyboard.press("Meta+Shift+f");
   const modalB = page.getByRole("region", { name: "Search in files" });
   await modalB.locator("input").fill("first");
-  const askBtnB = modalB.getByRole("button", { name: /Ask AI/ });
+  const askBtnB = modalB.getByRole("button", { name: "Add to chat" });
   await expect(askBtnB).toBeEnabled();
   await askBtnB.click();
 

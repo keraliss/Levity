@@ -111,7 +111,7 @@ export function Conflicts({
         {conflicts.length > 0 && (
           <button className="draft-ai-btn" onClick={onAsk}>
             <Bot size={12} />
-            Ask agent
+            Let agent resolve
           </button>
         )}
         <span />
@@ -417,7 +417,7 @@ export function ConflictView({
           onClick={onAsk}
         >
           <Bot size={13} />
-          Ask agent
+          Let agent resolve
         </button>
         {!wholeFile && file && (
           <button

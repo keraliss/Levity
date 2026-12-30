@@ -2070,6 +2070,25 @@ function App() {
       else handle.focus();
     } else pendingChat.current.set(id, { text, mode });
   };
+  /** Gives an agent a job of its own: a fresh session, or the unused one on screen. */
+  const startSession = (text: string) => {
+    const title = text.slice(0, 48);
+    const same = projectTabs.find(
+      (t) => t.title === title && isWorkingState(chatStates[t.id]),
+    );
+    if (same) {
+      setActive(same.id);
+      setActiveView(null);
+      return;
+    }
+    const tab = projectTabs.find((t) => t.id === active);
+    if (tab && isChatTab(tab) && !tab.title && !tab.conversation)
+      return toChat(text, "send");
+    pendingChat.current.set(addTab(tab?.kind ?? "Claude"), {
+      text,
+      mode: "send",
+    });
+  };
   const registerChat = (id: number, handle: ChatHandle | null) => {
     if (!handle) {
       chatHandles.current.delete(id);
@@ -2504,7 +2523,7 @@ function App() {
           onOpenFile={(p, line, proj, column, matchLength) =>
             void openFile(p, { line, column, matchLength, projectPath: proj })
           }
-          onAskAi={(prompt, proj) => toChat(prompt, "insert", undefined, proj)}
+          onAddToChat={(text, proj) => toChat(text, "insert", undefined, proj)}
         />
       )}
       <div className="file-browser" hidden={searchingFiles}>
@@ -2851,7 +2870,7 @@ function App() {
             branch={branch}
             busy={busy}
             confirm={confirm}
-            onAsk={(text) => toChat(text, "insert")}
+            onAsk={startSession}
             onSwitch={(name) => void switchBranch(name)}
             onMerge={mergePullRequest}
             onError={report}
@@ -3799,8 +3818,8 @@ function App() {
                     throw e;
                   }
                 }}
-                onAskAi={(prompt) =>
-                  toChat(prompt, "insert", undefined, viewer.projectPath)
+                onAsk={(text, mode) =>
+                  toChat(text, mode, undefined, viewer.projectPath)
                 }
                 onRefresh={async () => {
                   const targetKey = viewer.key;

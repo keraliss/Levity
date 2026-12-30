@@ -21,10 +21,12 @@ test("one-click message handoff forwards response and touched files to another a
   const finalMsg = page.locator(".msg-assistant.final").last();
   await expect(finalMsg).toContainText("All 3 tests pass.");
 
-  // Open the Hand off menu on the assistant message and pick Antigravity.
+  // Open the menu on the assistant message and pick Antigravity.
   await finalMsg.hover();
-  await finalMsg.getByRole("button", { name: "Hand off to agent" }).click();
-  const menu = page.getByRole("menu", { name: "Hand off to agent" });
+  await finalMsg
+    .getByRole("button", { name: "Continue with another agent" })
+    .click();
+  const menu = page.getByRole("menu", { name: "Continue with another agent" });
   await expect(menu).toBeVisible();
   // Claude (current tab) should not be listed as a target.
   await expect(menu.getByRole("menuitem", { name: "Claude Code" })).toHaveCount(
@@ -32,16 +34,19 @@ test("one-click message handoff forwards response and touched files to another a
   );
   await menu.getByRole("menuitem", { name: "Antigravity" }).click();
 
-  // Levity opens/focuses an Antigravity tab and inserts the handoff prompt with touched files.
-  await expect(page.locator(".agent-tab.selected")).toContainText(
-    "Antigravity",
-  );
-  const agyComposer = page
-    .locator(".local-live:visible textarea[aria-label='Message']")
-    .first();
-  await expect(agyComposer).toHaveValue(/Handoff from Claude:/);
-  await expect(agyComposer).toHaveValue(/src\/main\.rs/);
-  await expect(agyComposer).toHaveValue(/All \*\*3 tests\*\* pass\./);
+  // Antigravity starts at once, with the answer and the touched files.
+  await expect(
+    page.locator(".agent-tab.selected").getByRole("img", {
+      name: "Antigravity",
+    }),
+  ).toBeVisible();
+  await expect
+    .poll(async () => (await calls(page, "chat_send")).length)
+    .toBe(2);
+  const text = (await calls(page, "chat_send"))[1].args.text;
+  expect(text).toMatch(/^Continue this work from Claude\./);
+  expect(text).toContain("src/main.rs");
+  expect(text).toContain("All **3 tests** pass.");
 });
 
 test("@agent composer prefix autocompletes and routes directly to target agent", async ({

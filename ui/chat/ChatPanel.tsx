@@ -1669,7 +1669,7 @@ export const ChatPanel = memo(function ChatPanel({
   const retryLast = useStable(retry);
   const handoffMessage = useStable((target: ChatAgent, text: string) => {
     if (!onHandoff) return;
-    onHandoff(target, handoff(agentNames[kind], text, touched || ""), "insert");
+    onHandoff(target, handoff(agentNames[kind], text, touched || ""), "send");
   });
 
   // Auto-grow composer.
@@ -1876,15 +1876,15 @@ export const ChatPanel = memo(function ChatPanel({
                       ],
                       [
                         "Plan a feature",
-                        "Help me plan the following feature before editing any files: ",
+                        "Help me plan a feature. Ask me first what it should do, then write the plan. Do not edit files yet.",
                       ],
-                    ].map(([label, draft]) => (
+                    ].map(([label, request]) => (
                       <button
                         key={label}
+                        title={request}
                         onClick={() => {
-                          setInput(draft);
-                          setCaret(draft.length);
-                          composer.current?.focus();
+                          void send(request);
+                          focus();
                         }}
                       >
                         {label}

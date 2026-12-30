@@ -3,8 +3,8 @@ import { diffContext, handoff, untrackedContext } from "../../ui/context";
 
 test("short context stays intact and duplicate paths appear once", () => {
   expect(diffContext("small")).toBe("small");
-  expect(handoff("Claude", "ok", "src/a\nsrc/a")).toBe(
-    "Handoff from Claude:\n\nFiles touched by Claude:\n- src/a\n\nok\n\n",
+  expect(handoff("Claude", "ok", "src/a\nsrc/a")).toMatch(
+    /^Continue this work from Claude\..*\n\nFiles touched by Claude:\n- src\/a\n\nThe last answer of Claude:\n\nok$/,
   );
   expect(untrackedContext([])).toBe("");
 });

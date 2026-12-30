@@ -179,19 +179,19 @@ fn merge_paths(first: &OsStr, second: &OsStr) -> OsString {
     std::env::join_paths(dirs).unwrap_or_else(|_| first.to_owned())
 }
 
-/// Prepares the process for a Linux desktop. Call it first in `main`, before any thread exists.
+/// Prepares the process for the desktop. Call it first in `main`, before any thread exists.
 pub fn prepare() {
-    if !cfg!(target_os = "linux") {
-        return;
-    }
     let mut path = std::env::var_os("PATH").unwrap_or_default();
-    if let Some(appdir) = std::env::var_os("APPDIR").filter(|dir| !dir.is_empty()) {
+    let appdir =
+        std::env::var_os("APPDIR").filter(|dir| cfg!(target_os = "linux") && !dir.is_empty());
+    if let Some(appdir) = appdir {
         let own = [(OsString::from("PATH"), path.clone())];
         for (_, value) in without_appimage(own, Path::new(&appdir)) {
             path = value.unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".into());
         }
     }
-    // Started from a terminal, the PATH is already the user's own.
+    // Started from a terminal, the PATH is already the user's own. From the Dock or a launcher it
+    // lacks Homebrew and the like, and agents would not find `gh` or `node`.
     if std::env::var_os("TERM").is_none() {
         let shell = std::env::var_os("SHELL").unwrap_or_else(|| DEFAULT_SHELL.into());
         if let Some(login) = login_path(&shell, &path) {
@@ -448,6 +448,22 @@ mod tests {
                 ("XDG_DATA_DIRS".into(), None),
             ]
         );
+    }
+
+    #[test]
+    fn the_login_shell_adds_its_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let shell = dir.path().join("shell");
+        std::fs::write(
+            &shell,
+            "#!/bin/sh\nPATH=\"/opt/own/bin:$PATH\"\neval \"$2\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let short = OsStr::new("/usr/bin:/bin");
+        let login = login_path(shell.as_os_str(), short).unwrap();
+        assert_eq!(merge_paths(&login, short), "/opt/own/bin:/usr/bin:/bin");
     }
 
     #[test]

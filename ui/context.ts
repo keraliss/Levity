@@ -17,15 +17,7 @@ export function handoff(source: string, text: string, touched = "") {
   const files = [...new Set(touched.split("\n").filter(Boolean))];
   const paths = pathList(files);
   const note = paths ? "\n\nFiles touched by " + source + ":\n" + paths : "";
-  return (
-    "Handoff from " +
-    source +
-    ":" +
-    note +
-    "\n\n" +
-    excerpt(text, 10000) +
-    "\n\n"
-  );
+  return `Continue this work from ${source}. Check the files first, then do what is still open. If nothing is open, say so and stop.${note}\n\nThe last answer of ${source}:\n\n${excerpt(text, 10000)}`;
 }
 
 // Fit complete small files first. Large files share the remaining budget,
