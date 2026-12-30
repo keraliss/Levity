@@ -3000,6 +3000,13 @@ function App() {
       {folder && !gitError && !showPrs && (
         <RecentCommits
           projectPath={folder.path}
+          remote={
+            (
+              remoteInfo?.remotes.find((r) => r.name === "origin") ??
+              remoteInfo?.remotes[0]
+            )?.url
+          }
+          onError={report}
           version={`${refresh} ${branch} ${changes.length} ${aheadBehind.ahead} ${aheadBehind.behind}`}
         />
       )}

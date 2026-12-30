@@ -1,4 +1,5 @@
 import { test, expect, type Page } from "@playwright/test";
+import { historyUrl } from "../../ui/historyUrl";
 import { calls, mockDesktop } from "./mock";
 
 /** Lets a chat report what it is doing, the way ChatPanel does. */
@@ -129,21 +130,50 @@ test("the latest commits are listed below the changes", async ({ page }) => {
     w.__TAURI_INTERNALS__.invoke = async (command: string, args: any) => {
       const result = await invoke(command, args).catch(() => undefined);
       return command === "git_log"
-        ? [
-            {
-              id: "a1",
-              subject: "Add a scale",
+        ? ["Add a scale", "Two", "Three", "Four", "Five", "Six", "Seven"].map(
+            (subject, i) => ({
+              id: "a" + i,
+              subject,
               author: "Ada",
               time: Math.floor(Date.now() / 1000) - 7300,
-            },
-          ]
+            }),
+          )
         : result;
     };
   });
   await page.goto("/");
   const list = page.getByRole("region", { name: "Recent commits" });
-  await expect(list.getByRole("listitem")).toHaveText("Add a scale2 h");
+  await expect(list.getByRole("listitem")).toHaveCount(5);
+  await expect(list.getByRole("listitem").first()).toHaveText("Add a scale2 h");
+  const history = list.getByRole("button", { name: "Full history on GitHub" });
+  await expect(history).toHaveCount(0);
+  await list.getByRole("button", { name: "Show more" }).click();
+  await expect(list.getByRole("listitem")).toHaveCount(7);
+  await history.click();
+  await expect
+    .poll(async () => JSON.stringify(await calls(page, "open_url")))
+    .toContain("https://github.com/u/sample/commits");
+  await list.getByRole("button", { name: "Show fewer" }).click();
+  await expect(list.getByRole("listitem")).toHaveCount(5);
   expect((await calls(page, "git_log"))[0].args).toEqual({
     projectPath: "/tmp/sample",
   });
+});
+
+test("only a GitHub remote has a history page", () => {
+  const page = "https://github.com/ada/sample.app/commits";
+  for (const remote of [
+    "https://github.com/ada/sample.app.git",
+    "https://token@github.com/ada/sample.app",
+    "git@github.com:ada/sample.app.git",
+    "ssh://git@github.com/ada/sample.app.git",
+  ])
+    expect(historyUrl(remote)).toBe(page);
+  for (const remote of [
+    undefined,
+    "/tmp/sample.git",
+    "https://gitlab.com/ada/sample.git",
+    "https://example.com/github.com/ada/sample",
+  ])
+    expect(historyUrl(remote)).toBeUndefined();
 });
