@@ -1566,6 +1566,26 @@ async fn auto_pr_set(
     .await
 }
 #[tauri::command]
+async fn pr_list(
+    window: tauri::WebviewWindow,
+    state: State<'_, Workspace>,
+    project_path: Option<String>,
+) -> Reply<pull_request::Overview> {
+    let dir = state.resolve_root(window.label(), project_path.as_deref())?;
+    pull_request::overview(&dir).await
+}
+#[tauri::command]
+async fn pr_merge(
+    window: tauri::WebviewWindow,
+    state: State<'_, Workspace>,
+    project_path: Option<String>,
+    number: u64,
+    ignore_checks: bool,
+) -> Reply<String> {
+    let dir = state.resolve_root(window.label(), project_path.as_deref())?;
+    pull_request::merge_by_user(&dir, number, ignore_checks).await
+}
+#[tauri::command]
 async fn git_remote_info(
     window: tauri::WebviewWindow,
     state: State<'_, Workspace>,
@@ -2463,6 +2483,8 @@ fn main() {
             git_remote_info,
             auto_pr_get,
             auto_pr_set,
+            pr_list,
+            pr_merge,
             gh_status,
             git_publish_github,
             git_add_remote,
