@@ -8,9 +8,9 @@ export const agents = {
 export type Billing = "plan" | "api" | "unknown";
 export type Turn = {
   team?: {
-    eligible: ("claude" | "agy")[];
+    eligible: ("claude" | "codex" | "agy")[];
     calls: {
-      helper: "claude" | "agy";
+      helper: "claude" | "codex" | "agy";
       model?: string | null;
       promptChars: number;
       elapsedMs: number | null;
@@ -56,7 +56,15 @@ function formatTime(ms: number) {
       : s + "s";
 }
 export function formatUsd(n: number | null) {
-  return n == null ? "—" : n > 0 && n < 0.01 ? "<$0.01" : "$" + n.toFixed(2);
+  return n == null
+    ? "—"
+    : n > 0 && n < 0.01
+      ? "<$0.01"
+      : "$" +
+        n.toLocaleString("en-US", {
+          minimumFractionDigits: 2,
+          maximumFractionDigits: 2,
+        });
 }
 export function dollars(rows: Turn[]) {
   return formatUsd(sum(rows, "apiEstimate"));
@@ -88,7 +96,10 @@ const rates: [RegExp, ModelRate][] = [
   [/haiku/, { input: 1, cached: 0.1, output: 5 }],
   [/gpt-5(?:\.\d+)?-pro/, { input: 15, cached: 1.5, output: 120 }],
   [/gpt-5(?:\.\d+)?-nano/, { input: 0.05, cached: 0.005, output: 0.4 }],
-  [/gpt-5(?:\.\d+)?-mini|codex-mini/, { input: 0.25, cached: 0.025, output: 2 }],
+  [
+    /gpt-5(?:\.\d+)?-mini|codex-mini/,
+    { input: 0.25, cached: 0.025, output: 2 },
+  ],
   [/gpt-5\.4/, { input: 2.5, cached: 0.25, output: 15 }],
   [/gpt-5|codex/, { input: 1.25, cached: 0.125, output: 10 }],
   [/o[34]-mini/, { input: 1.1, cached: 0.275, output: 4.4 }],
@@ -148,17 +159,41 @@ export function simulatedApiValue(
   let priced = 0;
   let planTotal: number | null = null;
   let planPriced = 0;
+  let unknownTotal: number | null = null;
+  let assumed = 0;
   for (const t of rows) {
     const cost = simulatedApiCost(t, table);
     if (cost == null) continue;
     total = (total ?? 0) + cost;
     priced++;
-    if (billingOf(t) !== "api") {
+    if (t.apiEstimate == null && !t.model.trim()) assumed++;
+    const billing = billingOf(t);
+    if (billing === "plan") {
       planTotal = (planTotal ?? 0) + cost;
       planPriced++;
-    }
+    } else if (billing === "unknown") unknownTotal = (unknownTotal ?? 0) + cost;
   }
-  return { total, priced, planTotal, planPriced };
+  return {
+    total,
+    priced,
+    planTotal,
+    planPriced,
+    unknownTotal,
+    /** Requests without a model name, priced at a typical rate of their agent. */
+    assumed,
+  };
+}
+/** What reading cached input again at the full input price would have added. */
+export function cacheSavings(rows: Turn[]) {
+  let saved = 0;
+  for (const t of rows) {
+    const rate = modelRate(t);
+    if (rate)
+      saved +=
+        (Math.min(t.cached ?? 0, t.input ?? 0) * (rate.input - rate.cached)) /
+        1_000_000;
+  }
+  return saved;
 }
 export function group(rows: Turn[], key: (t: Turn) => string) {
   const groups = new Map<string, Turn[]>();
@@ -211,6 +246,90 @@ export function displayValue(n: number | null, metric: Metric) {
   return metric === "API cost" || metric === "API value"
     ? formatUsd(n)
     : count(n);
+}
+/** Each hour of the day over all days, or null when nothing happened in it. */
+export function byHour(rows: Turn[], metric: Metric) {
+  const hours: Turn[][] = Array.from({ length: 24 }, () => []);
+  for (const t of rows) hours[new Date(t.ended).getHours()].push(t);
+  return hours.map((list) => (list.length ? metrics[metric](list) : null));
+}
+
+export type Highlight = { label: string; value: string; note: string };
+/** Facts worth knowing about `rows`, leaving out those that the data cannot answer. */
+export function highlights(
+  rows: Turn[],
+  cost: "API value" | "API cost",
+): Highlight[] {
+  if (!rows.length) return [];
+  const measure = metrics[cost];
+  const requests = (n: number) =>
+    `${count(n)} ${n === 1 ? "request" : "requests"}`;
+  const withCost = (list: Turn[]) => {
+    const total = measure(list);
+    return (
+      requests(list.length) + (total == null ? "" : ` · ${formatUsd(total)}`)
+    );
+  };
+  const found: Highlight[] = [];
+
+  const days = group(rows, (t) => new Date(t.ended).toDateString()).sort(
+    (a, b) => b[1].length - a[1].length,
+  );
+  if (days.length > 1)
+    found.push({
+      label: "Busiest day",
+      value: new Date(days[0][1][0].ended).toLocaleDateString(undefined, {
+        weekday: "short",
+        month: "short",
+        day: "numeric",
+      }),
+      note: withCost(days[0][1]),
+    });
+
+  const sessions = group(rows, (t) => t.session)
+    .map(([, list]) => ({ list, total: measure(list) }))
+    .sort((a, b) => (b.total ?? -1) - (a.total ?? -1));
+  const top = sessions[0];
+  if (sessions.length > 1 && top.total)
+    found.push({
+      label: "Biggest conversation",
+      value: formatUsd(top.total),
+      note: [
+        folderName(projectName(top.list[0])),
+        agentName(top.list[0]),
+        requests(top.list.length),
+      ].join(" · "),
+    });
+
+  const total = measure(rows);
+  if (total != null) {
+    const priced = rows.filter((t) => measure([t]) != null).length;
+    found.push({
+      label: "Average request",
+      value: formatUsd(total / priced),
+      note: formatTime((sum(rows, "ms") ?? 0) / rows.length) + " each",
+    });
+  }
+
+  const saved = cost === "API value" ? cacheSavings(rows) : 0;
+  const read = sum(rows, "input");
+  if (saved >= 0.01 && read)
+    found.push({
+      label: "Saved by reusing input",
+      value: formatUsd(saved),
+      note:
+        Math.round((100 * (sum(rows, "cached") ?? 0)) / read) +
+        "% of input came from cache",
+    });
+
+  const calls = rows.flatMap((t) => t.team?.calls ?? []);
+  if (calls.length)
+    found.push({
+      label: "Team helpers",
+      value: count(calls.length) + " asked",
+      note: count(calls.filter((c) => c.success).length) + " answered",
+    });
+  return found;
 }
 export const ranges = ["Today", "7 days", "30 days", "All"] as const;
 export function chart(

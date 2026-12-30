@@ -19,7 +19,12 @@ const explanations: Record<string, string> = {
     "This adds up available estimates and may differ from your bill.",
   "API value":
     "What your token usage would roughly cost at standard pay-as-you-go API rates, including subscription turns. Rates refresh automatically every 4 days with built-in fallbacks.",
-  "Usage breakdown": "Choose a measure to compare projects, agents and models.",
+  "Usage breakdown":
+    "Choose a measure. The rings, the table and the charts below all follow it.",
+  Breakdown:
+    "Sorted by the measure you chose. The colors in each bar show which agents did the work.",
+  "Time of day":
+    "Adds up all days in the selection, by the hour in which each request ended.",
   Projects: "Longer bars mean a project used more of the selected total.",
   Agents: "See which assistants accounted for the most usage.",
   Models: "See which AI engines your assistants used most.",

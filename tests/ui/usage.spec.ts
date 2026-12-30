@@ -67,7 +67,7 @@ test("Usage separates account quotas and API estimates from project activity", a
     "Estimated API value",
   );
   await expect(page.locator(".usage-value-card")).toContainText(
-    "covered by plans · estimated from 3 of 3 requests",
+    "with unknown payment · 3 of 3 requests at standard API rates",
   );
   await expect(page.locator(".usage-value-card")).toContainText(
     "built-in rates",
@@ -82,11 +82,24 @@ test("Usage separates account quotas and API estimates from project activity", a
   await expect(page.locator(".usage-value-card")).toContainText(
     "rates updated",
   );
-  await page.getByRole("button", { name: "API value", exact: true }).click();
+  // Costs come first: by agent in the card, then by project, sorted by cost.
+  await expect(page.locator(".value-agents")).toContainText("Codex $0.42");
+  const numbers = page.locator(".usage-breakdown tbody tr");
+  await expect(numbers).toHaveCount(2);
+  await expect(numbers.first()).toContainText(/^b\$0\.42\$0\.42150130s$/);
+  await page
+    .getByRole("button", { name: "Conversations", exact: true })
+    .click();
+  await expect(numbers.first()).toContainText("b · ");
+  await page.getByRole("button", { name: "Projects", exact: true }).click();
+  await expect(page.locator(".usage-highlights")).toContainText(
+    "Biggest conversation",
+  );
   await expect(
     page.getByRole("button", { name: "API value", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");
   await page.getByRole("button", { name: "Requests", exact: true }).click();
+  await expect(numbers.first()).toContainText(/^a/);
   await expect(page.locator(".usage-summary")).toContainText(
     "3 requests in 2 conversations · 1 active day",
   );
@@ -116,7 +129,9 @@ test("Usage separates account quotas and API estimates from project activity", a
   await expect(totals).toHaveText(["300", "2", "1", "1m 0s"]);
   await expect(page.locator(".request-toggle")).not.toBeVisible();
   await page.getByText("Technical details", { exact: true }).click();
-  await expect(page.locator(".usage table tbody tr")).toHaveCount(1);
+  await expect(
+    page.locator(".usage-activity details table tbody tr"),
+  ).toHaveCount(1);
   await page.locator(".request-toggle").click();
   await expect(page.locator(".request-record")).toHaveCount(2);
   await expect(page.locator(".request-record").first()).toContainText(
@@ -139,7 +154,7 @@ test("Usage separates account quotas and API estimates from project activity", a
   expect(csv).not.toContain('"/b"');
   await page.getByRole("button", { name: "30 days" }).click();
   await expect(totals).toHaveText(["450", "3", "1", "1m 30s"]);
-  await expect(page.locator(".usage-bars div")).toHaveCount(30);
+  await expect(page.getByLabel(/over time/).locator("> div")).toHaveCount(30);
   await page.getByRole("button", { name: "API costs", exact: true }).click();
   await expect(page.locator(".usage-value-card")).toHaveCount(0);
   await expect(

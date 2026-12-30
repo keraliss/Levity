@@ -15,6 +15,9 @@ import {
   summary,
   usageCsv,
   type Turn,
+  byHour,
+  cacheSavings,
+  highlights,
 } from "../../ui/usageMetrics";
 
 const now = new Date(2026, 2, 1, 12);
@@ -247,4 +250,42 @@ test("simulated API value prices subscription tokens without affecting billing o
       live,
     ),
   ).toBeCloseTo(6.3, 6);
+});
+
+test("highlights name the busiest day, the costliest chat and what caching saved", () => {
+  const at = (day: number, hour: number) => +new Date(2026, 0, day, hour, 30);
+  const row = (extra: Partial<Turn>): Turn => ({
+    session: "a",
+    project: "/work/app",
+    agent: "claude",
+    model: "sonnet",
+    ended: at(2, 15),
+    ms: 60000,
+    input: 1_000_000,
+    cached: 900_000,
+    output: 0,
+    apiEstimate: null,
+    ...extra,
+  });
+  const rows = [
+    row({}),
+    row({ ended: at(2, 9) }),
+    row({ session: "b", agent: "local", model: "own", ended: at(1, 15) }),
+  ];
+  // Sonnet input costs 3 and cached input 0.3 dollars per million tokens.
+  expect(cacheSavings(rows)).toBeCloseTo(2 * 0.9 * 2.7);
+  const found = Object.fromEntries(
+    highlights(rows, "API value").map((h) => [h.label, h]),
+  );
+  expect(found["Busiest day"].note).toBe("2 requests · $1.14");
+  expect(found["Biggest conversation"].value).toBe("$1.14");
+  expect(found["Average request"].value).toBe("$0.57");
+  expect(found["Saved by reusing input"].value).toBe("$4.86");
+  expect(found["Team helpers"]).toBeUndefined();
+  expect(highlights([], "API value")).toEqual([]);
+  // Nothing is made up for usage without a price.
+  expect(highlights([rows[2]], "API value")).toEqual([]);
+
+  const hours = byHour(rows, "Requests");
+  expect([hours[9], hours[15], hours[3]]).toEqual([1, 2, null]);
 });
