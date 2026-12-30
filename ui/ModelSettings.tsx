@@ -1,3 +1,4 @@
+import { TeamSwitch } from "./chat/Team";
 import { Fragment, useEffect, useState } from "react";
 import { Plus, X } from "lucide-react";
 import {
@@ -461,16 +462,12 @@ export function ModelSettings({
         windows. Direct chats stay available. Reservations require both agents
         to report the same project root.
       </p>
+      <TeamSwitch
+        label="Team Mode for all projects"
+        checked={draft.teamEnabled !== false}
+        onChange={(teamEnabled) => set({ teamEnabled })}
+      />
       <div className="form-grid">
-        <label htmlFor="team-mode">Allow delegation</label>
-        <select
-          id="team-mode"
-          value={draft.teamEnabled === false ? "off" : "on"}
-          onChange={(e) => set({ teamEnabled: e.target.value === "on" })}
-        >
-          <option value="on">On</option>
-          <option value="off">Off</option>
-        </select>
         {Object.entries({
           claude: "Claude Code",
           codex: "Codex",

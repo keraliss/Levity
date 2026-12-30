@@ -10,9 +10,24 @@ test("Solo applies to one message and restores the project team", async ({
   await page.getByRole("button", { name: "New Codex" }).click();
   const team = page.getByRole("button", { name: "Team Mode", exact: true });
   await team.click();
-  await page.getByRole("checkbox", { name: /Claude/ }).check();
+  const global = page.getByRole("switch", { name: "All projects" });
+  const project = page.getByRole("switch", { name: "This project" });
+  const gemini = page.getByRole("switch", { name: /Gemini/ });
+  await expect(page.getByRole("switch", { name: /Claude/ })).toBeChecked();
+  await expect(gemini).toBeChecked();
+  await gemini.click();
+  await project.click();
+  await expect(project).not.toBeChecked();
+  await global.click();
+  await expect(global).not.toBeChecked();
+  await expect(project).toBeDisabled();
+  await global.click();
+  await expect(project).toBeEnabled();
+  await expect(project).not.toBeChecked();
+  await project.click();
+  await expect(gemini).not.toBeChecked();
   await page.getByLabel("Team strategy").selectOption("economy");
-  await page.getByLabel("Solo for next message").check();
+  await page.getByRole("switch", { name: "Solo for next message" }).click();
   await team.click();
   const input = page.getByRole("textbox", { name: "Message", exact: true });
   for (const [index, helpers] of [[], ["claude"]].entries()) {

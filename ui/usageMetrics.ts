@@ -11,6 +11,7 @@ export type Turn = {
     eligible: ("claude" | "agy")[];
     calls: {
       helper: "claude" | "agy";
+      model?: string | null;
       promptChars: number;
       elapsedMs: number | null;
       success: boolean | null;

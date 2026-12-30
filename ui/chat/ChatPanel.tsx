@@ -903,9 +903,14 @@ export const ChatPanel = memo(function ChatPanel({
       }
     })();
     const reload = () => void load().catch(() => {});
+    const syncSettings = (event: StorageEvent) => {
+      if (event.key === SETTINGS_SAVED) reload();
+    };
+    window.addEventListener("storage", syncSettings);
     window.addEventListener(SETTINGS_SAVED, reload);
     return () => {
       alive = false;
+      window.removeEventListener("storage", syncSettings);
       window.removeEventListener(SETTINGS_SAVED, reload);
     };
   }, []);
@@ -2309,7 +2314,9 @@ export const ChatPanel = memo(function ChatPanel({
               )}
             </>
           )}
-          {kind === "codex" && folder && <Team team={team} />}
+          {kind === "codex" && folder && (
+            <Team team={team} save={saveSettings} />
+          )}
           <span className="composer-spacer" />
           {!isLocal && (
             <UsageMeter

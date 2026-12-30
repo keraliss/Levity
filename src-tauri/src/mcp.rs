@@ -70,11 +70,32 @@ pub struct McpBridgeInfo {
 
 pub type DelegateFuture = Pin<Box<dyn Future<Output = Result<String, String>> + Send>>;
 
+pub struct Routing {
+    tier: crate::team::Tier,
+    trace: crate::team::Trace,
+    index: usize,
+}
+impl Routing {
+    fn record(&self, model: &str) {
+        if let Some(call) = lock(&self.trace).calls.get_mut(self.index) {
+            call.model = Some(model.into());
+        }
+    }
+}
+
 pub trait AgentDelegate: Send + Sync + 'static {
     fn list_agents(&self) -> Vec<AgentAvailability>;
     fn ask_agent(&self, req: DelegateRequest) -> DelegateFuture;
     fn ask_agent_from(&self, req: DelegateRequest, _origin: Option<PathBuf>) -> DelegateFuture {
         self.ask_agent(req)
+    }
+    fn ask_routed(
+        &self,
+        req: DelegateRequest,
+        origin: Option<PathBuf>,
+        _routing: Option<Routing>,
+    ) -> DelegateFuture {
+        self.ask_agent_from(req, origin)
     }
     /// True while a delegated Antigravity child runs. Antigravity reads one shared MCP config,
     /// so its calls cannot carry a per-process depth.
@@ -238,9 +259,18 @@ impl AgentDelegate for CliAgentDelegate {
     }
 
     fn ask_agent_from(&self, req: DelegateRequest, caller_root: Option<PathBuf>) -> DelegateFuture {
+        self.ask_routed(req, caller_root, None)
+    }
+    fn ask_routed(
+        &self,
+        req: DelegateRequest,
+        caller_root: Option<PathBuf>,
+        routing: Option<Routing>,
+    ) -> DelegateFuture {
         let settings = (self.settings_fn)();
         let local_fn = self.local_fn.clone();
         let agy_running = self.agy_running.clone();
+        let settings_fn = self.settings_fn.clone();
         Box::pin(async move {
             if req.depth >= MAX_DELEGATION_DEPTH {
                 return Err(format!(
@@ -268,12 +298,32 @@ impl AgentDelegate for CliAgentDelegate {
             match target {
                 "claude" => {
                     let bin = Self::resolve_binary("claude", &settings)?;
-                    run_claude_once(&bin, &req).await
+                    let model = routing.map(|r| {
+                        let id = r.tier.claude();
+                        r.record(id);
+                        id
+                    });
+                    run_claude_once(&bin, &req, model).await
                 }
                 "agy" => {
                     let bin = Self::resolve_binary("agy", &settings)?;
                     let _running = Running::new(&agy_running);
-                    run_agy_once(&bin, &req).await
+                    if let Some(r) = routing {
+                        let started = std::time::Instant::now();
+                        let mut req = req;
+                        let model = tokio::time::timeout(req.timeout, gemini_model(&bin, r.tier))
+                            .await
+                            .map_err(|_| "Gemini model discovery timed out.")??;
+                        req.timeout = req
+                            .timeout
+                            .checked_sub(started.elapsed())
+                            .ok_or("Gemini model discovery timed out.")?;
+                        check_team(&settings_fn(), "agy", &req.cwd)?;
+                        r.record(&model);
+                        run_agy_model(&bin, &req, &model).await
+                    } else {
+                        run_agy_once(&bin, &req).await
+                    }
                 }
                 "codex" => {
                     let bin = Self::resolve_binary("codex", &settings)?;
@@ -322,13 +372,39 @@ async fn send_prompt(stdin: Option<tokio::process::ChildStdin>, prompt: &str) {
     }
 }
 
-async fn run_claude_once(bin: &Path, req: &DelegateRequest) -> Result<String, String> {
+async fn gemini_model(bin: &Path, tier: crate::team::Tier) -> Result<String, String> {
+    type Catalog = Option<(PathBuf, std::time::Instant, Vec<String>)>;
+    static CACHE: tokio::sync::Mutex<Catalog> = tokio::sync::Mutex::const_new(None);
+    let mut cache = CACHE.lock().await;
+    if cache
+        .as_ref()
+        .is_none_or(|(path, time, _)| path != bin || time.elapsed() >= Duration::from_secs(300))
+    {
+        let list = agy_cli::live_models(bin)
+            .await
+            .ok_or("Cannot verify Gemini models. Continue locally.")?;
+        *cache = Some((
+            bin.to_owned(),
+            std::time::Instant::now(),
+            list.into_iter().map(|m| m.value).collect(),
+        ));
+    }
+    tier.gemini(cache.as_ref().unwrap().2.iter().map(String::as_str))
+        .map(str::to_owned)
+        .ok_or_else(|| "No eligible Gemini model for this tier. Continue locally.".into())
+}
+
+async fn run_claude_once(
+    bin: &Path,
+    req: &DelegateRequest,
+    model: Option<&str>,
+) -> Result<String, String> {
     let mode = if req.allow_edits {
         "acceptEdits"
     } else {
         "plan"
     };
-    let args = vec![
+    let mut args = vec![
         "-p".to_owned(),
         "--output-format".to_owned(),
         "text".to_owned(),
@@ -336,6 +412,9 @@ async fn run_claude_once(bin: &Path, req: &DelegateRequest) -> Result<String, St
         mode.to_owned(),
         "--strict-mcp-config".to_owned(),
     ];
+    if let Some(model) = model {
+        args.extend(["--model".to_owned(), model.to_owned()]);
+    }
     let mut proc = CliProcess::spawn(bin, &args, &req.cwd)?;
     let stdin = proc.stdin.take();
     // Kept outside the timed future so a timeout does not lose it.
@@ -409,6 +488,10 @@ async fn collect_mapped(
 }
 
 async fn run_agy_once(bin: &Path, req: &DelegateRequest) -> Result<String, String> {
+    run_agy_model(bin, req, "").await
+}
+
+async fn run_agy_model(bin: &Path, req: &DelegateRequest, model: &str) -> Result<String, String> {
     let mode = if req.allow_edits {
         "accept-edits"
     } else {
@@ -417,7 +500,7 @@ async fn run_agy_once(bin: &Path, req: &DelegateRequest) -> Result<String, Strin
     let args = agy_cli::args(&agy_cli::AgyOptions {
         prompt: &req.prompt,
         conversation: None,
-        model: "",
+        model,
         auto_approve: req.allow_edits,
         mode,
     });
@@ -737,6 +820,10 @@ fn tool_definitions(local: bool) -> Value {
                     "prompt": {
                         "type": "string",
                         "description": "Clear, self-contained task, question, or review request for the target agent."
+                    },
+                    "model_tier": {
+                        "type":"string", "enum":["fast","standard","deep"],
+                        "description":"Codex Team Mode only. Default fast for small checks, standard for analysis, deep for difficult reasoning."
                     },
                     "allow_edits": {
                         "type": "boolean",
@@ -1085,6 +1172,10 @@ async fn dispatch_tool(
                 let Some(budget) = teams.get_mut(auth) else {
                     return tool_error("This team turn has ended.".into());
                 };
+                let tier = match budget.tier(args.get("model_tier").and_then(Value::as_str)) {
+                    Ok(t) => t,
+                    Err(e) => return tool_error(e),
+                };
                 if let Err(error) = budget.claim(&target, &cwd, allow_edits, &prompt) {
                     return tool_error(error);
                 }
@@ -1092,11 +1183,12 @@ async fn dispatch_tool(
                 let index = report.calls.len();
                 report.calls.push(crate::team::Call {
                     helper: normalize_agent(&target).unwrap().into(),
+                    model: None,
                     prompt_chars: prompt.chars().count(),
                     elapsed_ms: None,
                     success: None,
                 });
-                Some((budget.trace.clone(), index, std::time::Instant::now()))
+                Some((budget.trace.clone(), index, std::time::Instant::now(), tier))
             } else {
                 None
             };
@@ -1110,8 +1202,13 @@ async fn dispatch_tool(
                 depth,
             };
             let origin = headers.get("x-levity-cwd").map(PathBuf::from);
-            let answer = bridge.delegate.ask_agent_from(req, origin).await;
-            match if let Some((trace, index, start)) = tracking {
+            let routing = tracking.as_ref().map(|(trace, index, _, tier)| Routing {
+                trace: trace.clone(),
+                index: *index,
+                tier: *tier,
+            });
+            let answer = bridge.delegate.ask_routed(req, origin, routing).await;
+            match if let Some((trace, index, start, _)) = tracking {
                 // The parent may have finalized its report on cancellation.
                 if let Some(call) = lock(&trace).calls.get_mut(index) {
                     call.elapsed_ms = Some(start.elapsed().as_millis() as u64);
@@ -1728,6 +1825,55 @@ mod tests {
             caller: None,
             depth: 0,
         }
+    }
+
+    #[tokio::test]
+    async fn team_helpers_receive_explicit_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let delegate = fake_agy(
+            dir.path(),
+            r#"
+if [ "$1" = models ]; then
+  echo "gemini-4-neon-high  Neon"
+  echo "gemini-4-helium  Helium"
+  exit 0
+fi
+echo "$@" > args
+echo '{"event":"result","result":{"response":"OK"}}'
+"#,
+        );
+        let trace = crate::team::Trace::default();
+        lock(&trace).calls.push(crate::team::Call {
+            helper: "agy".into(),
+            model: None,
+            prompt_chars: 1,
+            elapsed_ms: None,
+            success: None,
+        });
+        let request = agy_request(dir.path(), Duration::from_secs(10));
+        let routing = Routing {
+            tier: crate::team::Tier::Fast,
+            index: 0,
+            trace: trace.clone(),
+        };
+        delegate
+            .ask_routed(request.clone(), Some(dir.path().into()), Some(routing))
+            .await
+            .unwrap();
+        assert_eq!(
+            lock(&trace).calls[0].model.as_deref(),
+            Some("gemini-4-helium")
+        );
+        let args = || std::fs::read_to_string(dir.path().join("args")).unwrap();
+        assert!(args().contains("--model gemini-4-helium"));
+        run_claude_once(&dir.path().join("agy"), &request, Some("sonnet"))
+            .await
+            .unwrap();
+        assert!(args().contains("--model sonnet"));
+        run_claude_once(&dir.path().join("agy"), &request, None)
+            .await
+            .unwrap();
+        assert!(!args().contains("--model"));
     }
 
     #[tokio::test]

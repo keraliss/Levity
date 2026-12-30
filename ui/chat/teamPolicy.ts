@@ -5,6 +5,7 @@ export type Choice = {
 export type Project = Choice & { enabled: boolean };
 export function read(raw: string | null): Project {
   const fallback: Project = { mode: "balanced", helpers: [], enabled: true };
+  if (raw === null) return { ...fallback, helpers: ["claude", "agy"] };
   try {
     const parsed = JSON.parse(raw ?? "null");
     if (

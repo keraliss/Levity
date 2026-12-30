@@ -29,6 +29,8 @@ pub struct Report {
 #[serde(rename_all = "camelCase")]
 pub struct Call {
     pub helper: String,
+    #[serde(default)]
+    pub model: Option<String>,
     pub prompt_chars: usize,
     pub elapsed_ms: Option<u64>,
     pub success: Option<bool>,
@@ -42,6 +44,7 @@ pub struct Budget {
     root: PathBuf,
     remaining: Vec<&'static str>,
     limit: usize,
+    economy: bool,
 }
 
 impl TeamChoice {
@@ -88,7 +91,7 @@ impl TeamChoice {
                 _ => "Assign the single highest-value independent check.",
             };
             format!(
-                "This turn: {direction} Handle simple tasks yourself. Split complex requests into dependencies and independent checks. Keep the critical path local. {roles} Use only Levity ask_agent, once per listed helper ({}), read-only. Give each a distinct question, paths and relevant findings, not the transcript. Request a concise answer. Reconcile conflicting evidence against the code. You own all edits and verification. If a helper fails, continue locally and report gaps.",
+                "This turn: {direction} Handle simple tasks yourself. Split complex requests into dependencies and independent checks. Keep the critical path local. {roles} Use only Levity ask_agent, once per listed helper ({}), read-only. Choose model_tier fast for small tasks, standard for normal analysis, deep only for difficult reasoning. Economy always uses fast. Give each a distinct question, paths and relevant findings, not the transcript. Request a concise answer. Reconcile conflicting evidence against the code. You own all edits and verification. If a helper fails, continue locally and report gaps.",
                 remaining.join(", ")
             )
         };
@@ -102,13 +105,71 @@ impl TeamChoice {
                 root: root.to_owned(),
                 remaining,
                 limit,
+                economy: matches!(self.mode, Mode::Economy),
             },
             instructions,
         )
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Tier {
+    Fast,
+    Standard,
+    Deep,
+}
+
+impl Tier {
+    pub fn claude(self) -> &'static str {
+        match self {
+            Self::Fast => "haiku",
+            Self::Standard => "sonnet",
+            Self::Deep => "opus",
+        }
+    }
+
+    pub fn gemini<'a>(self, ids: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+        // Never cross provider families or silently promote a cheap task.
+        let rank = match self {
+            Self::Fast => 0,
+            Self::Standard => 1,
+            Self::Deep => 2,
+        };
+        ids.filter_map(|id| {
+            if !id.starts_with("gemini-")
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+            {
+                return None;
+            }
+            let tier = if id.contains("helium") || id.contains("flash") || id.ends_with("-low") {
+                0
+            } else if id.ends_with("-high") || id.contains("pro") {
+                2
+            } else if id.contains("neon") || id.ends_with("-medium") {
+                1
+            } else {
+                return None;
+            };
+            (tier <= rank).then_some((tier, id))
+        })
+        .max_by_key(|(tier, _)| *tier)
+        .map(|(_, id)| id)
+    }
+}
+
 impl Budget {
+    pub fn tier(&self, requested: Option<&str>) -> Result<Tier, String> {
+        let tier = match requested.unwrap_or("fast") {
+            "fast" => Tier::Fast,
+            "standard" => Tier::Standard,
+            "deep" => Tier::Deep,
+            _ => return Err("Invalid model tier".into()),
+        };
+        Ok(if self.economy { Tier::Fast } else { tier })
+    }
+
     pub fn claim(
         &mut self,
         target: &str,
@@ -172,6 +233,29 @@ mod tests {
     }
 
     #[test]
+    fn team_model_tiers_respect_cost_and_provider() {
+        let ids = [
+            "claude-opus-high",
+            "gemini-4-neon-high",
+            "gemini-4-neon-medium",
+            "gemini-4-helium",
+        ];
+        for (tier, alias, i) in [
+            (Tier::Fast, "haiku", 3),
+            (Tier::Standard, "sonnet", 2),
+            (Tier::Deep, "opus", 1),
+        ] {
+            assert_eq!(tier.claude(), alias);
+            assert_eq!(tier.gemini(ids.into_iter()), Some(ids[i]));
+        }
+        assert_eq!(Tier::Fast.gemini(ids[..3].iter().copied()), None);
+        assert_eq!(
+            Tier::Deep.gemini(["claude-opus-high", "gemini-invalid"].into_iter()),
+            None
+        );
+    }
+
+    #[test]
     fn team_reply_preserves_unicode_and_conclusions() {
         let compact = compact_reply(format!("Start {} Done", "😀".repeat(7000)));
         assert!(compact.starts_with("Start ") && compact.ends_with(" Done"));
@@ -206,6 +290,8 @@ mod tests {
         let mut settings = Settings::default();
         let root = Path::new("/work");
         let (mut b, _) = choice.prepare(&settings, root);
+        assert_eq!(b.tier(Some("deep")).unwrap(), Tier::Fast);
+        assert!(b.tier(Some("arbitrary")).is_err());
         assert!(b.claim("codex", root, false, "test").is_err());
         assert!(b.claim("claude", root, false, "review").is_ok());
         assert!(b.claim("agy", root, false, "test").is_err());

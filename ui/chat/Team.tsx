@@ -56,7 +56,40 @@ export function useTeam(path: string | undefined, settings: Settings | null) {
   };
 }
 
-export function Team({ team }: { team: ReturnType<typeof useTeam> }) {
+export function TeamSwitch({
+  label,
+  checked,
+  disabled,
+  onChange,
+}: {
+  label: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange: (next: boolean) => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      className="team-switch"
+      aria-checked={checked}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+    >
+      <span>{label}</span>
+      <i aria-hidden="true" />
+    </button>
+  );
+}
+
+export function Team({
+  team,
+  save,
+}: {
+  team: ReturnType<typeof useTeam>;
+  save: (change: Partial<Settings>) => Promise<unknown>;
+}) {
+  const [saving, setSaving] = useState(false);
   const [open, setOpen] = useState(false);
   const [available, setAvailable] = useState<string[]>();
   const ref = useRef<HTMLDivElement>(null);
@@ -113,74 +146,92 @@ export function Team({ team }: { team: ReturnType<typeof useTeam> }) {
             ? "Solo"
             : helpers.length
               ? "Team " + helpers.length
-              : "Team"}
+              : "Solo"}
       </button>
       {open && (
         <div role="group" aria-label="Codex team" className="team-options">
-          <strong>Codex team</strong>
-          {!allowed ? (
-            <p>Delegation is off in Settings → Models.</p>
-          ) : (
+          <strong>Team Mode</strong>
+          <TeamSwitch
+            label="All projects"
+            checked={allowed}
+            disabled={saving}
+            onChange={async (teamEnabled) => {
+              setSaving(true);
+              try {
+                await save({ teamEnabled });
+              } finally {
+                setSaving(false);
+              }
+            }}
+          />
+          <TeamSwitch
+            label="This project"
+            checked={allowed && project.enabled}
+            disabled={!allowed || saving}
+            onChange={(enabled) => update({ enabled })}
+          />
+          {allowed && project.enabled ? (
             <>
-              <label>
-                <input
-                  type="checkbox"
-                  checked={project.enabled}
-                  onChange={(e) => update({ enabled: e.target.checked })}
-                />
-                Team Mode for this project
-              </label>
               <p>
-                Choose who can receive project context and use quota for
-                read-only tasks. Codex handles simple requests alone.
+                Codex chooses a helper and model for independent checks. Helpers
+                receive project context and use their own quotas.
               </p>
               {["claude", "agy"].map((id) => {
                 const locked = !eligible(id);
                 const missing = available && !available.includes(id);
+                const name = id === "agy" ? "Gemini" : "Claude";
                 return (
-                  <label key={id}>
-                    <input
-                      type="checkbox"
-                      checked={helpers.includes(id)}
-                      disabled={
-                        !project.enabled ||
-                        locked ||
-                        (!helpers.includes(id) && (!available || missing))
-                      }
-                      onChange={(e) =>
-                        update({
-                          helpers: e.target.checked
-                            ? [...project.helpers, id]
-                            : project.helpers.filter((h) => h !== id),
-                        })
-                      }
-                    />
-                    {id === "agy" ? "Gemini" : "Claude"}{" "}
-                    {locked
-                      ? " · Restricted by settings"
-                      : missing
-                        ? " · Unavailable"
-                        : ""}
-                  </label>
+                  <TeamSwitch
+                    key={id}
+                    label={
+                      name +
+                      (locked
+                        ? " · Restricted"
+                        : missing
+                          ? " · Unavailable"
+                          : "")
+                    }
+                    checked={helpers.includes(id)}
+                    disabled={
+                      locked ||
+                      (!helpers.includes(id) && !available?.includes(id))
+                    }
+                    onChange={(on) =>
+                      update({
+                        helpers: on
+                          ? [...project.helpers, id]
+                          : project.helpers.filter((h) => h !== id),
+                      })
+                    }
+                  />
                 );
               })}
+              {!helpers.some((id) => available?.includes(id)) && available && (
+                <p>No helpers available. Codex will work alone.</p>
+              )}
               <select
                 aria-label="Team strategy"
-                disabled={!project.enabled}
                 value={project.mode}
                 onChange={(e) =>
                   update({ mode: e.target.value as Choice["mode"] })
                 }
               >
-                <option value="balanced">Balanced</option>
-                <option value="economy">Economy · one helper</option>
-                <option value="parallel">Prefer parallel work</option>
+                <option value="balanced">Balanced · automatic model</option>
+                <option value="economy">Economy · one fast helper</option>
+                <option value="parallel">Parallel · automatic models</option>
               </select>
-              <label>
-                <input type="checkbox" checked={once} onChange={team.toggle} />
-                Solo for next message
-              </label>
+              <TeamSwitch
+                label="Solo for next message"
+                checked={once}
+                onChange={team.toggle}
+              />
             </>
+          ) : (
+            <p>
+              {allowed
+                ? "Codex works alone in this project."
+                : "Delegation is off across Levity. Project choices are saved."}
+            </p>
           )}
         </div>
       )}
