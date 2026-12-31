@@ -55,7 +55,11 @@ pub fn bridge_args(url: &str, headers: &[(String, String)], sandbox: &str) -> Ve
         format!("tool_timeout_sec={}", crate::mcp::CLIENT_TIMEOUT_SECS),
     ];
     // `codex exec` cannot ask, so it refuses every tool that is not approved up front.
-    let mut tools = vec![crate::mcp::LIST_AGENTS, crate::mcp::ASK_AGENT];
+    let mut tools = vec![
+        crate::mcp::LIST_AGENTS,
+        crate::mcp::ASK_AGENT,
+        crate::mcp::WAIT_AGENTS,
+    ];
     let mut headers = headers.to_vec();
     if sandbox == "read-only" {
         // The bridge then refuses `allow_edits`, so asking is no way around the sandbox.

@@ -5,6 +5,7 @@ use crate::claude_cli::{self, ClaudeMapper};
 use crate::cli::{AgentUsage, CliModel, CliOut, CliProcess, TaskInfo, TaskStatus};
 use crate::codex_cli::{self, CodexMapper};
 use crate::context;
+use crate::crew::{Crew, Rights};
 use crate::platform::HostEnv;
 use crate::providers::{self, Chunk, Image, Message, RequestOptions, ThinkSplitter, ToolCall};
 use crate::pull_request;
@@ -220,6 +221,10 @@ pub enum ChatEvent {
     /// All subagents and background tasks of this session, after a change (not stored).
     Tasks {
         tasks: Vec<TaskInfo>,
+    },
+    /// The helpers of the last message, after a change (not stored).
+    Team {
+        helpers: Vec<crate::crew::Helper>,
     },
     /// The agent changed its own permission mode (e.g. after an approved plan).
     Mode {
@@ -463,6 +468,8 @@ struct Session {
     context: AtomicU64,
     /// Subagents and background tasks, as last reported.
     tasks: Mutex<Vec<TaskInfo>>,
+    /// Helpers of the last message that work in the background.
+    crew: Mutex<Option<Arc<Crew>>>,
     /// Process group of the running agent CLI (0 = none), to end it synchronously at exit.
     cli_pid: Arc<AtomicU32>,
     /// The tab was closed: nothing may keep the process alive.
@@ -581,6 +588,21 @@ fn claude_wants(config: &ChatConfig, settings: &Settings) -> (String, String) {
     .unwrap_or("auto")
     .to_owned();
     (mode, config.model.trim().to_owned())
+}
+
+fn codex_sandbox<'a>(config: &'a ChatConfig, settings: &'a Settings) -> &'a str {
+    [config.sandbox.trim(), settings.codex_sandbox.trim()]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or("workspace-write")
+}
+
+fn agy_approves(config: &ChatConfig, settings: &Settings) -> bool {
+    match config.permission_mode.trim() {
+        "manual" | "plan" => false,
+        "auto" | "bypassPermissions" | "acceptEdits" => true,
+        _ => settings.agy_auto_approve,
+    }
 }
 
 pub const CLAUDE_HOST: &str = "api.anthropic.com:443";
@@ -806,6 +828,50 @@ impl Turn {
         )
     }
 
+    /// The user switched Claude's permission mode: its helpers follow.
+    fn follow_mode(&self, mode: &str) {
+        if let Some(crew) = lock(&self.session.crew).as_ref() {
+            crew.allow(self.for_helpers(Rights::of_claude(mode)));
+        }
+    }
+
+    /// The user's own setting for Antigravity, the only CLI without a sandbox, counts as well.
+    fn for_helpers(&self, mut rights: Rights) -> Rights {
+        rights.commands &= self.settings.agy_auto_approve;
+        rights
+    }
+
+    /// What `lead` may do in this chat without asking.
+    fn rights(&self, lead: Agent) -> Rights {
+        let config = self.data().config.clone();
+        match lead {
+            Agent::Claude => Rights::of_claude(&claude_wants(&config, &self.settings).0),
+            Agent::Codex => {
+                let sandbox = codex_sandbox(&config, &self.settings);
+                Rights {
+                    write: sandbox != "read-only",
+                    commands: sandbox == "danger-full-access",
+                }
+            }
+            Agent::Agy => {
+                let approved = agy_approves(&config, &self.settings);
+                Rights {
+                    write: approved
+                        || matches!(
+                            config.permission_mode.trim(),
+                            "acceptEdits" | "accept-edits"
+                        ),
+                    commands: approved,
+                }
+            }
+            // Every request to change something is already put to the user if they want that.
+            Agent::Local => Rights {
+                write: true,
+                commands: config.approval == Approval::Auto,
+            },
+        }
+    }
+
     /// The budget of this message and the rules that go with it, when `lead` has a team.
     fn lead_team(
         &self,
@@ -813,9 +879,15 @@ impl Turn {
         lead: Agent,
     ) -> Option<(crate::team::Budget, String)> {
         self.mcp.as_ref()?;
-        let (budget, rules) = team?.route(lead.name(), &self.settings, &self.cwd, |id| {
+        let rights = self.for_helpers(self.rights(lead));
+        let (budget, rules) = team?.route(lead.name(), &self.settings, &self.cwd, rights, |id| {
             crate::mcp::CliAgentDelegate::resolve_binary(id, &self.settings).is_ok()
         });
+        let (sink, session) = (self.sink.clone(), self.session.id.clone());
+        budget
+            .crew
+            .watch(move |helpers| sink.emit(&session, ChatEvent::Team { helpers }));
+        *lock(&self.session.crew) = Some(budget.crew.clone());
         lock(&self.progress).team = Some(budget.trace.clone());
         Some((budget, rules))
     }
@@ -1461,6 +1533,7 @@ impl ChatManager {
                 commands: Mutex::new(None),
                 context: AtomicU64::new(0),
                 tasks: Mutex::new(Vec::new()),
+                crew: Mutex::new(None),
                 cli_pid: Arc::new(AtomicU32::new(0)),
                 closed: AtomicBool::new(false),
                 deleted: AtomicBool::new(false),
@@ -1522,7 +1595,7 @@ impl ChatManager {
                 Some(_) => pull_request::snapshot(turn.cwd.clone()).await,
                 None => None,
             };
-            let outcome = match agent {
+            let mut outcome = match agent {
                 Agent::Local => tokio::select! {
                     result = run_turn(&turn, &path, team) => result.map_err(Some),
                     _ = cancel.cancelled() => Err(None),
@@ -1532,6 +1605,7 @@ impl ChatManager {
                 Agent::Codex => codex_turn(&turn, &text, &images, &cancel, team).await,
                 Agent::Agy => agy_turn(&turn, &text, &images, &cancel, team).await,
             };
+            settle_crew(&turn, &mut outcome, &cancel).await;
             if let (Ok(()), Some(before)) = (&outcome, before)
                 && let Some(after) = pull_request::snapshot(turn.cwd.clone()).await
                 && let Some(text) =
@@ -1671,6 +1745,13 @@ impl ChatManager {
     /// Stops one subagent or background task of a Claude chat.
     pub fn stop_task(&self, id: &str, task_id: &str) -> Result<(), String> {
         let session = self.session(id)?;
+        if task_id.starts_with(crate::crew::TASK_PREFIX) {
+            let crew = lock(&session.crew).clone();
+            return match crew {
+                Some(crew) if crew.stop_one(task_id) => Ok(()),
+                _ => Err("This helper is not working any more".into()),
+            };
+        }
         let sent = lock(&session.commands)
             .as_ref()
             .is_some_and(|tx| tx.send(ClaudeCommand::StopTask(task_id.to_owned())).is_ok());
@@ -1882,6 +1963,42 @@ fn repair_history(messages: &mut Vec<Message>) {
         })
         .collect();
     messages.extend(missing);
+}
+
+/// Ends the background helpers of a turn. If their lead finished without them they may complete
+/// their part, so no file stays half written; Stop and errors end them at once.
+async fn settle_crew(
+    turn: &Turn,
+    outcome: &mut Result<(), Option<String>>,
+    cancel: &CancellationToken,
+) {
+    let Some(crew) = lock(&turn.session.crew).clone() else {
+        return;
+    };
+    crew.rest(true);
+    if outcome.is_ok() && crew.running() {
+        turn.emit(ChatEvent::Status {
+            text: "Waiting for helpers to finish their part".into(),
+        });
+        tokio::select! {
+            _ = crew.idle() => {}
+            _ = cancel.cancelled() => *outcome = Err(None),
+        }
+    }
+    crew.stop();
+    if outcome.is_ok() {
+        for report in crew.leftovers() {
+            let short: String = report
+                .trim_start_matches("## ")
+                .chars()
+                .take(1500)
+                .collect();
+            turn.notice(
+                Level::Info,
+                format!("The lead did not read this result:\n{short}"),
+            );
+        }
+    }
 }
 
 fn finish_turn(turn: &Turn, outcome: Result<(), Option<String>>, started: Instant, path: &Path) {
@@ -2986,6 +3103,7 @@ impl ClaudeProcess {
     /// The CLI now runs in `mode`: remember it and show it.
     fn adopt_mode(&mut self, turn: &Turn, mode: String) {
         self.live.mode = mode.clone();
+        turn.follow_mode(&mode);
         turn.data().config.permission_mode = mode.clone();
         turn.emit(ChatEvent::Mode { mode });
     }
@@ -3053,6 +3171,7 @@ impl ClaudeProcess {
 
     async fn sync_config(&mut self, turn: &Turn) -> Result<(), String> {
         let (mode, model) = claude_wants(&turn.data().config, &turn.settings);
+        turn.follow_mode(&mode);
         self.live.sync(&mut self.proc, &mode, &model).await
     }
 }
@@ -3360,10 +3479,14 @@ async fn watch_claude(turn: &Turn, path: &Path, idle: &CancellationToken) {
                     state: SessionState::Working,
                 });
                 woken.emit(ChatEvent::Wake { text });
-                let end = drive_claude(&woken, claude, start, &cancel).await;
+                if let Some(crew) = lock(&session.crew).as_ref() {
+                    crew.rest(false);
+                }
+                let mut end = drive_claude(&woken, claude, start, &cancel).await;
                 if end.discard {
                     discard_claude(&woken, &mut slot).await;
                 }
+                settle_crew(&woken, &mut end.outcome, &cancel).await;
                 finish_turn(&woken, end.outcome, started, path);
                 if condensing {
                     // Once per break, whatever size the CLI reports now.
@@ -3556,11 +3679,7 @@ async fn codex_turn(
     let args = codex_cli::args(&codex_cli::ExecOptions {
         compact: context_option.as_deref(),
         thread: thread.as_deref(),
-        sandbox: if config.sandbox.trim().is_empty() {
-            &turn.settings.codex_sandbox
-        } else {
-            &config.sandbox
-        },
+        sandbox: codex_sandbox(&config, &turn.settings),
         approval: &turn.settings.codex_approval,
         model: &config.model,
         effort: &config.effort,
@@ -3706,11 +3825,7 @@ async fn agy_turn(
     let config = turn.data().config.clone();
     let binary = turn.cli_binary("agy").map_err(Some)?;
     let conversation = turn.data().agy_conversation.clone();
-    let auto_approve = match config.permission_mode.trim() {
-        "manual" | "plan" => false,
-        "auto" | "bypassPermissions" | "acceptEdits" => true,
-        _ => turn.settings.agy_auto_approve,
-    };
+    let auto_approve = agy_approves(&config, &turn.settings);
     let prompt = turn.with_rules(text, conversation.is_none());
     let team =
         turn.lead_team(team, Agent::Agy)
@@ -4089,6 +4204,7 @@ pub(crate) mod tests {
                 ChatEvent::Status { .. } => "status",
                 ChatEvent::Wake { .. } => "wake",
                 ChatEvent::Tasks { .. } => "tasks",
+                ChatEvent::Team { .. } => "team",
                 ChatEvent::Mode { .. } => "mode",
                 ChatEvent::UsageLimit { .. } => "usage_limit",
             })
@@ -4606,6 +4722,7 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
                 ChatEvent::Status { .. } => "status",
                 ChatEvent::Wake { .. } => "wake",
                 ChatEvent::Tasks { .. } => "tasks",
+                ChatEvent::Team { .. } => "team",
                 ChatEvent::Mode { .. } => "mode",
                 ChatEvent::UsageLimit { .. } => "usage_limit",
             })
@@ -4928,8 +5045,8 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
 import sys, json, os, urllib.request
 here = os.path.dirname(sys.argv[0])
 server = json.loads(sys.argv[sys.argv.index("--mcp-config") + 1])["mcpServers"]["levity"]
-def ask(prompt):
-    body = {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_agent","arguments":{"agent":"agy","prompt":prompt}}}
+def ask(prompt, **more):
+    body = {"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ask_agent","arguments":{"agent":"agy","prompt":prompt,**more}}}
     req = urllib.request.Request(server["url"], json.dumps(body).encode(), {**server["headers"], "Content-Type":"application/json"})
     return json.loads(urllib.request.urlopen(req).read())["result"]
 def out(v):
@@ -4941,7 +5058,10 @@ for line in sys.stdin:
         continue
     content = msg["message"]["content"]
     text = content if isinstance(content, str) else " ".join(b.get("text","") for b in content)
-    replies = [ask("one"), ask("two")]
+    if text.endswith("build"):
+        replies = [ask(text[-40:], allow_edits=True, files=["part.txt"])]
+    else:
+        replies = [ask("one"), ask("two")]
     open(os.path.join(here, "log"), "a").write(json.dumps({"pid":os.getpid(),"text":text,"errors":[r["isError"] for r in replies]}) + "\n")
     out({"type":"system","subtype":"init","session_id":"sess-1"})
     out({"type":"result","subtype":"success","is_error":False,"usage":{}})
@@ -4987,7 +5107,7 @@ else:
             ("second", serde_json::json!(["agy"])),
             ("alone", serde_json::json!([])),
         ] {
-            let team = serde_json::json!({"mode": "balanced", "helpers": helpers});
+            let team = serde_json::json!({"mode": "economy", "helpers": helpers});
             manager
                 .send_with_team(
                     serde_json::from_value(team).unwrap(),
@@ -5011,12 +5131,86 @@ else:
         assert_eq!(log[0]["errors"], serde_json::json!([false, true]));
         assert_eq!(log[1]["errors"], serde_json::json!([false, true]));
         assert_eq!(log[2]["errors"], serde_json::json!([true, true]));
-        assert!(text(0).contains("once per listed helper (agy)") && text(0).ends_with("first"));
+        assert!(text(0).contains("Your helpers: agy.") && text(0).ends_with("first"));
         assert_eq!(text(1), "second");
         assert!(text(2).contains("Do not delegate") && text(2).ends_with("alone"));
         // The transcript shows only what the user wrote.
         let stored = manager.read_stored(&id).unwrap();
         assert!(matches!(&stored.items[0], ChatItem::User { text, .. } if text == "first"));
+        manager.close(&id).unwrap();
+        bridge.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_turn_waits_for_helpers_that_write_and_stop_ends_them() {
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let manager = ChatManager::new(data.path());
+        manager.set_cli_path("claude", script(bin.path(), "claude", LEADING_CLAUDE));
+        let agy = script(
+            bin.path(),
+            "agy",
+            r#"
+import sys, os, time
+here = os.path.dirname(sys.argv[0])
+if sys.argv[1] == "models":
+    print("gemini-4-helium  Helium")
+else:
+    open(os.path.join(here, "started"), "w").write("x")
+    time.sleep(30 if "slowly" in sys.argv[2] else 0.5)
+    open("part.txt", "a").write("built")
+    print('{"event":"result","result":{"response":"Built the part"}}')
+"#,
+        );
+        let settings = Settings {
+            agy_path: agy.to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        *lock(&manager.settings) = settings.clone();
+        let delegate = crate::mcp::CliAgentDelegate::new(Arc::new(move || settings.clone()), None);
+        let bridge = crate::mcp::McpBridge::start(Arc::new(delegate))
+            .await
+            .unwrap();
+        manager.set_mcp_bridge(bridge.clone());
+        let config = ChatConfig {
+            agent: Agent::Claude,
+            ..Default::default()
+        };
+        let id = manager.start(config, None).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink: Arc<dyn EventSink> = Arc::new(Collect(tx));
+        let send = |text: &str| {
+            let team = serde_json::json!({"mode": "balanced", "helpers": ["agy"]});
+            manager
+                .send_with_team(
+                    serde_json::from_value(team).unwrap(),
+                    &id,
+                    text.into(),
+                    vec![],
+                    Some(project.path().to_owned()),
+                    sink.clone(),
+                )
+                .unwrap();
+        };
+        // The lead ends its turn right after starting the helper.
+        send("build");
+        let events = events_until_idle(&mut rx).await;
+        let part = project.path().join("part.txt");
+        assert_eq!(std::fs::read_to_string(&part).unwrap(), "built");
+        assert!(events.iter().any(
+            |e| matches!(e, ChatEvent::Notice { text, .. } if text.contains("Built the part"))
+        ));
+
+        std::fs::remove_file(bin.path().join("started")).unwrap();
+        send("slowly build");
+        let started = bin.path().join("started");
+        wait_for(|| started.exists()).await;
+        manager.stop(&id).unwrap();
+        events_until_idle(&mut rx).await;
+        let crew = lock(&manager.session(&id).unwrap().crew).clone().unwrap();
+        wait_for(|| !crew.running()).await;
+        assert_eq!(std::fs::read_to_string(&part).unwrap(), "built");
         manager.close(&id).unwrap();
         bridge.shutdown();
     }
@@ -6185,6 +6379,88 @@ else:
     #[ignore]
     async fn real_claude_asks_codex() {
         real_agent_asks(Agent::Claude, "", "codex").await;
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn real_claude_leads_writers() {
+        real_team_writes(Agent::Claude, &["codex", "agy"]).await;
+    }
+    #[tokio::test]
+    #[ignore]
+    async fn real_codex_leads_writers() {
+        real_team_writes(Agent::Codex, &["claude", "agy"]).await;
+    }
+
+    /// A lead and two helpers build three files that have to fit together.
+    async fn real_team_writes(agent: Agent, helpers: &[&str]) {
+        let data = tempfile::tempdir().unwrap();
+        let project = tempfile::tempdir().unwrap();
+        let dir = project.path().canonicalize().unwrap();
+        let manager = ChatManager::new(data.path());
+        let delegate = crate::mcp::CliAgentDelegate::new(Arc::new(Settings::default), None);
+        let bridge = crate::mcp::McpBridge::start(Arc::new(delegate))
+            .await
+            .unwrap();
+        manager.set_mcp_bridge(bridge.clone());
+        let config = ChatConfig {
+            agent,
+            ..Default::default()
+        };
+        let id = manager.start(config, None).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let team = serde_json::json!({"mode": "parallel", "helpers": helpers});
+        let prompt = "Build a tiny Python command line tool as a team, with every helper writing one part while you write yours: celsius.py with to_f(c), kelvin.py with to_k(c), and main.py (yours) that prints both for the number in sys.argv[1], one per line. At the end run `python3 main.py 100` and reply with its output.";
+        manager
+            .send_with_team(
+                serde_json::from_value(team).unwrap(),
+                &id,
+                prompt.into(),
+                Vec::new(),
+                Some(dir.clone()),
+                Arc::new(Collect(tx)),
+            )
+            .unwrap();
+        let began = Instant::now();
+        let mut steps = HashSet::new();
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(400), async {
+            while let Some(event) = rx.recv().await {
+                let at = began.elapsed().as_secs();
+                match event {
+                    ChatEvent::ToolCall { name, args, .. } => println!("{at}s {name} {args}"),
+                    ChatEvent::ToolResult { output, status, .. } => {
+                        println!("{at}s   {status:?} {output}")
+                    }
+                    ChatEvent::Notice { text, .. } => println!("{at}s notice {text}"),
+                    ChatEvent::Team { helpers } => {
+                        for h in helpers {
+                            println!(
+                                "{at}s   [{} | {} | {:?} | {:?} | {:?}]",
+                                h.helper, h.title, h.status, h.activity, h.model
+                            );
+                            steps.extend(h.activity.map(|_| h.helper));
+                        }
+                    }
+                    ChatEvent::TurnEnd { .. } => break,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        bridge.shutdown();
+        assert!(ended.is_ok(), "timed out");
+        assert_eq!(steps.len(), helpers.len(), "live steps of {steps:?}");
+        for file in ["celsius.py", "kelvin.py", "main.py"] {
+            assert!(dir.join(file).is_file(), "{file}");
+        }
+        let run = std::process::Command::new("python3")
+            .args(["main.py", "100"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&run.stdout).into_owned();
+        println!("{shown}");
+        assert!(shown.contains("212") && shown.contains("373"));
     }
 
     /// One agent asks another through the bridge and passes the answer on.

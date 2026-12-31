@@ -8,8 +8,10 @@
 
 use crate::{
     agy_cli::{self, AgyMapper},
+    claude_cli::ClaudeMapper,
     cli::{self, CliOut, CliProcess},
     codex_cli::{self, CodexMapper},
+    crew::{self, Assignment, Desk},
     pull_request,
     settings::Settings,
 };
@@ -34,6 +36,7 @@ use tokio::{
 
 pub const LIST_AGENTS: &str = "list_agents";
 pub const ASK_AGENT: &str = "ask_agent";
+pub const WAIT_AGENTS: &str = "wait_agents";
 /// Sent by a caller that may not change files itself.
 pub const READ_ONLY_HEADER: &str = "X-Levity-Read-Only";
 pub const MAX_DELEGATION_DEPTH: u32 = 1;
@@ -43,6 +46,11 @@ pub(crate) const MAX_TIMEOUT_SECS: u64 = 600;
 /// How long an agent waits for the bridge: longer than the bridge waits for a helper. Their own
 /// limits are 60 to 180 s, which cuts off a helper that is still working.
 pub(crate) const CLIENT_TIMEOUT_SECS: u64 = MAX_TIMEOUT_SECS + 60;
+/// A part of the work takes longer than an answer, and nobody blocks on it.
+const TASK_TIMEOUT_SECS: u64 = 1800;
+const MAX_TASK_TIMEOUT_SECS: u64 = 3600;
+/// Below the five minutes after which some HTTP clients give up on a silent server.
+const MAX_WAIT_SECS: u64 = 240;
 const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE_CHARS: usize = 32_000;
 
@@ -55,6 +63,8 @@ pub struct DelegateRequest {
     pub timeout: Duration,
     pub caller: Option<String>,
     pub depth: u32,
+    /// The files it may change, when it works next to other writers.
+    pub work: Option<Assignment>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -85,6 +95,7 @@ pub struct Routing {
 }
 impl Routing {
     fn record(&self, model: &str) {
+        crew::report(crew::Step::Model(model.into()));
         if let Some(call) = lock(&self.trace).calls.get_mut(self.index) {
             call.model = Some(model.into());
         }
@@ -414,6 +425,10 @@ async fn hosted_model(
         })
 }
 
+/// Nobody can answer a permission prompt here: commands run without one, but cannot write outside
+/// the project.
+const CLAUDE_SANDBOX: &str = r#"{"sandbox":{"enabled":true,"autoAllowBashIfSandboxed":true,"allowUnsandboxedCommands":false}}"#;
+
 async fn run_claude_once(
     bin: &Path,
     req: &DelegateRequest,
@@ -424,16 +439,31 @@ async fn run_claude_once(
     } else {
         "plan"
     };
+    let format = if req.work.is_some() {
+        "stream-json"
+    } else {
+        "text"
+    };
     let mut args = vec![
         "-p".to_owned(),
         "--output-format".to_owned(),
-        "text".to_owned(),
+        format.to_owned(),
         "--permission-mode".to_owned(),
         mode.to_owned(),
         "--strict-mcp-config".to_owned(),
     ];
     if let Some(model) = model {
         args.extend(["--model".to_owned(), model.to_owned()]);
+    }
+    if req.work.is_some() {
+        args.extend([
+            "--verbose".to_owned(),
+            "--settings".to_owned(),
+            CLAUDE_SANDBOX.to_owned(),
+        ]);
+        let proc = CliProcess::spawn(bin, &args, &req.cwd)?;
+        let mut mapper = ClaudeMapper::new(&req.cwd);
+        return collect_mapped("Claude", proc, req, true, |line| mapper.feed_line(line)).await;
     }
     let mut proc = CliProcess::spawn(bin, &args, &req.cwd)?;
     let stdin = proc.stdin.take();
@@ -472,14 +502,24 @@ async fn collect_mapped(
     let stdin = proc.stdin.take();
     let mut text = String::new();
     let mut turn_error: Option<String> = None;
+    let mut edits = Edits::new(req.work.as_ref());
     let finished = tokio::time::timeout(req.timeout, async {
         if stdin_prompt {
-            send_prompt(stdin, &req.prompt).await;
+            send_prompt(stdin, &brief(req, true)).await;
         } else {
             drop(stdin);
         }
         while let Some(line) = proc.lines.recv().await {
             for out in map(&line) {
+                edits.see(&out);
+                if let CliOut::ToolCall {
+                    summary,
+                    parent: None,
+                    ..
+                } = &out
+                {
+                    crew::report(crew::Step::Tool(summary.clone()));
+                }
                 match out {
                     CliOut::Text(chunk) => text.push_str(&chunk),
                     CliOut::TurnDone(Some(err)) => turn_error = Some(err),
@@ -490,7 +530,7 @@ async fn collect_mapped(
         proc.child.wait().await.ok()
     })
     .await;
-    match finished {
+    let reply = match finished {
         Ok(status) => {
             if let Some(err) = turn_error {
                 Err(partial_error(err, &text))
@@ -504,6 +544,100 @@ async fn collect_mapped(
             proc.kill().await;
             Err(partial_error(timeout_message(what, req), &text))
         }
+    };
+    match edits.warning() {
+        Some(warning) => reply
+            .map(|text| format!("{text}\n\n{warning}"))
+            .map_err(|text| format!("{text}\n\n{warning}")),
+        None => reply,
+    }
+}
+
+/// The prompt a helper gets: with its files and the rules of the team if it writes next to others.
+fn brief(req: &DelegateRequest, can_run: bool) -> String {
+    match &req.work {
+        Some(work) => work.brief(&req.prompt, can_run),
+        None => req.prompt.clone(),
+    }
+}
+
+/// Notices when a helper changes files that belong to somebody else.
+struct Edits<'a> {
+    work: Option<&'a Assignment>,
+    open: HashMap<String, Vec<String>>,
+    strays: std::collections::BTreeSet<String>,
+}
+
+impl<'a> Edits<'a> {
+    fn new(work: Option<&'a Assignment>) -> Self {
+        Self {
+            work,
+            open: HashMap::new(),
+            strays: Default::default(),
+        }
+    }
+
+    fn see(&mut self, out: &CliOut) {
+        let Some(work) = self.work else { return };
+        match out {
+            CliOut::ToolCall {
+                call_id,
+                name,
+                args,
+                ..
+            } => {
+                self.open.insert(call_id.clone(), edited(name, args));
+            }
+            CliOut::ToolResult {
+                call_id,
+                status: crate::chat::ToolStatus::Ok,
+                ..
+            } => {
+                let files = self.open.remove(call_id).unwrap_or_default();
+                self.strays
+                    .extend(files.iter().filter_map(|file| work.stray(file)));
+            }
+            _ => {}
+        }
+    }
+
+    fn warning(&self) -> Option<String> {
+        if self.strays.is_empty() {
+            return None;
+        }
+        let files: Vec<_> = self.strays.iter().map(String::as_str).collect();
+        Some(format!(
+            "Levity: this helper also changed files that were not its own: {}. Check them.",
+            files.join(", ")
+        ))
+    }
+}
+
+/// The files that an edit tool of any of the CLIs changes.
+fn edited(name: &str, args: &Value) -> Vec<String> {
+    match name {
+        "apply_patch" => args["changes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|change| change["path"].as_str().map(str::to_owned))
+            .collect(),
+        "Write"
+        | "Edit"
+        | "MultiEdit"
+        | "NotebookEdit"
+        | "write_file"
+        | "edit_file"
+        | "write_to_file"
+        | "replace_file_content"
+        | "multi_replace_file_content" => {
+            ["file_path", "notebook_path", "Path", "path", "TargetFile"]
+                .iter()
+                .find_map(|key| args[key].as_str().map(str::to_owned))
+                .into_iter()
+                .collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -520,8 +654,9 @@ async fn run_agy_model(bin: &Path, req: &DelegateRequest, model: &str) -> Result
         "plan"
     };
     // Plan mode keeps it from editing, but left alone it answers with a plan file to approve.
+    let commands = req.work.as_ref().is_none_or(|work| work.commands);
     let prompt = if req.allow_edits {
-        req.prompt.clone()
+        brief(req, commands)
     } else {
         format!("{AGY_ANSWER_DIRECTLY}\n\n{}", req.prompt)
     };
@@ -529,7 +664,8 @@ async fn run_agy_model(bin: &Path, req: &DelegateRequest, model: &str) -> Result
         prompt: &prompt,
         conversation: None,
         model,
-        auto_approve: req.allow_edits,
+        // It has no real sandbox. Without approval it still edits, inside the project only.
+        auto_approve: req.allow_edits && commands,
         mode,
     });
     let proc = CliProcess::spawn(bin, &args, &req.cwd)?;
@@ -540,6 +676,9 @@ async fn run_agy_model(bin: &Path, req: &DelegateRequest, model: &str) -> Result
         mapper.feed_line(line)
     })
     .await?;
+    if reply.is_empty() && refused && req.allow_edits {
+        return Err("Antigravity stopped without a report when it tried something it may not do here, such as running a command. What it changed so far is in the folder: check it and finish the part.".into());
+    }
     if reply.is_empty() && refused {
         return Err("Antigravity gave no answer: it tried something it may not do while read-only, such as running a command. Put what it needs (for example the output of git diff) in the prompt and ask again.".into());
     }
@@ -607,6 +746,7 @@ pub struct McpBridge {
     /// By credential. Without a budget, a credential works like the bridge's own token.
     teams: Mutex<HashMap<String, Option<crate::team::Budget>>>,
     delegate: Arc<dyn AgentDelegate>,
+    desk: Desk,
     stop_tx: watch::Sender<bool>,
     /// Tool calls currently running.
     in_flight: Arc<AtomicUsize>,
@@ -636,6 +776,7 @@ impl McpBridge {
             token,
             teams: Mutex::new(HashMap::new()),
             delegate,
+            desk: Desk::default(),
             stop_tx,
             in_flight: Arc::new(AtomicUsize::new(0)),
             cancels: Mutex::new(HashMap::new()),
@@ -680,8 +821,8 @@ impl McpBridge {
 
     /// Every Antigravity process reads the same MCP config, so its calls cannot carry the credential
     /// of their chat. They belong to the Antigravity message running in that project. With several
-    /// there, one that may still ask `target` answers for it.
-    fn agy_team(&self, cwd: &Path, target: &str) -> Option<String> {
+    /// there, one that `fits` the call answers for it.
+    fn agy_team(&self, cwd: &Path, fits: impl Fn(&crate::team::Budget) -> bool) -> Option<String> {
         let teams = lock(&self.teams);
         let running: Vec<_> = teams
             .iter()
@@ -690,14 +831,33 @@ impl McpBridge {
             .collect();
         running
             .iter()
-            .find(|(_, budget)| budget.offers(target))
+            .find(|(_, budget)| fits(budget))
             .or(running.first())
             .map(|(auth, _)| (*auth).clone())
     }
 
-    /// `ask_agent` for the local agent, which runs inside the app instead of calling over HTTP.
-    pub async fn ask_as_team(
+    /// The credential of the lead that calls, if this call belongs to a team.
+    fn lead(
         &self,
+        headers: &HashMap<String, String>,
+        cwd: &Path,
+        fits: impl Fn(&crate::team::Budget) -> bool,
+    ) -> Option<String> {
+        headers
+            .get("authorization")
+            .filter(|auth| **auth != format!("Bearer {}", self.token))
+            .cloned()
+            .or_else(|| {
+                (headers.get("x-levity-caller").map(String::as_str) == Some("agy"))
+                    .then(|| self.agy_team(cwd, fits))
+                    .flatten()
+            })
+    }
+
+    /// A tool call of the local agent, which runs inside the app instead of calling over HTTP.
+    pub async fn call_as_team(
+        &self,
+        name: &str,
         authorization: &str,
         cwd: &Path,
         args: &Value,
@@ -710,7 +870,7 @@ impl McpBridge {
                 cwd.to_string_lossy().into_owned(),
             ),
         ]);
-        let reply = dispatch_tool(self, "ask_agent", args, &headers).await;
+        let reply = dispatch_tool(self, name, args, &headers).await;
         let text = reply["content"][0]["text"]
             .as_str()
             .unwrap_or_default()
@@ -886,6 +1046,17 @@ fn with_cwd(mut properties: Value) -> Value {
     properties
 }
 
+pub const WAIT_DESCRIPTION: &str = "Team Mode: wait for the helpers you started in the background. Returns as soon as one is done, with its report and who is still working. Do your own part first, and call it until nobody is working before you finish.";
+
+pub fn wait_properties() -> Value {
+    json!({
+        "timeout_seconds": {
+            "type": "integer",
+            "description": "Maximum seconds to wait (default and maximum 240). Call again to go on waiting."
+        }
+    })
+}
+
 fn tool_definitions(local: bool) -> Value {
     let (names, local_name, local_help) = if local {
         (
@@ -912,7 +1083,7 @@ fn tool_definitions(local: bool) -> Value {
         },
         {
             "name": ASK_AGENT,
-            "description": format!("Delegate a question, code review, research task, or edit to another coding agent managed by Levity (claude, agy/Antigravity, codex{local_name}). Runs in read-only plan mode by default unless allow_edits is true. Antigravity callers must pass `cwd` (an absolute path)."),
+            "description": format!("Delegate a question, code review, research task, or edit to another coding agent managed by Levity (claude, agy/Antigravity, codex{local_name}). Runs in read-only plan mode by default unless allow_edits is true. In Team Mode a helper with allow_edits works in the background on the `files` you give it; collect its result with wait_agents. Antigravity callers must pass `cwd` (an absolute path)."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -937,16 +1108,38 @@ fn tool_definitions(local: bool) -> Value {
                         "type": "boolean",
                         "description": "Allow the target agent to edit files or run mutating commands. Defaults to false (read-only plan mode)."
                     },
+                    "title": {
+                        "type": "string",
+                        "description": "Team Mode: this part in 2 to 6 plain words, shown to the user, e.g. Login form or Review of the parser."
+                    },
+                    "files": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Team Mode, required with allow_edits: every file or folder this helper may create, change or delete, relative to the project. Nobody else changes them until it is done."
+                    },
+                    "background": {
+                        "type": "boolean",
+                        "description": "Team Mode only: return at once and collect the answer with wait_agents. Always on with allow_edits."
+                    },
                     "cwd": {
                         "type": "string",
                         "description": "Absolute path of the project directory to work in. Defaults to the caller's workspace when the client sends it; required when it does not (Antigravity)."
                     },
                     "timeout_seconds": {
                         "type": "integer",
-                        "description": "Maximum seconds to wait for a response (default 180, range 15-600)."
+                        "description": "Maximum seconds to wait for a response (default 180, range 15-600; in the background default 1800, up to 3600)."
                     }
                 },
                 "required": ["agent", "prompt"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": WAIT_AGENTS,
+            "description": WAIT_DESCRIPTION,
+            "inputSchema": {
+                "type": "object",
+                "properties": with_cwd(wait_properties()),
                 "additionalProperties": false
             }
         },
@@ -1258,11 +1451,6 @@ async fn dispatch_tool(
                     "You are read-only, so the agent you ask is too. Call the tool again without allow_edits.".into(),
                 );
             }
-            let timeout_secs = args
-                .get("timeout_seconds")
-                .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_TIMEOUT_SECS)
-                .clamp(MIN_TIMEOUT_SECS, MAX_TIMEOUT_SECS);
             let caller = headers.get("x-levity-caller").cloned();
             let depth = headers
                 .get("x-levity-depth")
@@ -1278,16 +1466,19 @@ async fn dispatch_tool(
                 Err(message) => return tool_error(message),
             };
             let mut origin = headers.get("x-levity-cwd").map(PathBuf::from);
-            let scoped = headers
-                .get("authorization")
-                .filter(|auth| **auth != format!("Bearer {}", bridge.token))
-                .cloned()
-                .or_else(|| {
-                    (caller.as_deref() == Some("agy"))
-                        .then(|| bridge.agy_team(&cwd, &target))
-                        .flatten()
-                });
-            let tracking = {
+            if allow_edits
+                && caller.as_deref() == Some("agy")
+                && lock(&bridge.teams)
+                    .values()
+                    .flatten()
+                    .any(|budget| budget.leads("agy", &cwd) && !budget.crew.rights().write)
+            {
+                // Which chat calls is unknown, so the strictest one counts.
+                return tool_error("An Antigravity chat that may only read is working in this project, so helpers only read. Ask without allow_edits.".into());
+            }
+            let mut allowance = None;
+            {
+                let scoped = bridge.lead(headers, &cwd, |budget| budget.offers(&target));
                 let mut teams = lock(&bridge.teams);
                 let budget = match scoped.map(|auth| teams.get_mut(&auth)) {
                     Some(None) => return tool_error("This team turn has ended.".into()),
@@ -1296,39 +1487,26 @@ async fn dispatch_tool(
                 };
                 if let Some(budget) = budget {
                     origin.get_or_insert_with(|| budget.root().to_owned());
-                    let family = match budget
-                        .family(&target, args.get("hosted_family").and_then(Value::as_str))
-                    {
-                        Ok(f) => f,
-                        Err(e) => return tool_error(e),
-                    };
-                    let tier = match budget.tier(args.get("model_tier").and_then(Value::as_str)) {
-                        Ok(t) => t,
-                        Err(e) => return tool_error(e),
-                    };
-                    if let Err(error) = budget.claim(&target, &cwd, allow_edits, &prompt) {
-                        return tool_error(error);
+                    match claim(budget, &bridge.desk, args, &target, &cwd, &prompt) {
+                        Ok(claimed) => allowance = Some(claimed),
+                        Err(error) => return tool_error(error),
                     }
-                    let mut report = lock(&budget.trace);
-                    let index = report.calls.len();
-                    report.calls.push(crate::team::Call {
-                        helper: normalize_agent(&target).unwrap().into(),
-                        model: None,
-                        prompt_chars: prompt.chars().count(),
-                        elapsed_ms: None,
-                        success: None,
-                    });
-                    Some((
-                        budget.trace.clone(),
-                        index,
-                        std::time::Instant::now(),
-                        (tier, family),
-                    ))
-                } else {
-                    None
                 }
+            }
+            let background = allowance.as_ref().is_some_and(|a| {
+                a.reserved.is_some() || args["background"].as_bool().unwrap_or(false)
+            });
+            let (usual, most) = match (background, allow_edits) {
+                (true, true) => (TASK_TIMEOUT_SECS, MAX_TASK_TIMEOUT_SECS),
+                (true, false) => (DEFAULT_TIMEOUT_SECS, MAX_TASK_TIMEOUT_SECS),
+                _ => (DEFAULT_TIMEOUT_SECS, MAX_TIMEOUT_SECS),
             };
-            let req = DelegateRequest {
+            let timeout_secs = args
+                .get("timeout_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(usual)
+                .clamp(MIN_TIMEOUT_SECS, most);
+            let mut req = DelegateRequest {
                 target,
                 prompt,
                 cwd,
@@ -1336,34 +1514,98 @@ async fn dispatch_tool(
                 timeout: Duration::from_secs(timeout_secs),
                 caller,
                 depth,
+                work: None,
             };
-            let routing = tracking
-                .as_ref()
-                .map(|(trace, index, _, (tier, family))| Routing {
-                    family: *family,
-                    trace: trace.clone(),
-                    index: *index,
-                    tier: *tier,
-                });
-            let answer = bridge.delegate.ask_routed(req, origin, routing).await;
-            match if let Some((trace, index, start, _)) = tracking {
-                // The parent may have finalized its report on cancellation.
-                if let Some(call) = lock(&trace).calls.get_mut(index) {
-                    call.elapsed_ms = Some(start.elapsed().as_millis() as u64);
-                    call.success = Some(answer.is_ok());
+            let answer = match allowance {
+                None => bridge.delegate.ask_routed(req, origin, None).await,
+                Some(Allowance {
+                    crew,
+                    helper,
+                    reserved,
+                    call,
+                    routing,
+                }) => {
+                    let mut files = String::new();
+                    let reserved = reserved.map(|(work, reserved)| {
+                        files = work.list();
+                        req.work = Some(work);
+                        reserved
+                    });
+                    let title = args["title"]
+                        .as_str()
+                        .into_iter()
+                        .chain(req.prompt.lines())
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())
+                        .unwrap_or_default();
+                    let part = crew::Part {
+                        helper: helper.into(),
+                        title: title.chars().take(120).collect(),
+                        files,
+                    };
+                    let delegate = bridge.delegate.clone();
+                    let asked = async move {
+                        let started = std::time::Instant::now();
+                        let answer = delegate.ask_routed(req, origin, Some(routing)).await;
+                        // The parent may have finalized its report on cancellation.
+                        if let Some(call) = lock(&call.0).calls.get_mut(call.1) {
+                            call.elapsed_ms = Some(started.elapsed().as_millis() as u64);
+                            call.success = Some(answer.is_ok());
+                        }
+                        answer
+                            .map(crate::team::compact_reply)
+                            .map_err(crate::team::compact_reply)
+                    };
+                    if background {
+                        let in_flight = bridge.in_flight.clone();
+                        let mut stop = bridge.stop_tx.subscribe();
+                        // Counted from now on: closing the app waits until the helper is gone.
+                        let running = Running::new(&in_flight);
+                        crew.start(part, async move {
+                            let _running = running;
+                            let _reserved = reserved;
+                            tokio::select! {
+                                biased;
+                                _ = async { let _ = stop.wait_for(|stopped| *stopped).await; } => {
+                                    Err("Levity is closing.".into())
+                                }
+                                answer = asked => answer,
+                            }
+                        })
+                        .map(|task| format!(
+                            "{task} started. Go on with your own part and collect the result with {WAIT_AGENTS}."
+                        ))
+                    } else {
+                        let shown = crew.follow(part);
+                        let answer = shown.shown(asked).await;
+                        shown.done(answer.clone());
+                        answer
+                    }
                 }
-                answer
-                    .map(crate::team::compact_reply)
-                    .map_err(crate::team::compact_reply)
-            } else {
-                answer
-            } {
-                Ok(text) => json!({
-                    "content": [{ "type": "text", "text": if text.is_empty() { "(empty reply)".to_owned() } else { text } }],
-                    "isError": false
-                }),
+            };
+            match answer {
+                Ok(text) if text.is_empty() => tool_text("(empty reply)".into()),
+                Ok(text) => tool_text(text),
                 Err(err) => tool_error(err),
             }
+        }
+        WAIT_AGENTS => {
+            let root = args["cwd"]
+                .as_str()
+                .or(headers.get("x-levity-cwd").map(String::as_str))
+                .map(crate::settings::expand_tilde)
+                .unwrap_or_default();
+            let crew = bridge
+                .lead(headers, &root, |budget| budget.crew.busy())
+                .and_then(|auth| Some(lock(&bridge.teams).get(&auth)?.as_ref()?.crew.clone()));
+            let Some(crew) = crew else {
+                return tool_error("No helper is working for you. Go on alone.".into());
+            };
+            let limit = args["timeout_seconds"]
+                .as_u64()
+                .unwrap_or(MAX_WAIT_SECS)
+                .clamp(1, MAX_WAIT_SECS);
+            tool_text(crew.wait(Duration::from_secs(limit)).await)
         }
         pull_request::OPEN_PR | pull_request::MERGE_PR => {
             // The agent that delegated the work ships it.
@@ -1389,6 +1631,80 @@ async fn dispatch_tool(
         }
         other => tool_error(format!("Unknown tool: {other}")),
     }
+}
+
+/// What a team's lead gets for one request to a helper.
+struct Allowance {
+    crew: Arc<crate::crew::Crew>,
+    helper: &'static str,
+    reserved: Option<(Assignment, crate::crew::Reserved)>,
+    /// Where the call is recorded.
+    call: (crate::team::Trace, usize),
+    routing: Routing,
+}
+
+fn claim(
+    budget: &mut crate::team::Budget,
+    desk: &Desk,
+    args: &Value,
+    target: &str,
+    cwd: &Path,
+    prompt: &str,
+) -> Result<Allowance, String> {
+    let helper = normalize_agent(target).ok_or("Unknown helper.")?;
+    let family = budget.family(target, args["hosted_family"].as_str())?;
+    let tier = budget.tier(args["model_tier"].as_str())?;
+    let edits = args["allow_edits"].as_bool().unwrap_or(false);
+    if budget.crew.resting() && (edits || args["background"].as_bool().unwrap_or(false)) {
+        return Err("Your message has ended, so no helper can start in the background now.".into());
+    }
+    // Put back at once if the budget refuses.
+    let reserved = if edits {
+        let files: Vec<String> = args["files"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|file| file.as_str().map(str::to_owned))
+            .collect();
+        let commands = budget.crew.rights().commands;
+        let work = Assignment::new(budget.root(), &files, commands)?;
+        let reserved = desk.reserve(helper, &work)?;
+        Some((work, reserved))
+    } else {
+        None
+    };
+    budget.claim(target, cwd, edits, prompt)?;
+    let trace = budget.trace.clone();
+    let index = {
+        let mut report = lock(&trace);
+        report.calls.push(crate::team::Call {
+            helper: helper.into(),
+            model: None,
+            prompt_chars: prompt.chars().count(),
+            elapsed_ms: None,
+            success: None,
+        });
+        report.calls.len() - 1
+    };
+    Ok(Allowance {
+        crew: budget.crew.clone(),
+        helper,
+        reserved,
+        call: (trace.clone(), index),
+        routing: Routing {
+            family,
+            tier,
+            trace,
+            index,
+        },
+    })
+}
+
+fn tool_text(text: String) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false
+    })
 }
 
 fn tool_error(message: String) -> Value {
@@ -1471,6 +1787,7 @@ async fn send_http(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crew::Rights;
     use std::sync::Mutex;
 
     struct FakeDelegate {
@@ -1518,6 +1835,7 @@ mod tests {
             url: String::new(),
             token: "regular".into(),
             delegate: fake.clone(),
+            desk: Desk::default(),
             teams: Mutex::default(),
             stop_tx: watch::channel(false).0,
             in_flight: Arc::default(),
@@ -1526,13 +1844,18 @@ mod tests {
         });
         let root = tempfile::tempdir().unwrap();
         let choice: crate::team::TeamChoice = serde_json::from_value(json!({
-            "helpers": ["claude", "agy"], "mode": "parallel"
+            "helpers": ["claude", "agy"], "mode": "balanced"
         }))
         .unwrap();
         let lease = bridge.team_lease();
         lease.set(
             choice
-                .prepare("codex", &crate::settings::Settings::default(), root.path())
+                .prepare(
+                    "codex",
+                    &crate::settings::Settings::default(),
+                    root.path(),
+                    Rights::ALL,
+                )
                 .0,
         );
         let headers = HashMap::from([
@@ -1585,7 +1908,12 @@ mod tests {
         .unwrap();
         let prepare = || {
             choice
-                .prepare("agy", &crate::settings::Settings::default(), root.path())
+                .prepare(
+                    "agy",
+                    &crate::settings::Settings::default(),
+                    root.path(),
+                    Rights::ALL,
+                )
                 .0
         };
         let shared = HashMap::from([
@@ -1608,6 +1936,32 @@ mod tests {
             call(ask("claude", root.path(), false)).await["isError"],
             true
         );
+        // Antigravity can hand out work and collect it, too.
+        let part = json!({"agent": "codex", "prompt": "Build it", "cwd": root.path(), "allow_edits": true, "files": ["a.rs"]});
+        assert_eq!(call(part.clone()).await["isError"], false);
+        let wait = json!({"cwd": root.path()});
+        let report = dispatch_tool(&bridge, WAIT_AGENTS, &wait, &shared).await;
+        assert!(
+            report
+                .to_string()
+                .contains("reply from codex (allow_edits=true)")
+        );
+        // Between two messages nobody could stop a helper that writes.
+        let crew = lock(&bridge.teams)[&lease.authorization]
+            .as_ref()
+            .unwrap()
+            .crew
+            .clone();
+        crew.rest(true);
+        let late = json!({"agent": "codex", "prompt": "Late", "cwd": root.path(), "allow_edits": true, "files": ["a.rs"]});
+        assert!(
+            call(late.clone())
+                .await
+                .to_string()
+                .contains("message has ended")
+        );
+        crew.rest(false);
+        assert_eq!(call(late).await["isError"], false);
         // The next message starts afresh, on the same credential.
         lease.set(prepare());
         assert_eq!(
@@ -1630,12 +1984,18 @@ mod tests {
         let lease = bridge.team_lease();
         lease.set(
             choice
-                .prepare("local", &crate::settings::Settings::default(), root.path())
+                .prepare(
+                    "local",
+                    &crate::settings::Settings::default(),
+                    root.path(),
+                    Rights::ALL,
+                )
                 .0,
         );
         let local = async || {
             bridge
-                .ask_as_team(
+                .call_as_team(
+                    ASK_AGENT,
                     &lease.authorization,
                     root.path(),
                     &ask("codex", root.path(), false),
@@ -1707,7 +2067,13 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["list_agents", "ask_agent", "open_pr", "merge_pr"]
+            vec![
+                "list_agents",
+                "ask_agent",
+                "wait_agents",
+                "open_pr",
+                "merge_pr"
+            ]
         );
 
         // tools/call ask_agent defaults to allow_edits=false and passes caller headers.
@@ -1858,6 +2224,7 @@ mod tests {
             timeout: Duration::from_secs(20),
             caller: None,
             depth: 0,
+            work: None,
         };
         let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
 
@@ -2105,6 +2472,119 @@ mod tests {
             timeout,
             caller: None,
             depth: 0,
+            work: None,
+        }
+    }
+
+    /// Works on every request until it is released.
+    #[derive(Default)]
+    struct SlowDelegate {
+        seen: Mutex<Vec<DelegateRequest>>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl AgentDelegate for SlowDelegate {
+        fn list_agents(&self) -> Vec<AgentAvailability> {
+            Vec::new()
+        }
+        fn ask_agent(&self, req: DelegateRequest) -> DelegateFuture {
+            let release = self.release.clone();
+            let reply = format!("{} is done", req.target);
+            self.seen.lock().unwrap().push(req);
+            Box::pin(async move {
+                release.notified().await;
+                Ok(reply)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn team_helpers_write_at_the_same_time_in_their_own_files() {
+        let root = tempfile::tempdir().unwrap();
+        let slow = Arc::new(SlowDelegate::default());
+        let bridge = McpBridge::start(slow.clone()).await.unwrap();
+        let choice: crate::team::TeamChoice = serde_json::from_value(json!({
+            "helpers": ["codex", "agy"], "mode": "parallel"
+        }))
+        .unwrap();
+        let lease = bridge.team_lease();
+        lease.set(
+            choice
+                .prepare("claude", &Settings::default(), root.path(), Rights::ALL)
+                .0,
+        );
+        let headers = HashMap::from([
+            ("authorization".to_owned(), lease.authorization.clone()),
+            (
+                "x-levity-cwd".to_owned(),
+                root.path().to_string_lossy().into_owned(),
+            ),
+        ]);
+        let call = async |name: &str, args: Value| {
+            let reply = dispatch_tool(&bridge, name, &args, &headers).await;
+            let text = reply["content"][0]["text"].as_str().unwrap().to_owned();
+            (reply["isError"] == false, text)
+        };
+        let part = |agent: &str, files: &[&str]| json!({"agent": agent, "prompt": format!("Build {files:?}"), "allow_edits": true, "files": files});
+
+        assert!(!call(ASK_AGENT, part("codex", &[])).await.0);
+        // Both start at once, and the lead is free to go on.
+        let (ok, text) = call(ASK_AGENT, part("codex", &["ui"])).await;
+        assert!(ok && text.contains("codex (task 1, ui) started"), "{text}");
+        assert!(call(ASK_AGENT, part("agy", &["src/a.rs"])).await.0);
+        eventually("both", || slow.seen.lock().unwrap().len() == 2).await;
+        let (ok, text) = call(ASK_AGENT, part("agy", &["ui/b.ts"])).await;
+        assert!(!ok && text.contains("codex is changing ui"), "{text}");
+        {
+            let seen = slow.seen.lock().unwrap();
+            assert!(seen.iter().all(|r| r.allow_edits && r.work.is_some()));
+            assert_eq!(seen[0].timeout, Duration::from_secs(TASK_TIMEOUT_SECS));
+        }
+        let (_, text) = call(WAIT_AGENTS, json!({"timeout_seconds": 1})).await;
+        assert!(text.starts_with("Still working: codex"), "{text}");
+        slow.release.notify_waiters();
+        let mut heard = String::new();
+        while !heard.contains("No other helper is working") {
+            heard += &call(WAIT_AGENTS, json!({})).await.1;
+        }
+        assert!(heard.contains("codex is done") && heard.contains("agy is done"));
+
+        // The same helper goes on, and the files are free again.
+        assert!(call(ASK_AGENT, part("agy", &["ui/b.ts"])).await.0);
+        eventually("third", || slow.seen.lock().unwrap().len() == 3).await;
+        assert_eq!(bridge.in_flight.load(Ordering::SeqCst), 1);
+        // The end of the team ends its work.
+        drop(lease);
+        eventually("the end", || bridge.in_flight.load(Ordering::SeqCst) == 0).await;
+        assert!(!call(WAIT_AGENTS, json!({})).await.0);
+        bridge.shutdown();
+    }
+
+    #[tokio::test]
+    async fn a_writing_helper_is_briefed_and_reports_stray_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let delegate = fake_agy(
+            dir.path(),
+            r#"
+printf '%s\n' "$@" > args
+edit() { echo '{"event":"step_update","step_update":{"conversation_id":"c","step_index":'$1',"state":"'$3'","step_type":"tool","tool_name":"write_file","tool_info":{"name":"write_file","parameters":{"Path":"'$2'"}}}}'; }
+edit 1 docs/a.md ACTIVE; edit 1 docs/a.md DONE
+edit 2 src/other.rs ACTIVE; edit 2 src/other.rs DONE
+edit 3 src/refused.rs ACTIVE; edit 3 src/refused.rs ERROR
+echo '{"event":"result","result":{"response":"OK"}}'
+"#,
+        );
+        for commands in [true, false] {
+            let mut request = agy_request(dir.path(), Duration::from_secs(10));
+            request.allow_edits = true;
+            request.work =
+                Some(Assignment::new(dir.path(), &["docs".to_owned()], commands).unwrap());
+            let reply = delegate.ask_agent(request).await.unwrap();
+            assert!(reply.contains("not its own: src/other.rs."), "{reply}");
+            let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
+            assert!(args.contains("change or delete only: docs") && args.contains("accept-edits"));
+            assert_eq!(args.contains("--dangerously-skip-permissions"), commands);
+            assert_eq!(args.contains("Do not run commands"), !commands);
         }
     }
 
