@@ -222,6 +222,10 @@ pub enum ChatEvent {
     Tasks {
         tasks: Vec<TaskInfo>,
     },
+    /// The helpers of the last message, after a change (not stored).
+    Team {
+        helpers: Vec<crate::crew::Helper>,
+    },
     /// The agent changed its own permission mode (e.g. after an approved plan).
     Mode {
         mode: String,
@@ -879,6 +883,10 @@ impl Turn {
         let (budget, rules) = team?.route(lead.name(), &self.settings, &self.cwd, rights, |id| {
             crate::mcp::CliAgentDelegate::resolve_binary(id, &self.settings).is_ok()
         });
+        let (sink, session) = (self.sink.clone(), self.session.id.clone());
+        budget
+            .crew
+            .watch(move |helpers| sink.emit(&session, ChatEvent::Team { helpers }));
         *lock(&self.session.crew) = Some(budget.crew.clone());
         lock(&self.progress).team = Some(budget.trace.clone());
         Some((budget, rules))
@@ -1737,6 +1745,13 @@ impl ChatManager {
     /// Stops one subagent or background task of a Claude chat.
     pub fn stop_task(&self, id: &str, task_id: &str) -> Result<(), String> {
         let session = self.session(id)?;
+        if task_id.starts_with(crate::crew::TASK_PREFIX) {
+            let crew = lock(&session.crew).clone();
+            return match crew {
+                Some(crew) if crew.stop_one(task_id) => Ok(()),
+                _ => Err("This helper is not working any more".into()),
+            };
+        }
         let sent = lock(&session.commands)
             .as_ref()
             .is_some_and(|tx| tx.send(ClaudeCommand::StopTask(task_id.to_owned())).is_ok());
@@ -4186,6 +4201,7 @@ pub(crate) mod tests {
                 ChatEvent::Status { .. } => "status",
                 ChatEvent::Wake { .. } => "wake",
                 ChatEvent::Tasks { .. } => "tasks",
+                ChatEvent::Team { .. } => "team",
                 ChatEvent::Mode { .. } => "mode",
                 ChatEvent::UsageLimit { .. } => "usage_limit",
             })
@@ -4703,6 +4719,7 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
                 ChatEvent::Status { .. } => "status",
                 ChatEvent::Wake { .. } => "wake",
                 ChatEvent::Tasks { .. } => "tasks",
+                ChatEvent::Team { .. } => "team",
                 ChatEvent::Mode { .. } => "mode",
                 ChatEvent::UsageLimit { .. } => "usage_limit",
             })
@@ -6402,6 +6419,7 @@ else:
             )
             .unwrap();
         let began = Instant::now();
+        let mut steps = HashSet::new();
         let ended = tokio::time::timeout(std::time::Duration::from_secs(400), async {
             while let Some(event) = rx.recv().await {
                 let at = began.elapsed().as_secs();
@@ -6411,6 +6429,15 @@ else:
                         println!("{at}s   {status:?} {output}")
                     }
                     ChatEvent::Notice { text, .. } => println!("{at}s notice {text}"),
+                    ChatEvent::Team { helpers } => {
+                        for h in helpers {
+                            println!(
+                                "{at}s   [{} | {} | {:?} | {:?} | {:?}]",
+                                h.helper, h.title, h.status, h.activity, h.model
+                            );
+                            steps.extend(h.activity.map(|_| h.helper));
+                        }
+                    }
                     ChatEvent::TurnEnd { .. } => break,
                     _ => {}
                 }
@@ -6419,6 +6446,7 @@ else:
         .await;
         bridge.shutdown();
         assert!(ended.is_ok(), "timed out");
+        assert_eq!(steps.len(), helpers.len(), "live steps of {steps:?}");
         for file in ["celsius.py", "kelvin.py", "main.py"] {
             assert!(dir.join(file).is_file(), "{file}");
         }

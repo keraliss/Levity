@@ -119,11 +119,14 @@ export function TeamSwitch({
 export function Team({
   team,
   name,
+  working,
   save,
 }: {
   team: ReturnType<typeof useTeam>;
   /** Display name of the leading agent. */
   name: string;
+  /** Helpers at work right now. */
+  working: number;
   save: (change: Partial<Settings>) => Promise<unknown>;
 }) {
   const [saving, setSaving] = useState(false);
@@ -158,11 +161,17 @@ export function Team({
         className="tool-button"
         aria-label="Team Mode"
         aria-expanded={open}
-        title={`Team Mode: ${name} leads`}
+        title={
+          working
+            ? `${working} ${working === 1 ? "helper is" : "helpers are"} working`
+            : `Team Mode: ${name} leads`
+        }
         onClick={() => setOpen(!open)}
       >
         <Users size={14} />
-        {!allowed || !project.enabled ? (
+        {working ? (
+          <span className="team-busy">{working} working</span>
+        ) : !allowed || !project.enabled ? (
           "Off"
         ) : once || !helpers.length ? (
           "Solo"

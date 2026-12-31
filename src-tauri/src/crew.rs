@@ -1,4 +1,5 @@
 //! Helpers that work in the background while their lead goes on, and the files each may change.
+use crate::cli::{TaskStatus, now_ms};
 use std::{
     future::Future,
     path::{Component, Path, PathBuf},
@@ -39,27 +40,88 @@ impl Rights {
 
 type Outcome = Result<String, String>;
 
+/// One part of the work, as the lead handed it out.
+pub struct Part {
+    pub helper: String,
+    pub title: String,
+    /// Empty for a helper that only reads.
+    pub files: String,
+}
+
+/// A helper as the user sees it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Helper {
+    pub id: String,
+    pub helper: String,
+    pub title: String,
+    pub files: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// What it did last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<String>,
+    pub tool_uses: u64,
+    pub status: TaskStatus,
+    pub can_stop: bool,
+    pub started_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_at: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<String>,
+}
+
 struct Task {
     id: usize,
-    helper: String,
-    files: String,
-    started: Instant,
+    shown: Helper,
     abort: Option<AbortHandle>,
-    outcome: Option<(Outcome, Duration)>,
+    outcome: Option<Outcome>,
     /// The lead has seen the outcome.
     told: bool,
+    /// The user stopped this one.
+    dismissed: bool,
+}
+
+type Watcher = Box<dyn Fn(Vec<Helper>) + Send + Sync>;
+
+/// Something a working helper did.
+pub enum Step {
+    Model(String),
+    Tool(String),
+}
+
+tokio::task_local! {
+    /// The task that the running code works for.
+    static WORKING: (Weak<Crew>, usize);
+}
+
+/// Shows the user what the helper that runs this code is doing.
+pub fn report(step: Step) {
+    let _ = WORKING.try_with(|(crew, id)| {
+        let Some(crew) = crew.upgrade() else { return };
+        crew.change(*id, |task| match step {
+            Step::Model(model) => task.shown.model = Some(model),
+            Step::Tool(summary) => {
+                task.shown.activity = Some(summary);
+                task.shown.tool_uses += 1;
+            }
+        });
+    });
 }
 
 impl Task {
     fn name(&self) -> String {
-        let files = if self.files.is_empty() {
+        let files = if self.shown.files.is_empty() {
             "read-only"
         } else {
-            &self.files
+            &self.shown.files
         };
-        format!("{} (task {}, {files})", self.helper, self.id)
+        format!("{} (task {}, {files})", self.shown.helper, self.id)
     }
 }
+
+/// Starts the ids of helpers, which share the stop command with subagents.
+pub const TASK_PREFIX: &str = "team-";
 
 /// The background tasks of one message. Dropping it stops them.
 pub struct Crew {
@@ -69,10 +131,22 @@ pub struct Crew {
     resting: AtomicBool,
     tasks: Mutex<Vec<Task>>,
     news: Notify,
+    watcher: Mutex<Option<Watcher>>,
 }
 
 /// Reports a task's end however it comes: an answer, a panic or an abort.
-struct Finish(Weak<Crew>, usize, Option<Outcome>);
+pub struct Finish(Weak<Crew>, usize, Option<Outcome>);
+
+impl Finish {
+    pub fn done(mut self, outcome: Outcome) {
+        self.2 = Some(outcome);
+    }
+
+    /// Runs `work` as this task, so that its steps are shown.
+    pub async fn shown<T>(&self, work: impl Future<Output = T>) -> T {
+        WORKING.scope((self.0.clone(), self.1), work).await
+    }
+}
 
 /// Dropped in this order: the files are free before the lead hears that the work is over.
 struct Job<F> {
@@ -83,13 +157,26 @@ struct Job<F> {
 impl Drop for Finish {
     fn drop(&mut self) {
         let Some(crew) = self.0.upgrade() else { return };
-        let outcome = self
-            .2
-            .take()
-            .unwrap_or_else(|| Err("Stopped before it was done.".into()));
-        if let Some(task) = lock(&crew.tasks).iter_mut().find(|t| t.id == self.1) {
-            task.outcome = Some((outcome, task.started.elapsed()));
-        }
+        let outcome = self.2.take();
+        crew.change(self.1, |task| {
+            task.shown.status = match &outcome {
+                Some(Ok(_)) => TaskStatus::Completed,
+                Some(Err(_)) => TaskStatus::Failed,
+                None => TaskStatus::Stopped,
+            };
+            task.shown.ended_at = Some(now_ms());
+            let outcome = outcome.unwrap_or_else(|| {
+                Err(if task.dismissed {
+                    "The user stopped this helper. Its files may be half changed; do not start it again for this part."
+                } else {
+                    "Stopped before it was done."
+                }
+                .into())
+            });
+            let (Ok(text) | Err(text)) = &outcome;
+            task.shown.report = Some(text.chars().take(4000).collect());
+            task.outcome = Some(outcome);
+        });
         crew.news.notify_waiters();
     }
 }
@@ -108,6 +195,7 @@ impl Crew {
             resting: AtomicBool::new(false),
             tasks: Mutex::default(),
             news: Notify::new(),
+            watcher: Mutex::default(),
         })
     }
 
@@ -116,7 +204,7 @@ impl Crew {
         self.write.store(rights.write, Ordering::SeqCst);
         self.commands.store(rights.commands, Ordering::SeqCst);
         if !rights.write {
-            self.end(|task| !task.files.is_empty());
+            self.end(|task| !task.shown.files.is_empty());
         }
     }
 
@@ -130,8 +218,7 @@ impl Crew {
     /// Starts `work` in the background, unless the lead's turn ended or it may no longer write.
     pub fn start(
         self: &Arc<Self>,
-        helper: &str,
-        files: String,
+        part: Part,
         work: impl Future<Output = Outcome> + Send + 'static,
     ) -> Outcome {
         // Checked under the lock that `stop` takes, so no task slips past it.
@@ -139,7 +226,7 @@ impl Crew {
         if self.resting() {
             return Err("Your message has ended, so no helper can start now.".into());
         }
-        if !files.is_empty() && !self.rights().write {
+        if !part.files.is_empty() && !self.rights().write {
             return Err("You may only read now, so your helpers only read too.".into());
         }
         let id = tasks.len() + 1;
@@ -149,20 +236,78 @@ impl Crew {
         };
         // It reports through the same lock, so it cannot finish before it is listed.
         let handle = tokio::spawn(async move {
-            let outcome = job.work.as_mut().await;
+            let outcome = job.finish.shown(job.work.as_mut()).await;
             job.finish.2 = Some(outcome);
             drop(job);
         });
+        self.list(&mut tasks, part, Some(handle.abort_handle()));
+        Ok(tasks[id - 1].name())
+    }
+
+    /// Shows a helper whose answer the lead waits for. It works until the result is dropped.
+    pub fn follow(self: &Arc<Self>, part: Part) -> Finish {
+        let mut tasks = lock(&self.tasks);
+        self.list(&mut tasks, part, None);
+        Finish(Arc::downgrade(self), tasks.len(), None)
+    }
+
+    fn list(&self, tasks: &mut Vec<Task>, part: Part, abort: Option<AbortHandle>) {
+        let id = tasks.len() + 1;
         tasks.push(Task {
             id,
-            helper: helper.to_owned(),
-            files,
-            started: Instant::now(),
-            abort: Some(handle.abort_handle()),
+            shown: Helper {
+                id: format!("{TASK_PREFIX}{id}"),
+                helper: part.helper,
+                title: part.title,
+                files: part.files,
+                model: None,
+                activity: None,
+                tool_uses: 0,
+                status: TaskStatus::Running,
+                can_stop: abort.is_some(),
+                started_at: now_ms(),
+                ended_at: None,
+                report: None,
+            },
+            told: abort.is_none(),
+            abort,
             outcome: None,
-            told: false,
+            dismissed: false,
         });
-        Ok(tasks[id - 1].name())
+        self.show(tasks);
+    }
+
+    /// Calls `watcher` with all helpers after every change.
+    pub fn watch(&self, watcher: impl Fn(Vec<Helper>) + Send + Sync + 'static) {
+        *lock(&self.watcher) = Some(Box::new(watcher));
+    }
+
+    /// Under the lock of the tasks, so the last state is also shown last.
+    fn show(&self, tasks: &[Task]) {
+        if let Some(watcher) = lock(&self.watcher).as_ref() {
+            watcher(tasks.iter().map(|t| t.shown.clone()).collect());
+        }
+    }
+
+    fn change(&self, id: usize, change: impl FnOnce(&mut Task)) {
+        let mut tasks = lock(&self.tasks);
+        if let Some(task) = tasks.iter_mut().find(|t| t.id == id) {
+            change(task);
+            self.show(&tasks);
+        }
+    }
+
+    /// Stops the helper with this shown id. Its lead reads that the user did it.
+    pub fn stop_one(&self, id: &str) -> bool {
+        let mut tasks = lock(&self.tasks);
+        let Some(task) = tasks
+            .iter_mut()
+            .find(|t| t.shown.id == id && t.outcome.is_none())
+        else {
+            return false;
+        };
+        task.dismissed = true;
+        task.abort.take().map(|abort| abort.abort()).is_some()
     }
 
     pub fn rest(&self, resting: bool) {
@@ -187,7 +332,12 @@ impl Crew {
             .iter_mut()
             .filter(|t| !t.told)
             .filter_map(|t| {
-                let (outcome, took) = t.outcome.as_ref()?;
+                let outcome = t.outcome.as_ref()?;
+                let took = t
+                    .shown
+                    .ended_at
+                    .unwrap_or(0)
+                    .saturating_sub(t.shown.started_at);
                 t.told = true;
                 let (word, text) = match outcome {
                     Ok(text) => ("finished", text),
@@ -196,7 +346,7 @@ impl Crew {
                 Some(format!(
                     "## {} {word} after {} s\n\n{text}",
                     t.name(),
-                    took.as_secs()
+                    took / 1000
                 ))
             })
             .collect()
@@ -406,6 +556,14 @@ impl Drop for Reserved {
 mod tests {
     use super::*;
 
+    fn piece(helper: &str, files: &str) -> Part {
+        Part {
+            helper: helper.into(),
+            title: format!("Build {files}"),
+            files: files.into(),
+        }
+    }
+
     fn part(root: &Path, files: &[&str]) -> Result<Assignment, String> {
         let files: Vec<_> = files.iter().map(|f| f.to_string()).collect();
         Assignment::new(root, &files, true)
@@ -468,7 +626,7 @@ mod tests {
         let crew = Crew::new(Rights::ALL);
         for _ in 0..50 {
             let reserved = desk.reserve("codex", &work).unwrap();
-            crew.start("codex", work.list(), async move {
+            crew.start(piece("codex", &work.list()), async move {
                 let _reserved = reserved;
                 std::future::pending().await
             })
@@ -484,12 +642,12 @@ mod tests {
         let second = Duration::from_secs(1);
         assert!(crew.wait(second).await.contains("No other helper"));
         let (send, receive) = tokio::sync::oneshot::channel::<()>();
-        crew.start("codex", "ui".into(), async move {
+        crew.start(piece("codex", "ui"), async move {
             let _ = receive.await;
             Ok("Built it".into())
         })
         .unwrap();
-        crew.start("agy", "docs".into(), async { Err("No quota".into()) })
+        crew.start(piece("agy", "docs"), async { Err("No quota".into()) })
             .unwrap();
         let first = crew.wait(second).await;
         assert!(first.contains("agy (task 2, docs) FAILED") && first.contains("No quota"));
@@ -504,7 +662,7 @@ mod tests {
         // Stopping drops the work itself, which ends its process and frees its files.
         let alive = Arc::new(());
         let held = alive.clone();
-        crew.start("claude", "src".into(), async move {
+        crew.start(piece("claude", "src"), async move {
             let _held = held;
             std::future::pending().await
         })
@@ -516,7 +674,7 @@ mod tests {
             commands: false,
         });
         assert!(
-            crew.start("agy", "src".into(), async { Ok("".into()) })
+            crew.start(piece("agy", "src"), async { Ok("".into()) })
                 .is_err()
         );
         crew.idle().await;
@@ -525,12 +683,12 @@ mod tests {
         crew.allow(Rights::ALL);
         crew.rest(true);
         assert!(
-            crew.start("agy", "".into(), async { Ok("".into()) })
+            crew.start(piece("agy", ""), async { Ok("".into()) })
                 .is_err()
         );
         crew.rest(false);
         let held = alive.clone();
-        crew.start("claude", "src".into(), async move {
+        crew.start(piece("claude", "src"), async move {
             let _held = held;
             std::future::pending().await
         })
@@ -538,5 +696,48 @@ mod tests {
         drop(crew);
         tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(Arc::strong_count(&alive), 1);
+    }
+
+    #[tokio::test]
+    async fn the_user_sees_every_step_and_can_stop_one_helper() {
+        let crew = Crew::new(Rights::ALL);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        crew.watch(move |helpers| lock(&log).push(helpers));
+        let last = || lock(&seen).last().cloned().unwrap();
+        crew.start(piece("codex", "ui"), async {
+            report(Step::Model("fast".into()));
+            report(Step::Tool("Edit ui/a.ts".into()));
+            std::future::pending().await
+        })
+        .unwrap();
+        crew.start(piece("agy", "docs"), async { Ok("Wrote it".into()) })
+            .unwrap();
+        while last().len() < 2
+            || last()[1].status == TaskStatus::Running
+            || last()[0].tool_uses == 0
+        {
+            tokio::task::yield_now().await;
+        }
+        let now = last();
+        assert_eq!(now[0].activity.as_deref(), Some("Edit ui/a.ts"));
+        assert_eq!(now[0].model.as_deref(), Some("fast"));
+        assert_eq!(now[1].status, TaskStatus::Completed);
+        assert_eq!(now[1].report.as_deref(), Some("Wrote it"));
+
+        // A question the lead waits for is shown as well, but is not its to collect.
+        let asked = crew.follow(piece("claude", ""));
+        assert_eq!(last()[2].status, TaskStatus::Running);
+        assert!(!last()[2].can_stop && last()[0].can_stop);
+        asked.done(Ok("Looks right".into()));
+        assert_eq!(last()[2].status, TaskStatus::Completed);
+
+        assert!(crew.stop_one(&now[0].id) && !crew.stop_one("team-9"));
+        crew.idle().await;
+        assert_eq!(last()[0].status, TaskStatus::Stopped);
+        let reports = crew.wait(Duration::from_secs(1)).await;
+        assert!(
+            reports.contains("The user stopped this helper") && !reports.contains("Looks right")
+        );
     }
 }

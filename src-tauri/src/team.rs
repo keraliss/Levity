@@ -142,7 +142,7 @@ impl TeamChoice {
             format!(
                 "You lead a team. Your helpers: {}. {direction} Do small jobs yourself.\n{writing}\n\
                  At most {limit} ask_agent calls for this message; the same helper can be used again. Good fits: {}. Respect explicit user choices.{hosted} model_tier: fast for small or mechanical work, standard for normal work, deep only for difficult work. Economy always uses fast.\n\
-                 Give a helper everything it needs in the prompt: goal, paths, agreed interfaces, relevant findings and how to check the result, not the transcript. If a helper fails, do its part yourself and say so. Never retry failures on another account.",
+                 Set `title` to a few plain words, so the user sees who does what. Give a helper everything it needs in the prompt: goal, paths, agreed interfaces, relevant findings and how to check the result, not the transcript. If a helper fails, do its part yourself and say so. Never retry failures on another account.",
                 remaining.join(", "),
                 strengths.join(", "),
             )

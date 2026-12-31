@@ -11,7 +11,7 @@ use crate::{
     claude_cli::ClaudeMapper,
     cli::{self, CliOut, CliProcess},
     codex_cli::{self, CodexMapper},
-    crew::{Assignment, Desk},
+    crew::{self, Assignment, Desk},
     pull_request,
     settings::Settings,
 };
@@ -95,6 +95,7 @@ pub struct Routing {
 }
 impl Routing {
     fn record(&self, model: &str) {
+        crew::report(crew::Step::Model(model.into()));
         if let Some(call) = lock(&self.trace).calls.get_mut(self.index) {
             call.model = Some(model.into());
         }
@@ -511,6 +512,14 @@ async fn collect_mapped(
         while let Some(line) = proc.lines.recv().await {
             for out in map(&line) {
                 edits.see(&out);
+                if let CliOut::ToolCall {
+                    summary,
+                    parent: None,
+                    ..
+                } = &out
+                {
+                    crew::report(crew::Step::Tool(summary.clone()));
+                }
                 match out {
                     CliOut::Text(chunk) => text.push_str(&chunk),
                     CliOut::TurnDone(Some(err)) => turn_error = Some(err),
@@ -1099,6 +1108,10 @@ fn tool_definitions(local: bool) -> Value {
                         "type": "boolean",
                         "description": "Allow the target agent to edit files or run mutating commands. Defaults to false (read-only plan mode)."
                     },
+                    "title": {
+                        "type": "string",
+                        "description": "Team Mode: this part in 2 to 6 plain words, shown to the user, e.g. Login form or Review of the parser."
+                    },
                     "files": {
                         "type": "array",
                         "items": {"type": "string"},
@@ -1518,6 +1531,18 @@ async fn dispatch_tool(
                         req.work = Some(work);
                         reserved
                     });
+                    let title = args["title"]
+                        .as_str()
+                        .into_iter()
+                        .chain(req.prompt.lines())
+                        .map(str::trim)
+                        .find(|line| !line.is_empty())
+                        .unwrap_or_default();
+                    let part = crew::Part {
+                        helper: helper.into(),
+                        title: title.chars().take(120).collect(),
+                        files,
+                    };
                     let delegate = bridge.delegate.clone();
                     let asked = async move {
                         let started = std::time::Instant::now();
@@ -1536,7 +1561,7 @@ async fn dispatch_tool(
                         let mut stop = bridge.stop_tx.subscribe();
                         // Counted from now on: closing the app waits until the helper is gone.
                         let running = Running::new(&in_flight);
-                        crew.start(helper, files, async move {
+                        crew.start(part, async move {
                             let _running = running;
                             let _reserved = reserved;
                             tokio::select! {
@@ -1551,7 +1576,10 @@ async fn dispatch_tool(
                             "{task} started. Go on with your own part and collect the result with {WAIT_AGENTS}."
                         ))
                     } else {
-                        asked.await
+                        let shown = crew.follow(part);
+                        let answer = shown.shown(asked).await;
+                        shown.done(answer.clone());
+                        answer
                     }
                 }
             };

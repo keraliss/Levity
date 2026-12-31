@@ -155,6 +155,7 @@ pub fn specs_with_bridge(include_agent_bridge: bool) -> Vec<Value> {
                 "agent": {"type": "string", "enum": ["claude", "agy", "antigravity", "codex"], "description": "Target agent to invoke"},
                 "prompt": {"type": "string", "description": "Clear, self-contained task or question for the target agent"},
                 "allow_edits": {"type": "boolean", "description": "Allow target agent to edit files or run commands (default false: read-only plan mode)"},
+                "title": {"type": "string", "description": "Team Mode: this part in 2 to 6 plain words, shown to the user"},
                 "files": {"type": "array", "items": {"type": "string"}, "description": "Team Mode, required with allow_edits: every file or folder this helper may change, relative to the project"},
                 "background": {"type": "boolean", "description": "Team Mode only: return at once and collect the answer with wait_agents. Always on with allow_edits"},
                 "model_tier": {"type": "string", "enum": ["fast", "standard", "deep"], "description": "Team Mode only. How capable the helper should be (default fast)"},

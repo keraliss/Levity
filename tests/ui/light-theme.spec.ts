@@ -64,6 +64,36 @@ const screens: Record<string, (page: Page) => Promise<unknown>> = {
     await box.press("Enter");
     await expect(page.locator(".msg-assistant strong").last()).toBeVisible();
   },
+  "a working team": async (page) => {
+    const box = page.getByRole("textbox", { name: "Message", exact: true });
+    await box.fill("stuck");
+    await box.press("Enter");
+    await page.waitForFunction(() => (window as any).__test.send);
+    await page.evaluate(() => {
+      const helper = (status: string) => ({
+        id: status,
+        helper: "codex",
+        title: `Part ${status}`,
+        files: "ui",
+        toolUses: 1,
+        status,
+        canStop: true,
+        startedAt: Date.now() - 1000,
+        report: "Built **it**.",
+      });
+      (window as any).__test.send({
+        type: "team",
+        helpers: ["running", "completed", "failed"].map(helper),
+      });
+    });
+    // The animated "Working…" has no color of its own to measure.
+    await page.evaluate(() => {
+      (window as any).__test.send({ type: "turn_end", ms: 1 });
+      (window as any).__test.send({ type: "state", state: "idle" });
+    });
+    await page.getByRole("button", { name: /Part completed/ }).click();
+    await expect(page.locator(".team-report")).toBeVisible();
+  },
   "the command palette": async (page) => {
     await page.getByRole("button", { name: /Commands/ }).click();
     await expect(page.locator(".palette-item").first()).toBeVisible();
