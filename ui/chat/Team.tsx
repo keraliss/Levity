@@ -18,11 +18,11 @@ const memberNames: Record<string, string> = {
 };
 const strategies: Record<Choice["mode"], string> = {
   economy:
-    "Works alone unless it gets stuck. Always picks a small, fast model. Uses the least of your limits.",
+    "Works alone unless it gets stuck or one part is clearly separate. Always picks a small, fast model. Uses the least of your limits.",
   balanced:
-    "Asks for help only when it saves time or something is unclear. Picks a stronger model for harder questions.",
+    "Shares the work when it splits into parts, or asks when something is unclear. Picks a stronger model for harder parts.",
   parallel:
-    "Splits bigger tasks so helpers look into different parts at the same time. Uses the most of your limits.",
+    "Splits as much as it can, so everyone builds a part at the same time. Uses the most of your limits.",
 };
 const event = "levity-team-change";
 function subscribe(cb: () => void) {
@@ -204,8 +204,9 @@ export function Team({
           {allowed && project.enabled ? (
             <>
               <p>
-                {name} does the work and can ask these agents for a second look.
-                They only read your files, and each uses its own plan limits.
+                {name} splits the work and gives these agents their own parts.
+                They all write at the same time, never two in the same file.
+                Each uses its own plan limits.
               </p>
               {members
                 .filter((id) => id !== team.lead)
@@ -263,9 +264,9 @@ export function Team({
                   update({ mode: e.target.value as Choice["mode"] })
                 }
               >
-                <option value="balanced">Balanced · up to 2 helpers</option>
-                <option value="economy">Economy · 1 helper at most</option>
-                <option value="parallel">Parallel · 2 helpers at once</option>
+                <option value="balanced">Balanced · up to 4 tasks</option>
+                <option value="economy">Economy · 1 task at most</option>
+                <option value="parallel">Parallel · up to 8 tasks</option>
               </select>
               <p>{strategies[project.mode]}</p>
               <TeamSwitch

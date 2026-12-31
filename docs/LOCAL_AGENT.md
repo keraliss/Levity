@@ -458,4 +458,7 @@ conflicts, description and files. It works whether or not the switch for agents 
 - Files that hold secrets by name (`.env`, private keys, macaroons) and added lines that look like a
   token or private key are refused.
 - Delegated agents (`ask_agent`) cannot use these tools; the agent that asked them ships the work.
+
+With a team, `ask_agent` with `allow_edits` and `files` starts a helper that writes in the background,
+and `wait_agents` returns the reports. Levity gives a file to one writer at a time.
 - If a turn still leaves 3 or more changed files uncommitted, the chat shows a reminder.
