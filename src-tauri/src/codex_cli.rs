@@ -365,6 +365,10 @@ pub async fn models(binary: Option<PathBuf>) -> Vec<String> {
 
 /// Reads top-level `model = "..."` from `~/.codex/config.toml` if present.
 pub fn parse_config_default_model(toml_text: &str) -> Option<String> {
+    parse_config_key(toml_text, "model")
+}
+
+fn parse_config_key(toml_text: &str, wanted: &str) -> Option<String> {
     for raw_line in toml_text.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -377,7 +381,7 @@ pub fn parse_config_default_model(toml_text: &str) -> Option<String> {
         let Some((key, val)) = line.split_once('=') else {
             continue;
         };
-        if key.trim() != "model" {
+        if key.trim() != wanted {
             continue;
         }
         let val = val.split('#').next().unwrap_or(val).trim();
@@ -394,10 +398,27 @@ pub fn parse_config_default_model(toml_text: &str) -> Option<String> {
     None
 }
 
-fn configured_default_model() -> Option<String> {
+fn config_text() -> Option<String> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let text = std::fs::read_to_string(home.join(".codex/config.toml")).ok()?;
-    parse_config_default_model(&text)
+    std::fs::read_to_string(home.join(".codex/config.toml")).ok()
+}
+
+fn configured_default_model() -> Option<String> {
+    parse_config_default_model(&config_text()?)
+}
+
+/// The user sends Codex requests to a model provider of their own.
+pub fn has_own_provider() -> bool {
+    config_text().is_some_and(|text| {
+        [
+            "model_provider",
+            "openai_base_url",
+            "chatgpt_base_url",
+            "profile",
+        ]
+        .iter()
+        .any(|key| parse_config_key(&text, key).is_some())
+    })
 }
 
 /// `{ value: "", label: "Default (...)" }` followed by the listed models of `codex debug models`.

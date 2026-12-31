@@ -1126,7 +1126,7 @@
 .history-row:hover {
   background: var(--bg-hover);
 }
-.history-row > button:first-child {
+.history-row > .history-open {
   flex: 1;
   min-width: 0;
   justify-content: flex-start;
@@ -1148,11 +1148,11 @@
   font-size: 10px;
   color: var(--text-muted);
 }
-.history-row > button:last-child {
+.history-row > button:not(.history-open) {
   padding: 6px;
   color: var(--text-faint);
 }
-.history-row > button:last-child:hover {
+.history-row > .history-delete:hover {
   background: color-mix(in srgb, var(--err) 14%, transparent);
   color: var(--err);
 }

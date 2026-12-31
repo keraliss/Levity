@@ -933,6 +933,13 @@ export async function mockDesktop(
                 },
               ],
             };
+          if (command === "chat_rename") {
+            emit("chat-event", {
+              session: args.id,
+              event: { type: "title", title: args.title },
+            });
+            return null;
+          }
           if (command === "chat_delete") {
             w.__test.history = w.__test.history.filter(
               (c: any) => c.id !== args.id,

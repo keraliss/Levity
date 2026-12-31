@@ -959,6 +959,10 @@ export const ChatPanel = memo(function ChatPanel({
         callbacks.current.onTeam?.(view);
       }
       if (event.type === "team") return;
+      if (event.type === "title") {
+        callbacks.current.onTitle?.(event.title);
+        return;
+      }
       if (event.type === "tasks") {
         setTasks(event.tasks);
         return;
@@ -1259,9 +1263,6 @@ export const ChatPanel = memo(function ChatPanel({
       text,
       images: attached.length ? attached : undefined,
     });
-    // The first message names the session; a command says nothing about it.
-    const name = text.replace(/\s+/g, " ");
-    if (name && !/^[/$]/.test(name)) callbacks.current.onTitle?.(name);
     const plan = choice ?? team.take();
     stick.current = true;
     setState("working");

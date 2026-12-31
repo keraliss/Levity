@@ -89,7 +89,7 @@ test("a Claude tab is a native chat that streams tools, and can open the CLI", a
     .toBe(true);
   await expect(page.locator(".agent-live")).toBeVisible();
   // The chat tab survives next to the terminal tab.
-  await page.locator(".agent-tab").getByText("fix the greeting").click();
+  await page.locator(".agent-tab").getByText("Claude 1").click();
   await expect(panel).toBeVisible();
   expect(await calls(page, "chat_close")).toHaveLength(0);
 });

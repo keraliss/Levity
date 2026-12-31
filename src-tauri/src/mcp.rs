@@ -390,14 +390,14 @@ fn timeout_message(what: &str, req: &DelegateRequest) -> String {
 }
 
 /// Sends the prompt on stdin and closes it.
-async fn send_prompt(stdin: Option<tokio::process::ChildStdin>, prompt: &str) {
+pub(crate) async fn send_prompt(stdin: Option<tokio::process::ChildStdin>, prompt: &str) {
     if let Some(mut stdin) = stdin {
         let _ = stdin.write_all(prompt.as_bytes()).await;
         let _ = stdin.shutdown().await;
     }
 }
 
-async fn hosted_model(
+pub(crate) async fn hosted_model(
     bin: &Path,
     tier: crate::team::Tier,
     family: crate::team::Family,

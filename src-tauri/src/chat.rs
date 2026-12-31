@@ -226,6 +226,10 @@ pub enum ChatEvent {
     Team {
         helpers: Vec<crate::crew::Helper>,
     },
+    /// The chat got a name.
+    Title {
+        title: String,
+    },
     /// The agent changed its own permission mode (e.g. after an approved plan).
     Mode {
         mode: String,
@@ -300,6 +304,10 @@ pub struct StoredConversation {
     pub id: String,
     #[serde(default)]
     pub title: String,
+    /// The title is only a stand-in until the agent's small model names the chat. Chats from
+    /// before that, and those the user named, never have it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unnamed: bool,
     pub config: ChatConfig,
     #[serde(default)]
     pub items: Vec<ChatItem>,
@@ -430,11 +438,6 @@ fn write_file(path: &Path, bytes: &[u8], preserve: bool) -> Result<(), String> {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-pub fn make_title(text: &str) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    flat.chars().take(60).collect()
 }
 
 fn valid_id(id: &str) -> Result<(), String> {
@@ -683,6 +686,8 @@ struct Turn {
     usage_cache: Arc<Mutex<HashMap<String, AgentUsage>>>,
     /// Snapshot of known context windows by `(agent, model)` from `model_cache`.
     model_windows: HashMap<(String, String), u64>,
+    /// Whether a model names new chats.
+    names: bool,
 }
 
 impl Turn {
@@ -702,6 +707,7 @@ impl Turn {
             mcp: self.mcp.clone(),
             usage_cache: self.usage_cache.clone(),
             model_windows: self.model_windows.clone(),
+            names: self.names,
         }
     }
     fn set_tasks(&self, tasks: Vec<TaskInfo>) {
@@ -1277,6 +1283,8 @@ pub struct ChatManager {
     usage_cache: Arc<Mutex<HashMap<String, AgentUsage>>>,
     /// Optional built-in Levity MCP bridge shared across agent turns.
     mcp: Mutex<Option<Arc<crate::mcp::McpBridge>>>,
+    /// Off in tests that count the calls of a fake model.
+    names: AtomicBool,
 }
 
 impl ChatManager {
@@ -1300,6 +1308,7 @@ impl ChatManager {
             model_cache: tokio::sync::Mutex::new(HashMap::new()),
             usage_cache: Arc::new(Mutex::new(HashMap::new())),
             mcp: Mutex::new(None),
+            names: AtomicBool::new(!cfg!(test)),
         }
     }
 
@@ -1504,6 +1513,7 @@ impl ChatManager {
                 StoredConversation {
                     id: uuid::Uuid::new_v4().to_string(),
                     title: String::new(),
+                    unnamed: true,
                     config,
                     items: Vec::new(),
                     messages: Vec::new(),
@@ -1590,6 +1600,10 @@ impl ChatManager {
             let started = Instant::now();
             begin_turn(&turn, &text, &images, &path);
             let agent = turn.data().config.agent;
+            // A local model answers one request at a time: there the name comes after the answer.
+            if agent != Agent::Local {
+                tauri::async_runtime::spawn(name_chat(turn.clone(), path.clone()));
+            }
             probe_network(&turn, agent);
             let before = match turn.guidelines() {
                 Some(_) => pull_request::snapshot(turn.cwd.clone()).await,
@@ -1617,6 +1631,9 @@ impl ChatManager {
             let idle = CancellationToken::new();
             *lock(&turn.session.idle) = idle.clone();
             finish_turn(&turn, outcome, started, &path);
+            if agent == Agent::Local {
+                name_chat(turn.clone(), path.clone()).await;
+            }
             if agent == Agent::Claude {
                 watch_claude(&turn, &path, &idle).await;
             }
@@ -1664,6 +1681,7 @@ impl ChatManager {
             mcp: lock(&self.mcp).clone(),
             usage_cache: self.usage_cache.clone(),
             model_windows,
+            names: self.names.load(Ordering::SeqCst),
         })
     }
 
@@ -1880,6 +1898,25 @@ impl ChatManager {
             return Ok(Conversation::from(&*lock(&live.data)));
         }
         Ok(Conversation::from(&self.read_stored(id)?))
+    }
+
+    /// Gives a chat the user's own name, which then stays. Returns it as it was saved.
+    pub fn rename(&self, id: &str, title: &str) -> Result<String, String> {
+        let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title: String = title.chars().take(crate::naming::MAX_CHARS).collect();
+        if title.is_empty() {
+            return Err("A chat name cannot be empty".into());
+        }
+        let name = |data: &mut StoredConversation| {
+            data.title = title.clone();
+            data.unnamed = false;
+            persist(data, &self.path(id))
+        };
+        match self.session(id) {
+            Ok(live) => name(&mut lock(&live.data))?,
+            Err(_) => name(&mut self.read_file(id)?)?,
+        }
+        Ok(title)
     }
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
@@ -2212,17 +2249,13 @@ async fn resolve_model(turn: &Turn, config: &ChatConfig) -> Result<String, Strin
 fn begin_turn(turn: &Turn, text: &str, images: &[Image], path: &Path) {
     {
         let mut data = turn.data();
-        if data.title.is_empty() {
-            data.title = make_title(if text.trim().is_empty() {
-                "Image"
-            } else {
-                text
-            });
-        }
         data.items.push(ChatItem::User {
             text: text.to_owned(),
             images: images.to_vec(),
         });
+        if data.unnamed {
+            data.title = crate::naming::fallback(user_texts(&data.items));
+        }
         data.messages.push(Message::User {
             content: text.to_owned(),
             images: images.to_vec(),
@@ -2236,6 +2269,73 @@ fn begin_turn(turn: &Turn, text: &str, images: &[Image], path: &Path) {
         images: images.to_vec(),
     });
     save(turn, path);
+}
+
+fn user_texts(items: &[ChatItem]) -> impl Iterator<Item = &str> {
+    items.iter().filter_map(|item| match item {
+        ChatItem::User { text, .. } => Some(text.as_str()),
+        _ => None,
+    })
+}
+
+/// Names a chat that has no name yet after its topic, with the small model of its agent. While
+/// the user only said hello it stays unnamed, and the next message tries again.
+async fn name_chat(turn: Arc<Turn>, path: PathBuf) {
+    let (agent, question) = {
+        let data = turn.data();
+        if !data.unnamed || !turn.names {
+            return;
+        }
+        let question = crate::naming::question(user_texts(&data.items));
+        (data.config.agent, question)
+    };
+    let Some(question) = question else {
+        return;
+    };
+    let reply = match agent {
+        Agent::Local => ask_local(&turn, &question).await,
+        _ => match turn.cli_binary(agent.name()) {
+            Ok(binary) => crate::naming::ask(agent, &binary, &question).await,
+            Err(e) => Err(e),
+        },
+    };
+    let title = {
+        let mut data = turn.data();
+        // The user may have named, closed or deleted it meanwhile.
+        if !data.unnamed || turn.session.closed.load(Ordering::SeqCst) {
+            return;
+        }
+        match reply.and_then(|reply| crate::naming::parse(&reply)) {
+            Ok(Some(name)) => {
+                data.title = name;
+                data.unnamed = false;
+            }
+            Ok(None) => data.title.clear(),
+            // Offline, for example: the first request stands in until the next message.
+            Err(e) => eprintln!("levity: chat name: {e}"),
+        }
+        let _ = persist(&data, &path);
+        data.title.clone()
+    };
+    if !title.is_empty() {
+        turn.emit(ChatEvent::Title { title });
+    }
+}
+
+/// The model of a local chat names it too, so nothing leaves the Mac.
+async fn ask_local(turn: &Turn, question: &str) -> Result<String, String> {
+    let config = turn.data().config.clone();
+    let provider = turn
+        .settings
+        .provider(&config.provider)
+        .cloned()
+        .ok_or("Unknown provider")?;
+    let model = resolve_model(turn, &config).await?;
+    let (provider, _busy) = serve(turn, provider, &model, &mut Some(model.clone())).await?;
+    let reply = ask_model(turn, &provider, &model, crate::naming::PROMPT, question);
+    tokio::time::timeout(std::time::Duration::from_secs(60), reply)
+        .await
+        .map_err(|_| "The model took too long")?
 }
 
 /// The context window Levity knows for a provider: the `num_ctx` / `-c` it sets itself.
@@ -2606,8 +2706,24 @@ async fn summarize(
         .saturating_mul(2)
         .max(8_000);
     let transcript = render_transcript(&messages[..start], max_chars);
+    let request = format!("Summarize this conversation:\n\n{transcript}");
+    let text = ask_model(turn, provider, model, SUMMARY_PROMPT, &request).await?;
+    if text.trim().is_empty() {
+        return Err("The model returned an empty summary".into());
+    }
+    Ok(with_summary(&text, &messages[start..]))
+}
+
+/// One question outside the conversation, without tools or thinking.
+async fn ask_model(
+    turn: &Turn,
+    provider: &Provider,
+    model: &str,
+    system: &str,
+    question: &str,
+) -> Result<String, String> {
     let request = [Message::User {
-        content: format!("Summarize this conversation:\n\n{transcript}"),
+        content: question.to_owned(),
         images: Vec::new(),
     }];
     let mut splitter = ThinkSplitter::default();
@@ -2625,7 +2741,7 @@ async fn summarize(
         &turn.client,
         provider,
         model,
-        SUMMARY_PROMPT,
+        system,
         &request,
         &[],
         RequestOptions {
@@ -2640,10 +2756,7 @@ async fn summarize(
             text.push_str(&t);
         }
     }
-    if text.trim().is_empty() {
-        return Err("The model returned an empty summary".into());
-    }
-    Ok(with_summary(&text, &messages[start..]))
+    Ok(text)
 }
 
 /// Replaces the model history after a compaction and tells the user.
@@ -4206,6 +4319,7 @@ pub(crate) mod tests {
                 ChatEvent::Tasks { .. } => "tasks",
                 ChatEvent::Team { .. } => "team",
                 ChatEvent::Mode { .. } => "mode",
+                ChatEvent::Title { .. } => "title",
                 ChatEvent::UsageLimit { .. } => "usage_limit",
             })
             .collect();
@@ -4498,8 +4612,6 @@ pub(crate) mod tests {
 
     #[test]
     fn titles_dates_and_prompts() {
-        assert_eq!(make_title("  hello\n  world "), "hello world");
-        assert_eq!(make_title(&"x".repeat(100)).len(), 60);
         assert_eq!(civil_date(0), "1970-01-01");
         assert_eq!(civil_date(1_763_164_800_000), "2025-11-15");
         let dir = tempfile::tempdir().unwrap();
@@ -4508,6 +4620,119 @@ pub(crate) mod tests {
         assert!(!chat.contains("edit_file"));
         let agent = system_prompt(true, dir.path(), false, "", "m");
         assert!(agent.contains("edit_file") && agent.contains("home directory"));
+    }
+
+    /// The next name the chat gets within some seconds.
+    async fn next_title(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<ChatEvent>,
+        secs: u64,
+    ) -> Option<String> {
+        let wait = std::time::Duration::from_secs(secs);
+        while let Ok(Some(event)) = tokio::time::timeout(wait, rx.recv()).await {
+            if let ChatEvent::Title { title } = event {
+                return Some(title);
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn a_small_model_names_new_chats_and_leaves_other_names_alone() {
+        // Says NONE to a greeting, fails while a file is there, and names the rest.
+        const NAMES: &str = r#"
+import sys, os
+if "--no-session-persistence" in sys.argv:
+    here = os.path.dirname(sys.argv[0])
+    asked = sys.stdin.read().split("NONE.", 1)[1]
+    open(os.path.join(here, "asked"), "w").write(" ".join(sys.argv[1:]) + asked)
+    if os.path.exists(os.path.join(here, "offline")): sys.exit(1)
+    print("**Login page hangs**" if "login" in asked else "NONE")
+    sys.exit(0)
+"#;
+        let data = tempfile::tempdir().unwrap();
+        let bin = tempfile::tempdir().unwrap();
+        let manager = ChatManager::new(data.path());
+        manager.names.store(true, Ordering::SeqCst);
+        let claude = FAKE_CLAUDE.replace("elif text == \"hello\":", "elif text:");
+        let fake = script(bin.path(), "claude", &format!("{NAMES}{claude}"));
+        manager.set_cli_path("claude", fake);
+        let config = ChatConfig {
+            agent: Agent::Claude,
+            ..Default::default()
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let sink: Arc<dyn EventSink> = Arc::new(Collect(tx));
+        let send = |id: &str, text: &str| {
+            manager
+                .send(id, text.into(), vec![], None, sink.clone())
+                .unwrap()
+        };
+
+        let id = manager.start(config.clone(), None).unwrap();
+        send(&id, "yo");
+        assert_eq!(next_title(&mut rx, 1).await, None);
+        assert_eq!(manager.load(&id).unwrap().title, "");
+
+        std::fs::write(bin.path().join("offline"), "").unwrap();
+        send(&id, "can you fix the login? It hangs");
+        assert_eq!(next_title(&mut rx, 10).await.unwrap(), "Fix the login");
+        std::fs::remove_file(bin.path().join("offline")).unwrap();
+        while next_title(&mut rx, 1).await.is_some() {}
+
+        send(&id, "hello");
+        assert_eq!(next_title(&mut rx, 10).await.unwrap(), "Login page hangs");
+        let asked = std::fs::read_to_string(bin.path().join("asked")).unwrap();
+        assert!(asked.contains("--model haiku") && asked.contains("It hangs"));
+
+        // The name stays, also after the chat was closed and reopened.
+        while next_title(&mut rx, 1).await.is_some() {}
+        manager.close(&id).unwrap();
+        manager.start(config.clone(), Some(id.clone())).unwrap();
+        send(&id, "hello");
+        assert_eq!(next_title(&mut rx, 1).await, None);
+        assert_eq!(manager.history()[0].title, "Login page hangs");
+
+        // A name from the user wins, before the first message and in the history.
+        let own = manager.start(config, None).unwrap();
+        assert_eq!(manager.rename(&own, "  My\n login ").unwrap(), "My login");
+        send(&own, "fix the login");
+        assert_eq!(next_title(&mut rx, 1).await, None);
+        assert_eq!(manager.load(&own).unwrap().title, "My login");
+        manager.close(&own).unwrap();
+        manager.rename(&own, "Sign in").unwrap();
+        assert_eq!(manager.load(&own).unwrap().title, "Sign in");
+        assert!(manager.rename(&own, "  ").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_local_chat_is_named_by_its_own_model_after_the_answer() {
+        let say = |text: &str| sse(&[serde_json::json!({"choices":[{"delta":{"content":text}}]})]);
+        let (base, mut requests) =
+            fake_server(vec![say("Done."), say("<think>hm</think>Dark mode switch")]).await;
+        let data = tempfile::tempdir().unwrap();
+        let manager = manager(data.path(), base);
+        manager.names.store(true, Ordering::SeqCst);
+        let config = ChatConfig {
+            provider: "fake".into(),
+            model: "test-model".into(),
+            ..Default::default()
+        };
+        let id = manager.start(config, None).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        manager
+            .send(
+                &id,
+                "Add a switch".into(),
+                vec![],
+                None,
+                Arc::new(Collect(tx)),
+            )
+            .unwrap();
+        assert_eq!(next_title(&mut rx, 10).await.unwrap(), "Dark mode switch");
+        requests.recv().await.unwrap();
+        let naming = requests.recv().await.unwrap();
+        assert_eq!(naming["model"], "test-model");
+        assert_eq!(naming["messages"][0]["content"], crate::naming::PROMPT);
     }
 
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
@@ -4724,6 +4949,7 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
                 ChatEvent::Tasks { .. } => "tasks",
                 ChatEvent::Team { .. } => "team",
                 ChatEvent::Mode { .. } => "mode",
+                ChatEvent::Title { .. } => "title",
                 ChatEvent::UsageLimit { .. } => "usage_limit",
             })
             .collect()
