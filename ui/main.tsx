@@ -859,7 +859,7 @@ function App() {
       setActive(projectTabs[0]?.id ?? 0);
   }, [tabs, active, folder]);
   const report = useCallback((e: string) => setError(e), []);
-  const zoom = useZoom(report);
+  const zoom = useZoom();
   const loadRecents = () =>
     void recentFolders()
       .then((list) => setRecents(Array.isArray(list) ? list : []))
@@ -4489,21 +4489,21 @@ function App() {
               {
                 id: "zoom-in",
                 category: "View",
-                label: "Zoom in",
+                label: "Make text larger",
                 shortcut: shortcut("⌘ +"),
                 run: () => zoom("in"),
               },
               {
                 id: "zoom-out",
                 category: "View",
-                label: "Zoom out",
+                label: "Make text smaller",
                 shortcut: shortcut("⌘ -"),
                 run: () => zoom("out"),
               },
               {
                 id: "zoom-reset",
                 category: "View",
-                label: "Reset window zoom",
+                label: "Reset text size",
                 shortcut: shortcut("⌘ 0"),
                 run: () => zoom("reset"),
               },

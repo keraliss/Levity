@@ -1,5 +1,5 @@
 import { expect, test } from "@playwright/test";
-import { calls, mockDesktop } from "./mock";
+import { mockDesktop } from "./mock";
 import { nextZoom, zoomAction, zoomPercent } from "../../ui/zoom";
 
 test("zoom keys accept both plus variants and protect modified input", () => {
@@ -21,60 +21,46 @@ test("zoom keys accept both plus variants and protect modified input", () => {
     expect(zoomAction({ ...key, [flag]: true }, true)).toBeUndefined();
 });
 test("zoom is bounded and stored values are validated", () => {
-  expect(nextZoom(200, "in")).toBe(200);
+  expect(nextZoom(150, "in")).toBe(150);
   expect(nextZoom(75, "out")).toBe(75);
   expect(nextZoom(135, "reset")).toBe(100);
-  for (const value of [null, "0", "bad", "101", "500"])
+  for (const value of [null, "0", "bad", "101", "200"])
     expect(zoomPercent(value)).toBe(100);
   expect(zoomPercent("115")).toBe(115);
 });
-test("chat zoom reaches the native window and survives reload", async ({
+
+test("text size changes the text and leaves every panel where it was", async ({
   page,
 }) => {
   await mockDesktop(page);
   await page.goto("/");
   await page.getByRole("button", { name: "New agent", exact: true }).click();
   await page.getByRole("button", { name: "New Codex" }).click();
-  await page.getByRole("textbox", { name: "Message", exact: true }).focus();
-  const value = async () =>
-    (await calls(page, "plugin:webview|set_webview_zoom")).at(-1)?.args.value;
-  await page.keyboard.press("Meta+=");
-  await expect.poll(value).toBe(1.05);
+  const message = page.getByRole("textbox", { name: "Message", exact: true });
+  await message.focus();
+  const size = () =>
+    message.evaluate((e) => parseFloat(getComputedStyle(e).fontSize));
+  const panels = () =>
+    page.evaluate(() =>
+      [...document.querySelectorAll("aside, main")].map((e) => {
+        const { left, width } = e.getBoundingClientRect();
+        return [left, width];
+      }),
+    );
+  const before = { size: await size(), panels: await panels() };
+  expect(before.panels.length).toBeGreaterThan(1);
+  for (let i = 0; i < 4; i++) await page.keyboard.press("Meta+=");
+  await expect.poll(size).toBeCloseTo(before.size * 1.2, 1);
+  expect(await panels()).toEqual(before.panels);
+  await page.reload();
   await expect
     .poll(() => page.evaluate(() => localStorage.getItem("levity.windowZoom")))
-    .toBe("105");
-  await page.reload();
-  await expect.poll(value).toBe(1.05);
-  await page.keyboard.press("Meta+-");
-  await expect.poll(value).toBe(1);
-  await page.keyboard.press("Meta+-");
-  await expect.poll(value).toBe(0.95);
+    .toBe("120");
+  await message.focus();
+  await expect.poll(size).toBeCloseTo(before.size * 1.2, 1);
   await page.keyboard.press("Meta+0");
-  await expect.poll(value).toBe(1);
-});
-
-test("the desktop API passes the zoom ratio to the current window", async () => {
-  const { mockIPC, mockWindows, clearMocks } =
-    await import("@tauri-apps/api/mocks");
-  const { getCurrentWebview } = await import("@tauri-apps/api/webview");
-  const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
-  Object.defineProperty(globalThis, "window", {
-    value: {},
-    configurable: true,
-  });
-  try {
-    mockWindows("preview");
-    const commands: unknown[] = [];
-    mockIPC((command, args) => {
-      commands.push([command, args]);
-    });
-    await getCurrentWebview().setZoom(nextZoom(100, "in") / 100);
-    expect(commands).toEqual([
-      ["plugin:webview|set_webview_zoom", { label: "preview", value: 1.05 }],
-    ]);
-  } finally {
-    clearMocks();
-    if (previous) Object.defineProperty(globalThis, "window", previous);
-    else Reflect.deleteProperty(globalThis, "window");
-  }
+  await expect.poll(size).toBe(before.size);
+  for (let i = 0; i < 3; i++) await page.keyboard.press("Meta+-");
+  await expect.poll(size).toBeCloseTo(before.size * 0.85, 1);
+  expect(await panels()).toEqual(before.panels);
 });

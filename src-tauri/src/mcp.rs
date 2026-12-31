@@ -40,6 +40,9 @@ pub const MAX_DELEGATION_DEPTH: u32 = 1;
 const DEFAULT_TIMEOUT_SECS: u64 = 180;
 const MIN_TIMEOUT_SECS: u64 = 15;
 pub(crate) const MAX_TIMEOUT_SECS: u64 = 600;
+/// How long an agent waits for the bridge: longer than the bridge waits for a helper. Their own
+/// limits are 60 to 180 s, which cuts off a helper that is still working.
+pub(crate) const CLIENT_TIMEOUT_SECS: u64 = MAX_TIMEOUT_SECS + 60;
 const MAX_REQUEST_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESPONSE_CHARS: usize = 32_000;
 
@@ -560,6 +563,7 @@ async fn run_codex_once(bin: &Path, req: &DelegateRequest, effort: &str) -> Resu
         "read-only"
     };
     let args = codex_cli::args(&codex_cli::ExecOptions {
+        compact: None,
         thread: None,
         sandbox,
         approval: "never",
@@ -755,6 +759,7 @@ impl McpBridge {
                 "levity": {
                     "type": "http",
                     "url": self.url,
+                    "timeout": CLIENT_TIMEOUT_SECS * 1000,
                     "headers": {
                         "Authorization": authorization,
                         "X-Levity-Caller": "claude",
@@ -840,6 +845,7 @@ pub fn register_agy_mcp_at(path: &Path, url: &str, token: &str) -> Result<(), St
         "levity".into(),
         json!({
             "url": url,
+            "timeoutSeconds": CLIENT_TIMEOUT_SECS,
             "headers": {
                 "Authorization": format!("Bearer {token}"),
                 "X-Levity-Caller": "agy",
@@ -1647,6 +1653,10 @@ mod tests {
             seen: Mutex::new(Vec::new()),
         });
         let bridge = McpBridge::start(fake.clone()).await.unwrap();
+        // Claude would give up on a helper after a minute.
+        let config: Value =
+            serde_json::from_str(&bridge.claude_mcp_config(Path::new("/work"))).unwrap();
+        assert_eq!(config["mcpServers"]["levity"]["timeout"], 660_000);
         let client = reqwest::Client::new();
 
         // Unauthenticated call is rejected.
@@ -1886,6 +1896,7 @@ mod tests {
             after_add["mcpServers"]["levity"]["headers"]["Authorization"],
             "Bearer tok-123"
         );
+        assert_eq!(after_add["mcpServers"]["levity"]["timeoutSeconds"], 660);
 
         unregister_agy_mcp_at(&cfg).unwrap();
         let after_rm: Value =

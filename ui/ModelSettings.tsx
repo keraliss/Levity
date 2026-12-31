@@ -455,6 +455,18 @@ export function ModelSettings({
         Changes to Claude, Codex, and Antigravity options apply to newly started
         tabs, not ones already running.
       </p>
+      <div className="form-section">LONG CONVERSATIONS</div>
+      <p className="form-hint">
+        An agent reads the whole conversation again at every step, so a long one
+        uses most of your tokens. Levity has Claude and Codex summarize it
+        earlier, and has Claude do so before a break of an hour. The full chat
+        stays visible, but an agent may have to look up a detail again.
+      </p>
+      <TeamSwitch
+        label="Save tokens in long conversations"
+        checked={draft.saveTokens !== false}
+        onChange={(saveTokens) => set({ saveTokens })}
+      />
       <div className="form-section">TEAM MODE</div>
       <p className="form-hint">
         Agents can send project context to other providers through Levity and

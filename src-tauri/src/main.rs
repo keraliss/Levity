@@ -3,6 +3,7 @@ mod chat;
 mod claude_cli;
 mod cli;
 mod codex_cli;
+mod context;
 mod credentials;
 mod fs_safe;
 mod git_diff;

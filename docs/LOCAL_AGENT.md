@@ -245,6 +245,12 @@ its `args` include `subagent_type`/`description`/`prompt` as sent.
   ~4 exchanges into one concise "conversation summary" message using the same model (no tools), keep
   tool-call/result pairs valid, emit `notice` info "Compacted earlier conversation to save context",
   and persist. If summarizing fails, drop the oldest tool outputs instead.
+- Claude and Codex summarize by themselves, but late (near 365k and 244k tokens). With `saveTokens`
+  (default on), Levity has Claude do it at about 200k (`CLAUDE_CODE_AUTO_COMPACT_WINDOW`) and Codex at
+  150k (`model_auto_compact_token_limit`), unless the user has set these limits in the CLI's own config.
+  A Claude chat above 100k also gets `/compact` after 50 idle minutes, once per break and not while
+  background agents run: its prompt cache lasts an hour, and after that the whole history is paid for
+  again. Not with an API key, whose cache lasts minutes.
 - `chat_compact { id }` forces it. Claude: send `/compact` as a user message. Codex: unsupported → error.
 - `chat_rewind { id, index }`: local-family agents only. Truncates the transcript and model history to
   just before the user ChatItem at `index` (UI then calls `chat_send` with edited text). Claude/Codex

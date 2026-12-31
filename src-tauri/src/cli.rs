@@ -308,6 +308,15 @@ pub struct CliProcess {
 
 impl CliProcess {
     pub fn spawn(binary: &Path, args: &[String], cwd: &Path) -> Result<Self, String> {
+        Self::spawn_with(binary, args, cwd, None)
+    }
+
+    pub fn spawn_with(
+        binary: &Path,
+        args: &[String],
+        cwd: &Path,
+        variable: Option<(&str, String)>,
+    ) -> Result<Self, String> {
         let mut command = Command::new(binary);
         command
             .host_env()
@@ -321,6 +330,7 @@ impl CliProcess {
         for key in scrubbed_variables() {
             command.env_remove(key);
         }
+        command.envs(variable);
         let mut child = command
             .spawn()
             .map_err(|e| format!("Could not start {}: {e}", binary.display()))?;
