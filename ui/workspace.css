@@ -349,6 +349,52 @@
   white-space: nowrap;
   text-overflow: ellipsis;
 }
+.session-nav li,
+.history-row {
+  position: relative;
+}
+/* Takes the place of the project name while the pointer is on the row. */
+.session-rename {
+  position: absolute;
+  top: 3px;
+  right: 5px;
+  padding: 4px;
+  color: var(--text-muted);
+  opacity: 0;
+}
+.session-nav li:hover .session-rename,
+.session-rename:focus-visible {
+  opacity: 1;
+}
+.session-nav li:has(.session-rename):hover small,
+.session-nav li:has(.session-rename:focus-visible) small {
+  visibility: hidden;
+}
+.rename-field {
+  position: absolute;
+  z-index: 1;
+  inset: 1px 4px auto 20px;
+  height: 27px;
+  padding: 0 5px;
+  border: 1px solid var(--accent);
+  border-radius: 7px;
+  font: inherit;
+  font-size: 13px;
+}
+.rename-field:focus-visible {
+  outline: 0;
+}
+.rename-field ~ .session-rename {
+  visibility: hidden;
+}
+.history-row .rename-field {
+  inset: 2px 62px auto 4px;
+  height: 21px;
+  font-size: 12px;
+}
+.rename-field + button :is(b, .history-title) {
+  visibility: hidden;
+}
 .session-link small {
   font-size: 11.5px;
   color: var(--text-faint);

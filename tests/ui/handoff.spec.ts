@@ -35,11 +35,9 @@ test("one-click message handoff forwards response and touched files to another a
   await menu.getByRole("menuitem", { name: "Antigravity" }).click();
 
   // Antigravity starts at once, with the answer and the touched files.
-  await expect(
-    page.locator(".agent-tab.selected").getByRole("img", {
-      name: "Antigravity",
-    }),
-  ).toBeVisible();
+  await expect(page.locator(".agent-tab.selected")).toContainText(
+    "Antigravity 1",
+  );
   await expect
     .poll(async () => (await calls(page, "chat_send")).length)
     .toBe(2);
@@ -79,8 +77,7 @@ test("@agent composer prefix autocompletes and routes directly to target agent",
   await agyComposer.press("Enter");
 
   const selected = page.locator(".agent-tab.selected");
-  await expect(selected.getByRole("img", { name: "Claude" })).toBeVisible();
-  await expect(selected).toContainText("review the auth diff");
+  await expect(selected).toContainText("Claude 1");
   await expect
     .poll(async () => (await calls(page, "chat_send")).at(-1)?.args.text)
     .toBe("review the auth diff");

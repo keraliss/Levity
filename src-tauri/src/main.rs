@@ -10,6 +10,7 @@ mod fs_safe;
 mod git_diff;
 mod git_merge;
 mod mcp;
+mod naming;
 mod platform;
 mod providers;
 mod pull_request;
@@ -2357,6 +2358,16 @@ async fn chat_history(app: tauri::AppHandle) -> Reply<Vec<ConversationSummary>> 
 async fn chat_load(app: tauri::AppHandle, id: String) -> Reply<Conversation> {
     blocking(move || app.state::<ChatManager>().load(&id)).await
 }
+/// Every window hears the new name, also when the chat is open in another one.
+#[tauri::command]
+async fn chat_rename(app: tauri::AppHandle, id: String, title: String) -> Reply<()> {
+    blocking(move || {
+        let title = app.state::<ChatManager>().rename(&id, &title)?;
+        chat::EventSink::emit(&TauriSink(app), &id, chat::ChatEvent::Title { title });
+        Ok(())
+    })
+    .await
+}
 #[tauri::command]
 async fn chat_delete(app: tauri::AppHandle, id: String) -> Reply<()> {
     blocking(move || app.state::<ChatManager>().delete(&id)).await
@@ -2498,6 +2509,7 @@ fn main() {
             chat_history,
             chat_load,
             chat_delete,
+            chat_rename,
             workspace,
             open_path,
             close_project_path,

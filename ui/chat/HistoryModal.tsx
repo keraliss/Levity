@@ -1,6 +1,12 @@
 import { useEffect, useState } from "react";
-import { Trash2, X } from "lucide-react";
-import { chatDelete, chatHistory, type ConversationSummary } from "../chatApi";
+import { Pencil, Trash2, X } from "lucide-react";
+import {
+  chatDelete,
+  chatHistory,
+  chatRename,
+  type ConversationSummary,
+} from "../chatApi";
+import { RenameField } from "../RenameField";
 
 const agentLabel = {
   local: "Local",
@@ -11,6 +17,8 @@ const agentLabel = {
 const modelLabel = (c: ConversationSummary) =>
   (c.model.split(/[\\/]/).pop() ?? c.model).replace(/\.gguf$/i, "") ||
   "default model";
+
+const nameOf = (c: ConversationSummary) => c.title || "Untitled";
 
 function ago(ms: number) {
   const s = Math.max(0, (Date.now() - ms) / 1000);
@@ -33,12 +41,27 @@ export function HistoryModal({
   confirm: (title: string, message: string, label?: string) => Promise<boolean>;
 }) {
   const [items, setItems] = useState<ConversationSummary[] | null>(null);
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const fail = (e: unknown) =>
+    onError(String(e instanceof Error ? e.message : e));
+  const rename = async (id: string, title?: string) => {
+    setRenaming(null);
+    if (!title) return;
+    try {
+      await chatRename(id, title);
+      setItems(
+        (list) => list?.map((c) => (c.id === id ? { ...c, title } : c)) ?? [],
+      );
+    } catch (e) {
+      fail(e);
+    }
+  };
   useEffect(() => {
     chatHistory()
       .then(setItems)
       .catch((e) => {
         setItems([]);
-        onError(String(e instanceof Error ? e.message : e));
+        fail(e);
       });
   }, []);
   return (
@@ -60,8 +83,14 @@ export function HistoryModal({
           {items?.length === 0 && <p className="muted">No saved chats yet.</p>}
           {items?.map((c) => (
             <div className="history-row" key={c.id}>
-              <button onClick={() => onOpen(c)}>
-                <span className="history-title">{c.title || "Untitled"}</span>
+              {renaming === c.id && (
+                <RenameField
+                  name={c.title}
+                  onDone={(title) => void rename(c.id, title)}
+                />
+              )}
+              <button className="history-open" onClick={() => onOpen(c)}>
+                <span className="history-title">{nameOf(c)}</span>
                 <span className="history-meta">
                   <span className={`history-agent ${c.agent ?? "local"}`}>
                     <span className={`agent-dot ${c.agent ?? "local"}`} />
@@ -71,13 +100,21 @@ export function HistoryModal({
                 </span>
               </button>
               <button
+                title="Rename chat"
+                aria-label={`Rename ${nameOf(c)}`}
+                onClick={() => setRenaming(c.id)}
+              >
+                <Pencil size={13} />
+              </button>
+              <button
+                className="history-delete"
                 title="Delete chat"
-                aria-label={`Delete ${c.title}`}
+                aria-label={`Delete ${nameOf(c)}`}
                 onClick={async () => {
                   if (
                     !(await confirm(
                       "Delete chat?",
-                      `"${c.title}" will be permanently deleted.`,
+                      `"${nameOf(c)}" will be permanently deleted.`,
                       "Delete chat",
                     ))
                   )
@@ -88,7 +125,7 @@ export function HistoryModal({
                       (list) => list?.filter((x) => x.id !== c.id) ?? [],
                     );
                   } catch (e) {
-                    onError(String(e instanceof Error ? e.message : e));
+                    fail(e);
                   }
                 }}
               >

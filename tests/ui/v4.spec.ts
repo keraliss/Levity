@@ -435,13 +435,13 @@ test("an unfocused window gets a notification when a turn ends", async ({
   await message(page).press("Enter");
   await expect.poll(async () => (await calls(page, "notify")).length).toBe(1);
   expect((await calls(page, "notify"))[0].args).toMatchObject({
-    title: "hello",
+    title: "Local 1",
     body: expect.stringContaining("Needs approval: Bash"),
   });
   await page.getByRole("button", { name: "Allow" }).click();
   await expect.poll(async () => (await calls(page, "notify")).length).toBe(2);
   expect((await calls(page, "notify"))[1].args).toEqual({
-    title: "hello",
+    title: "Local 1",
     body: "Done.",
   });
 });
@@ -478,7 +478,7 @@ test("files touched by agents get dots, and ⚠ when two agents touched one", as
   await expect(row.locator(".touch-warn")).toBeVisible();
   await expect(row.locator(".touch-marks")).toHaveAttribute(
     "title",
-    "Edited by 2 agents: Claude (touch alpha.ts), Local (touch alpha.ts)",
+    "Edited by 2 agents: Claude 1, Local 1",
   );
   await expect(page.locator(".touch-status")).toContainText("⚠ 1 shared");
 });

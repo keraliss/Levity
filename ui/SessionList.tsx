@@ -1,4 +1,6 @@
 import { useEffect, useState } from "react";
+import { Pencil } from "lucide-react";
+import { RenameField } from "./RenameField";
 import {
   elapsed,
   groupOf,
@@ -22,12 +24,14 @@ export type SessionRow = {
 export function SessionList({
   rows,
   onOpen,
+  onRename,
   onNew,
   onHistory,
   newHint,
 }: {
   rows: SessionRow[];
   onOpen: (id: number) => void;
+  onRename: (id: number, name: string) => void;
   onNew: () => void;
   onHistory: () => void;
   newHint: string;
@@ -40,6 +44,7 @@ export function SessionList({
   const quiet = group("quiet");
   const [choice, setChoice] = useState<boolean | null>(null);
   const showQuiet = choice ?? !(needs.length || working.length);
+  const [renaming, setRenaming] = useState<number | null>(null);
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     if (!working.length) return;
@@ -54,6 +59,15 @@ export function SessionList({
         const waits = groupOf(r.info) === "needs";
         return (
           <li key={r.id}>
+            {renaming === r.id && (
+              <RenameField
+                name={r.title}
+                onDone={(name) => {
+                  setRenaming(null);
+                  if (name) onRename(r.id, name);
+                }}
+              />
+            )}
             <button
               className={`session-link ${r.agent}`}
               aria-current={r.current}
@@ -76,6 +90,16 @@ export function SessionList({
                 </span>
               )}
             </button>
+            {!r.terminal && (
+              <button
+                className="session-rename"
+                title="Rename"
+                aria-label={`Rename ${r.title}`}
+                onClick={() => setRenaming(r.id)}
+              >
+                <Pencil size={12} />
+              </button>
+            )}
           </li>
         );
       })}

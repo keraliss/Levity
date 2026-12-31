@@ -241,6 +241,8 @@ export type ChatEvent =
   | { type: "wake"; text: string }
   | { type: "tasks"; tasks: AgentTask[] }
   | { type: "team"; helpers: TeamHelper[] }
+  /** The chat got a name. */
+  | { type: "title"; title: string }
   /** The agent changed its own permission mode. */
   | { type: "mode"; mode: string }
   /** Transient progress line for the running turn (not stored). */
@@ -328,6 +330,9 @@ export const chatUpdate = (id: string, config: ChatConfig) =>
 export const chatClose = (id: string) => call<null>("chat_close", { id });
 export const chatHistory = () => call<ConversationSummary[]>("chat_history");
 export const chatLoad = (id: string) => call<Conversation>("chat_load", { id });
+/** The name then stays: no model changes it any more. */
+export const chatRename = (id: string, title: string) =>
+  call<null>("chat_rename", { id, title });
 export const chatDelete = (id: string) => call<null>("chat_delete", { id });
 export const chatCompact = (id: string, cwd?: string) =>
   call<null>("chat_compact", cwd ? { id, cwd } : { id });

@@ -77,6 +77,7 @@ import {
   onFsChanged,
   openUrl,
   recentFolders,
+  chatRename,
   chatStopTask,
   runtimeStop,
   useRuntime,
@@ -127,6 +128,10 @@ type Tab = {
   started?: boolean;
   resume?: string;
   title?: string;
+  /** The user named it before its first message. */
+  renamed?: boolean;
+  /** The request a button started it with. */
+  job?: string;
   /** Saved conversation shown in this chat tab, for workspace restore. */
   conversation?: string;
 };
@@ -2076,11 +2081,20 @@ function App() {
       else handle.focus();
     } else pendingChat.current.set(id, { text, mode });
   };
+  const changeTab = (id: number, change: Partial<Tab>) =>
+    setTabs((items) =>
+      items.map((t) => (t.id === id ? { ...t, ...change } : t)),
+    );
+  const renameChat = (id: number, title: string) => {
+    const { conversation } = tabs.find((t) => t.id === id) ?? {};
+    changeTab(id, { title, renamed: !conversation });
+    if (conversation)
+      chatRename(conversation, title).catch((e) => report(String(e)));
+  };
   /** Gives an agent a job of its own: a fresh session, or the unused one on screen. */
   const startSession = (text: string) => {
-    const title = text.slice(0, 48);
     const same = projectTabs.find(
-      (t) => t.title === title && isWorkingState(chatStates[t.id]),
+      (t) => t.job === text && isWorkingState(chatStates[t.id]),
     );
     if (same) {
       setActive(same.id);
@@ -2088,9 +2102,11 @@ function App() {
       return;
     }
     const tab = projectTabs.find((t) => t.id === active);
-    if (tab && isChatTab(tab) && !tab.title && !tab.conversation)
+    if (tab && isChatTab(tab) && !tab.title && !tab.conversation) {
+      changeTab(tab.id, { job: text });
       return toChat(text, "send");
-    pendingChat.current.set(addTab(tab?.kind ?? "Claude"), {
+    }
+    pendingChat.current.set(addTab(tab?.kind ?? "Claude", { job: text }), {
       text,
       mode: "send",
     });
@@ -2109,7 +2125,7 @@ function App() {
       else handle.focus();
     }
   };
-  const stable = useStableCallbacks({ toChat, addTab, registerChat });
+  const stable = useStableCallbacks({ toChat, addTab, registerChat, report });
   /** One set of ChatPanel callbacks per tab, so a memoised panel can skip renders. */
   const callbacksFor = (id: number, kind: Tab["kind"]) => {
     const known = chatCallbacks.current.get(id);
@@ -2118,7 +2134,12 @@ function App() {
     const updateTab = (change: (tab: Tab) => Tab) =>
       setTabs((items) => items.map((t) => (t.id === id ? change(t) : t)));
     const created: ChatCallbacks = {
-      onConversation: (conversation) =>
+      onConversation: (conversation) => {
+        const tab = tabsRef.current.find((t) => t.id === id);
+        if (conversation && tab?.renamed && tab.title)
+          chatRename(conversation, tab.title).catch((e) =>
+            stable.report(String(e)),
+          );
         updateTab((t) =>
           conversation
             ? { ...t, conversation }
@@ -2127,8 +2148,11 @@ function App() {
                 conversation: undefined,
                 resume: undefined,
                 title: undefined,
+                renamed: undefined,
+                job: undefined,
               },
-        ),
+        );
+      },
       onWrites: (data) => {
         if (isOpen()) setWrites((prev) => ({ ...prev, [id]: data }));
       },
@@ -2160,11 +2184,7 @@ function App() {
         setSettings(true);
       },
       onTitle: (title) =>
-        updateTab((t) =>
-          t.title && title
-            ? t
-            : { ...t, title: title.slice(0, 48) || undefined },
-        ),
+        updateTab((t) => ({ ...t, title: title || undefined })),
       onState: (state, note) => {
         if (!isOpen()) return;
         setChatStates((states) =>
@@ -2197,7 +2217,7 @@ function App() {
     }
     addTab(kindOf(conversation.agent), {
       resume: conversation.id,
-      title: conversation.title.slice(0, 48) || "Chat",
+      title: conversation.title || undefined,
     });
   };
   const openSearch = (initial?: string) => {
@@ -2476,6 +2496,7 @@ function App() {
                 current: onScreen === t.id,
               }))}
               onOpen={(id) => void openSession(id)}
+              onRename={renameChat}
               onNew={newSession}
               onHistory={() => setHistory(true)}
               newHint={shortcut("⌘T")}

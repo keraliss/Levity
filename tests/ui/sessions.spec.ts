@@ -39,21 +39,21 @@ test("a session that waits moves up and is counted on its project", async ({
 
   await report(page, 0, "working");
   await expect(
-    nav(page).getByRole("list", { name: "Working" }).getByRole("button"),
+    nav(page).getByRole("list", { name: "Working" }).locator(".session-link"),
   ).toHaveCount(1);
   await report(page, 0, "waiting", { kind: "question", text: "Which one?" });
-  await expect(needs.getByRole("button")).toContainText(
+  await expect(needs.locator(".session-link")).toContainText(
     "Claude asks: Which one?",
   );
   await expect(count).toHaveText("1");
 
   // The click goes to the other project; the question stays until answered.
-  await needs.getByRole("button").click();
+  await needs.locator(".session-link").click();
   await expect(page.getByRole("tab", { name: "sample" })).toHaveAttribute(
     "aria-selected",
     "true",
   );
-  await expect(needs.getByRole("button")).toHaveAttribute(
+  await expect(needs.locator(".session-link")).toHaveAttribute(
     "aria-current",
     "true",
   );
@@ -71,10 +71,10 @@ test("work that ends out of sight stays listed until it is opened", async ({
   const needs = nav(page).getByRole("list", { name: "Needs you" });
   await report(page, 0, "working");
   await report(page, 0, "done", { kind: "answer", text: "All tests pass." });
-  await expect(needs.getByRole("button")).toContainText(
+  await expect(needs.locator(".session-link")).toContainText(
     "Claude is done: All tests pass.",
   );
-  await needs.getByRole("button").click();
+  await needs.locator(".session-link").click();
   await expect(needs).toHaveCount(0);
   await expect(nav(page).locator("[aria-current=true]")).toBeVisible();
 
@@ -85,19 +85,83 @@ test("work that ends out of sight stays listed until it is opened", async ({
   await expect(needs).toHaveCount(0);
 });
 
-test("the first message names a session", async ({ page }) => {
+/** The small model of the agent names the chat of the only session. */
+const nameChat = async (page: Page, title: string) => {
+  const session = (await calls(page, "chat_send"))[0].args.id;
+  await page.evaluate(
+    ([session, title]) =>
+      (window as any).__test.emit("chat-event", {
+        session,
+        event: { type: "title", title },
+      }),
+    [session, title],
+  );
+};
+
+test("a session is called by its agent until its topic is known", async ({
+  page,
+}) => {
   await mockDesktop(page);
   await page.goto("/");
   const row = nav(page).locator(".session-link");
   const box = page.getByRole("textbox", { name: "Message", exact: true });
-  await expect(row).toContainText("Claude 1");
   await box.fill("Fix the\n  greeting");
   await box.press("Enter");
-  await expect(row).toContainText("Fix the greeting");
   await expect(page.locator(".turn-footer")).toBeVisible();
-  await box.fill("Now the tests");
+  await expect(row).toContainText("Claude 1");
+  await nameChat(page, "Greeting fix");
+  await expect(row).toContainText("Greeting fix");
+  await expect(page.locator(".agent-tab")).toContainText("Greeting fix");
+});
+
+test("the user can name a session, also before its first message", async ({
+  page,
+}) => {
+  await mockDesktop(page);
+  await page.goto("/");
+  const row = nav(page).locator(".session-link");
+  const field = page.getByRole("textbox", { name: "Chat name" });
+  const box = page.getByRole("textbox", { name: "Message", exact: true });
+  await row.hover();
+  await page.getByRole("button", { name: "Rename Claude 1" }).click();
+  await expect(field).toHaveValue("Claude 1");
+  await field.fill(" Wallet   work ");
+  await field.press("Enter");
+  await expect(row).toContainText("Wallet work");
+  await box.fill("yo");
   await box.press("Enter");
-  await expect(row).toContainText("Fix the greeting");
+  await expect
+    .poll(async () => (await calls(page, "chat_rename")).map((c) => c.args))
+    .toEqual([{ id: expect.any(String), title: "Wallet work" }]);
+
+  await row.hover();
+  await page.getByRole("button", { name: "Rename Wallet work" }).click();
+  await field.fill("Something else");
+  await field.press("Escape");
+  await expect(field).toHaveCount(0);
+  await expect(row).toContainText("Wallet work");
+  await page.getByRole("button", { name: "Rename Wallet work" }).click();
+  await field.fill("Send screen");
+  await field.press("Enter");
+  await expect(row).toContainText("Send screen");
+  expect(await calls(page, "chat_rename")).toHaveLength(2);
+});
+
+test("a chat can be renamed in the history", async ({ page }) => {
+  await mockDesktop(page);
+  await page.goto("/");
+  await page.getByRole("button", { name: "Past" }).click();
+  await page
+    .getByRole("button", { name: "Rename Earlier chat about Rust" })
+    .click();
+  const field = page.getByRole("textbox", { name: "Chat name" });
+  await field.fill("Rust lifetimes");
+  await field.press("Enter");
+  await expect(page.locator(".history-title")).toHaveText("Rust lifetimes");
+  expect((await calls(page, "chat_rename"))[0].args).toEqual({
+    id: "old-1",
+    title: "Rust lifetimes",
+  });
 });
 
 test("every project gets its own color and keeps it", async ({ page }) => {

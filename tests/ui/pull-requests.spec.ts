@@ -147,7 +147,7 @@ test("the agent button names its job and starts it in a session of its own", asy
   await expect.poll(async () => (await sent()).length).toBe(2);
   expect((await sent())[1]).toContain("#31: Test (Linux): failure.");
   await expect(page.locator(".agent-tab")).toHaveCount(2);
-  await expect(page.locator(".agent-tab.selected")).toContainText("Fix the");
+  await expect(page.locator(".agent-tab.selected")).toContainText("Claude 2");
 
   await button(30, "Review").click();
   await expect.poll(async () => (await sent()).length).toBe(3);
