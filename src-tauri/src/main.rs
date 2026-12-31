@@ -5,6 +5,7 @@ mod cli;
 mod codex_cli;
 mod context;
 mod credentials;
+mod crew;
 mod fs_safe;
 mod git_diff;
 mod git_merge;

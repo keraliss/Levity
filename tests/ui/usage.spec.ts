@@ -188,3 +188,51 @@ test("History defaults on and lets users stop, limit and erase recording", async
   await expect(page.getByText("Usage history deleted.")).toBeVisible();
   await expect(record).not.toBeChecked();
 });
+
+test.describe("in India", () => {
+  test.use({ locale: "en-IN" });
+  test("token counts use international units and missing data is a dash", async ({
+    page,
+  }) => {
+    await mockDesktop(page);
+    await page.goto("/");
+    await page.evaluate(() => {
+      const row = {
+        agent: "claude",
+        session: "chat",
+        project: "/a",
+        model: "haiku",
+        ended: Date.now(),
+        ms: 30000,
+        input: 163_000_000,
+        cached: 80,
+        output: 342_922,
+        apiEstimate: null,
+      };
+      const missing = { input: null, cached: null, output: null };
+      (window as any).__test.usageHistory = [
+        row,
+        { ...row, agent: "agy", session: "silent", model: "", ...missing },
+      ];
+    });
+    await page.getByRole("button", { name: "Usage", exact: true }).click();
+    await page.getByRole("button", { name: "Insights", exact: true }).click();
+    const total = page.locator(".usage strong").first();
+    await expect(total).toHaveText("163M");
+    await expect(total).toHaveAttribute("title", "163,342,922 tokens");
+    const hours = page.locator(".usage-trend", { hasText: "Time of day" });
+    await expect(hours).toContainText("Bars show API value");
+    await page.getByRole("button", { name: "Tokens", exact: true }).click();
+    await expect(hours).toContainText("Bars show tokens");
+    const gemini = page.locator(".insight-item", { hasText: "Gemini" }).first();
+    await expect(gemini.locator("b")).toHaveText("—");
+    await expect(page.locator(".usage-activity")).toContainText(
+      "Some requests have no token count",
+    );
+    await page.getByText("Technical details", { exact: true }).click();
+    const sessions = page.locator(".usage-activity details table tbody tr");
+    await expect(sessions.first()).toContainText("163,342,922");
+    await expect(sessions.last().locator("td").last()).toHaveText("—");
+    await expect(page.locator(".usage")).not.toContainText(/\d(Cr|L)\b/);
+  });
+});

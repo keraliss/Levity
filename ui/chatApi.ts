@@ -173,6 +173,24 @@ export type AgentTask = {
   startedAt: number;
   endedAt?: number;
 };
+/** A helper of the lead, as last reported (`team` event). */
+export type TeamHelper = {
+  id: string;
+  /** Agent id: claude, codex or agy. */
+  helper: string;
+  title: string;
+  /** What it may change; empty when it only reads. */
+  files: string;
+  model?: string;
+  /** What it did last. */
+  activity?: string;
+  toolUses: number;
+  status: AgentTask["status"];
+  canStop: boolean;
+  startedAt: number;
+  endedAt?: number;
+  report?: string;
+};
 /** The user's reply to a permission prompt, question or plan. */
 export type Decision = {
   allow: boolean;
@@ -222,6 +240,7 @@ export type ChatEvent =
   /** The agent started a turn by itself; `text` says why. */
   | { type: "wake"; text: string }
   | { type: "tasks"; tasks: AgentTask[] }
+  | { type: "team"; helpers: TeamHelper[] }
   /** The agent changed its own permission mode. */
   | { type: "mode"; mode: string }
   /** Transient progress line for the running turn (not stored). */
@@ -301,7 +320,7 @@ export const chatSend = (
 export const chatStop = (id: string) => call<null>("chat_stop", { id });
 export const chatApprove = (id: string, callId: string, decision: Decision) =>
   call<null>("chat_approve", { id, callId, ...decision });
-/** Stop one subagent or background task. */
+/** Stop one subagent, background task or helper. */
 export const chatStopTask = (id: string, taskId: string) =>
   call<null>("chat_stop_task", { id, taskId });
 export const chatUpdate = (id: string, config: ChatConfig) =>

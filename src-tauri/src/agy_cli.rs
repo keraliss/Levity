@@ -10,10 +10,10 @@
 //! - `agy models` lists available `<slug>  <Display Name>` pairs on the user's account.
 
 use crate::chat::{Level, ToolStatus};
-use crate::platform::HostEnv;
 use crate::cli::{
     AgentUsage, CliModel, CliOut, QuotaWindow, format_reset_value, now_ms, one_line, rel,
 };
+use crate::platform::HostEnv;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -63,9 +63,10 @@ pub fn fallback_context_window(model: &str) -> u64 {
     }
 }
 
-fn configured_default_model() -> Option<String> {
+pub fn configured_default_model() -> Option<String> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
     for rel in [
+        ".gemini/antigravity-cli/settings.json",
         ".gemini/antigravity/settings.json",
         ".antigravity/settings.json",
     ] {
@@ -79,11 +80,23 @@ fn configured_default_model() -> Option<String> {
             if let Some(m) = v.get(key).and_then(Value::as_str).map(str::trim)
                 && !m.is_empty()
             {
-                return Some(m.to_owned());
+                return Some(slug(m));
             }
         }
     }
     None
+}
+
+/// The settings hold the name on screen, `Gemini 4 Neon (Medium)`, not the model ID.
+fn slug(name: &str) -> String {
+    if !name.contains(' ') {
+        return name.to_owned();
+    }
+    name.to_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 fn make_default_entry(models: &[CliModel], configured: Option<&str>) -> CliModel {
@@ -256,21 +269,34 @@ pub fn parse_usage_output(raw: &str) -> AgentUsage {
             }
             .clamp(0.0, 100.0);
 
-            let label = ["displayName", "display_name", "label", "model", "name", "id"]
-                .into_iter()
-                .find_map(|k| {
-                    item.get(k)
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|t| !t.is_empty())
-                })
-                .or(fallback_name)
-                .unwrap_or("Quota")
-                .to_owned();
+            let label = [
+                "displayName",
+                "display_name",
+                "label",
+                "model",
+                "name",
+                "id",
+            ]
+            .into_iter()
+            .find_map(|k| {
+                item.get(k)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+            })
+            .or(fallback_name)
+            .unwrap_or("Quota")
+            .to_owned();
 
-            let resets_at = ["resetsAt", "resets_at", "resetTime", "reset_time", "resetAt"]
-                .into_iter()
-                .find_map(|k| item.get(k).and_then(format_reset_value));
+            let resets_at = [
+                "resetsAt",
+                "resets_at",
+                "resetTime",
+                "reset_time",
+                "resetAt",
+            ]
+            .into_iter()
+            .find_map(|k| item.get(k).and_then(format_reset_value));
 
             let status = item
                 .get("status")
@@ -561,11 +587,17 @@ pub fn summary(name: &str, input: &Value, cwd: &Path) -> String {
     }
 }
 
+/// `input_tokens` leaves out what came from the cache; Levity counts it as input.
 fn extract_usage(u: &Value) -> Option<CliOut> {
+    let cached = u
+        .get("cache_read_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     let prompt = u
         .get("input_tokens")
         .or_else(|| u.get("prompt_tokens"))
-        .and_then(Value::as_u64);
+        .and_then(Value::as_u64)
+        .map(|n| n + cached);
     let completion = u
         .get("output_tokens")
         .or_else(|| u.get("completion_tokens"))
@@ -575,9 +607,9 @@ fn extract_usage(u: &Value) -> Option<CliOut> {
         .or_else(|| u.get("context_limit"))
         .or_else(|| u.get("max_context_tokens"))
         .and_then(Value::as_u64);
-    if prompt.is_some() || completion.is_some() {
+    if prompt.unwrap_or(0) + completion.unwrap_or(0) > 0 {
         Some(CliOut::Usage {
-            cached: u["cached_input_tokens"].as_u64(),
+            cached: Some(cached),
             prompt,
             completion,
             cost_usd: None,
@@ -596,6 +628,9 @@ pub struct AgyMapper {
     streamed_text: bool,
     emitted_any_text: bool,
     emitted_tools: HashSet<String>,
+    counted_steps: HashSet<u64>,
+    /// The turn continues a conversation, whose earlier turns are in the total.
+    pub resumed: bool,
     pub completed: bool,
     pub failed: Option<String>,
 }
@@ -608,6 +643,8 @@ impl AgyMapper {
             streamed_text: false,
             emitted_any_text: false,
             emitted_tools: HashSet::new(),
+            counted_steps: HashSet::new(),
+            resumed: false,
             completed: false,
             failed: None,
         }
@@ -650,6 +687,13 @@ impl AgyMapper {
                 let su = &v["step_update"];
                 let state = s(su, "state");
                 let step_type = s(su, "step_type");
+                let step_index = su.get("step_index").and_then(Value::as_u64).unwrap_or(0);
+                if state != "ACTIVE"
+                    && let Some(usage) = su.get("usage").and_then(extract_usage)
+                    && self.counted_steps.insert(step_index)
+                {
+                    out.push(usage);
+                }
                 match step_type {
                     "agent_response" => {
                         let thinking = if !s(su, "thinking_delta").is_empty() {
@@ -672,8 +716,7 @@ impl AgyMapper {
                         }
                     }
                     "tool" => {
-                        let step_idx = su.get("step_index").and_then(Value::as_u64).unwrap_or(0);
-                        let call_id = self.step_call_id(step_idx);
+                        let call_id = self.step_call_id(step_index);
                         let info = &su["tool_info"];
                         let name = {
                             let n = s(su, "tool_name");
@@ -734,8 +777,12 @@ impl AgyMapper {
             }
             "result" => {
                 let res = &v["result"];
-                if let Some(u) = res.get("usage").and_then(extract_usage) {
-                    out.push(u);
+                // This is the total of the conversation, not of the turn.
+                if self.counted_steps.is_empty()
+                    && !self.resumed
+                    && let Some(usage) = res.get("usage").and_then(extract_usage)
+                {
+                    out.push(usage);
                 }
                 let status = s(res, "status");
                 let err_msg = s(res, "error");
@@ -850,6 +897,61 @@ mod tests {
         );
         assert!(m.completed);
         assert!(d.contains(&CliOut::TurnDone(None)));
+    }
+
+    #[test]
+    fn usage_is_the_sum_of_the_steps_and_not_the_running_total() {
+        let step = |index: u64, input: u64, cached: u64, output: u64| {
+            json!({"event":"step_update","step_update":{"step_index":index,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":input,"cache_read_tokens":cached,"output_tokens":output}}}).to_string()
+        };
+        let total = json!({"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":17365,"cache_read_tokens":21593,"output_tokens":394}}}).to_string();
+        let counts = |m: &mut AgyMapper, lines: &[String]| -> Vec<_> {
+            lines
+                .iter()
+                .flat_map(|line| m.feed_line(line))
+                .filter_map(|out| match out {
+                    CliOut::Usage {
+                        prompt,
+                        cached,
+                        completion,
+                        context,
+                        ..
+                    } => Some((prompt?, cached?, completion?, context?)),
+                    _ => None,
+                })
+                .collect()
+        };
+        let mut m = AgyMapper::new(Path::new("/w"), "t");
+        m.resumed = true;
+        let lines = [
+            step(3, 2448, 10596, 39),
+            step(3, 2448, 10596, 39),
+            step(5, 2117, 10997, 142),
+            total.clone(),
+        ];
+        assert_eq!(
+            counts(&mut m, &lines),
+            [(13044, 10596, 39, 13044), (13114, 10997, 142, 13114)]
+        );
+        // Without counts for the steps, only a new conversation can use the total.
+        let mut fresh = AgyMapper::new(Path::new("/w"), "t");
+        assert_eq!(
+            counts(&mut fresh, std::slice::from_ref(&total)),
+            [(38958, 21593, 394, 38958)]
+        );
+        let mut resumed = AgyMapper::new(Path::new("/w"), "t");
+        resumed.resumed = true;
+        assert!(counts(&mut resumed, &[total]).is_empty());
+        let nothing = json!({"event":"result","result":{"status":"ERROR","usage":{"input_tokens":0,"output_tokens":0}}});
+        let mut failed = AgyMapper::new(Path::new("/w"), "t");
+        assert!(counts(&mut failed, &[nothing.to_string()]).is_empty());
+    }
+
+    #[test]
+    fn default_model_name_becomes_its_id() {
+        assert_eq!(slug("Gemini 4 Neon (Medium)"), "gemini-4-neon-medium");
+        assert_eq!(slug("Claude Opus 5.5 (High)"), "claude-opus-5-5-high");
+        assert_eq!(slug("gemini-3.5-flash-lite"), "gemini-3.5-flash-lite");
     }
 
     #[test]

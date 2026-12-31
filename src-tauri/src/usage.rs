@@ -4,6 +4,7 @@ pub mod prices;
 use crate::chat::Agent;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs,
     io::{self, BufRead, Write},
     path::Path,
@@ -42,10 +43,36 @@ pub struct Record {
 
 impl Record {
     pub fn hide_unverified(&mut self) {
-        if self.agent == Agent::Codex && !self.per_turn {
+        // A request always reads something, so zero means nothing was reported.
+        let empty = self.input.unwrap_or(0) == 0 && self.output.unwrap_or(0) == 0;
+        if empty || (self.agent == Agent::Codex && !self.per_turn) {
             self.input = None;
             self.cached = None;
             self.output = None;
+        }
+    }
+}
+
+/// Gemini rows of Levity 0.1.2 and older hold the running total of their
+/// conversation. They can be told by their missing `cached`, which newer rows have.
+fn split_running_totals(rows: &mut [Record]) {
+    let mut totals = HashMap::new();
+    for row in rows {
+        let (Agent::Agy, None, Some(input), Some(output)) =
+            (row.agent, row.cached, row.input, row.output)
+        else {
+            continue;
+        };
+        if input == 0 && output == 0 {
+            continue;
+        }
+        let (read, written) = totals
+            .insert(row.session.clone(), (input, output))
+            .unwrap_or_default();
+        // A smaller total belongs to a new conversation.
+        if input >= read && output >= written {
+            row.input = Some(input - read);
+            row.output = Some(output - written);
         }
     }
 }
@@ -175,6 +202,8 @@ pub fn append(dir: &Path, record: &Record) -> io::Result<()> {
 pub fn history(dir: &Path) -> io::Result<Vec<Record>> {
     let _guard = ACCESS.lock().unwrap_or_else(|e| e.into_inner());
     let mut rows = read(dir, policy(dir)?.days, true)?;
+    // The log keeps what the agents reported; only the copy for the UI changes.
+    split_running_totals(&mut rows);
     // Keep unresolved snapshots on disk for a later retry, never count them.
     for r in &mut rows {
         r.hide_unverified();
@@ -204,6 +233,42 @@ pub fn privacy(dir: &Path, next: Option<Policy>, clear: bool) -> io::Result<Poli
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn gemini_totals_become_turns_and_zero_is_not_a_count() {
+        let temp = tempfile::tempdir().unwrap();
+        let rows = [
+            ("a", "null", 40_000, 3_000),
+            ("b", "null", 500, 20),
+            ("a", "null", 0, 0),
+            ("a", "null", 110_000, 18_000),
+            ("a", "null", 9_000, 100),
+            ("a", "7000", 12_000, 90),
+        ]
+        .map(|(session, cached, input, output)| {
+            format!(r#"{{"session":"{session}","agent":"agy","model":"","ended":1,"ms":2,"perTurn":true,"input":{input},"cached":{cached},"output":{output}}}"#)
+        });
+        let log = rows.join("\n") + "\n";
+        fs::write(temp.path().join(LOG), &log).unwrap();
+        for _ in 0..2 {
+            let seen: Vec<_> = history(temp.path())
+                .unwrap()
+                .iter()
+                .map(|r| r.input.zip(r.output))
+                .collect();
+            assert_eq!(
+                seen,
+                [
+                    Some((40_000, 3_000)),
+                    Some((500, 20)),
+                    None,
+                    Some((70_000, 15_000)),
+                    Some((9_000, 100)),
+                    Some((12_000, 90)),
+                ]
+            );
+        }
+        assert_eq!(fs::read_to_string(temp.path().join(LOG)).unwrap(), log);
+    }
     #[test]
     fn history_is_private_optional_and_expires() {
         let temp = tempfile::tempdir().unwrap();

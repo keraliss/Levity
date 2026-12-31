@@ -93,6 +93,11 @@ pub fn args_with_mcp(
     }
     if let Some(cfg) = mcp_config.filter(|s| !s.trim().is_empty()) {
         args.extend(["--mcp-config".into(), cfg.to_owned()]);
+        // Starting a helper may need approval; hearing back from it does not.
+        args.extend([
+            "--allowedTools".into(),
+            format!("mcp__levity__{}", crate::mcp::WAIT_AGENTS),
+        ]);
     }
     if let Some(text) = guidelines {
         args.extend(guideline_args(text));

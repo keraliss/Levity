@@ -150,16 +150,25 @@ pub fn specs_with_bridge(include_agent_bridge: bool) -> Vec<Value> {
         ));
         list.push(tool(
             "ask_agent",
-            "Delegate a question, code review, research task, or edit to another coding agent (claude, agy/Antigravity, or codex). Runs in read-only plan mode by default unless allow_edits is true.",
+            "Delegate a question, code review, research task, or edit to another coding agent (claude, agy/Antigravity, or codex). Runs in read-only plan mode by default unless allow_edits is true. In Team Mode a helper with allow_edits works in the background on the `files` you give it; collect its result with wait_agents.",
             json!({
                 "agent": {"type": "string", "enum": ["claude", "agy", "antigravity", "codex"], "description": "Target agent to invoke"},
                 "prompt": {"type": "string", "description": "Clear, self-contained task or question for the target agent"},
                 "allow_edits": {"type": "boolean", "description": "Allow target agent to edit files or run commands (default false: read-only plan mode)"},
+                "title": {"type": "string", "description": "Team Mode: this part in 2 to 6 plain words, shown to the user"},
+                "files": {"type": "array", "items": {"type": "string"}, "description": "Team Mode, required with allow_edits: every file or folder this helper may change, relative to the project"},
+                "background": {"type": "boolean", "description": "Team Mode only: return at once and collect the answer with wait_agents. Always on with allow_edits"},
                 "model_tier": {"type": "string", "enum": ["fast", "standard", "deep"], "description": "Team Mode only. How capable the helper should be (default fast)"},
                 "hosted_family": {"type": "string", "enum": ["auto", "gemini", "claude", "gpt"], "description": "Team Mode only, for agy: model family to use"},
                 "timeout_seconds": {"type": "integer", "description": "Max seconds to wait (default 180, range 15-600)"}
             }),
             &["agent", "prompt"],
+        ));
+        list.push(tool(
+            crate::mcp::WAIT_AGENTS,
+            crate::mcp::WAIT_DESCRIPTION,
+            crate::mcp::wait_properties(),
+            &[],
         ));
         list.push(tool(
             pull_request::OPEN_PR,
@@ -271,6 +280,7 @@ pub fn summary(name: &str, args: &Value, cwd: &Path) -> String {
         ),
         "fetch_url" => format!("Fetch {}", str_arg(args, "url").unwrap_or("")),
         "list_agents" => "List agents".to_owned(),
+        "wait_agents" => "Wait for helpers".to_owned(),
         "ask_agent" => format!(
             "Ask {}: {}",
             str_arg(args, "agent").unwrap_or("agent"),
@@ -306,11 +316,12 @@ pub async fn execute(name: &str, args: &Value, ctx: &ToolContext) -> ToolOutput 
         "fetch_url" => fetch_url(args, ctx).await,
         "list_agents" => list_agents_tool(ctx).map(ToolOutput::ok),
         "ask_agent" => ask_agent_tool(args, ctx).await.map(ToolOutput::ok),
+        "wait_agents" => wait_agents_tool(args, ctx).await.map(ToolOutput::ok),
         pull_request::OPEN_PR | pull_request::MERGE_PR => pull_request::call(name, args, &ctx.cwd)
             .await
             .map(ToolOutput::ok),
         other => Err(format!(
-            "Unknown tool `{other}`. Available tools: read_file, write_file, edit_file, list_dir, glob, grep, bash, fetch_url, list_agents, ask_agent, open_pr, merge_pr"
+            "Unknown tool `{other}`. Available tools: read_file, write_file, edit_file, list_dir, glob, grep, bash, fetch_url, list_agents, ask_agent, wait_agents, open_pr, merge_pr"
         )),
     };
     match result {
@@ -743,7 +754,8 @@ async fn grep(args: &Value, ctx: &ToolContext) -> Result<ToolOutput, String> {
         c
     } else {
         let mut c = tokio::process::Command::new("grep");
-        c.host_env().args(["-rnEI", "--exclude-dir=.git", "--exclude-dir=node_modules"]);
+        c.host_env()
+            .args(["-rnEI", "--exclude-dir=.git", "--exclude-dir=node_modules"]);
         if let Some(g) = filter {
             c.arg(format!("--include={g}"));
         }
@@ -1155,6 +1167,15 @@ fn list_agents_tool(ctx: &ToolContext) -> Result<String, String> {
     serde_json::to_string_pretty(&delegate.list_agents()).map_err(|e| e.to_string())
 }
 
+async fn wait_agents_tool(args: &Value, ctx: &ToolContext) -> Result<String, String> {
+    let Some((bridge, authorization)) = &ctx.team else {
+        return Err("No helper is working for you. Go on alone.".into());
+    };
+    bridge
+        .call_as_team(crate::mcp::WAIT_AGENTS, authorization, &ctx.cwd, args)
+        .await
+}
+
 async fn ask_agent_tool(args: &Value, ctx: &ToolContext) -> Result<String, String> {
     let Some(delegate) = &ctx.delegate else {
         return Err("Agent bridge is not initialized".into());
@@ -1162,7 +1183,9 @@ async fn ask_agent_tool(args: &Value, ctx: &ToolContext) -> Result<String, Strin
     let target = required(args, "agent")?.to_owned();
     let prompt = required(args, "prompt")?.to_owned();
     if let Some((bridge, authorization)) = &ctx.team {
-        return bridge.ask_as_team(authorization, &ctx.cwd, args).await;
+        return bridge
+            .call_as_team(crate::mcp::ASK_AGENT, authorization, &ctx.cwd, args)
+            .await;
     }
     let allow_edits = bool_arg(args, "allow_edits");
     let timeout_secs = int_arg(args, "timeout_seconds")
@@ -1177,6 +1200,7 @@ async fn ask_agent_tool(args: &Value, ctx: &ToolContext) -> Result<String, Strin
             timeout: Duration::from_secs(timeout_secs),
             caller: Some("local".into()),
             depth: 0,
+            work: None,
         })
         .await
 }
@@ -1396,7 +1420,7 @@ mod tests {
     #[tokio::test]
     async fn local_agent_bridge_tools_respect_write_gate_and_delegate() {
         assert_eq!(specs_with_bridge(false).len(), 8);
-        assert_eq!(specs_with_bridge(true).len(), 12);
+        assert_eq!(specs_with_bridge(true).len(), 13);
         // With "ask before writes", publishing asks too.
         assert!(is_write_call("open_pr", &json!({})) && is_write_call("merge_pr", &json!({})));
         assert!(!is_write_call(

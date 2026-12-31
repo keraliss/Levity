@@ -42,6 +42,8 @@ import {
   UploadCloud,
   X,
 } from "lucide-react";
+import { TeamPanel } from "./TeamPanel";
+import type { TeamView } from "./teamView";
 import {
   PullRequests,
   usePullRequests,
@@ -75,6 +77,7 @@ import {
   onFsChanged,
   openUrl,
   recentFolders,
+  chatStopTask,
   runtimeStop,
   useRuntime,
   workspaceStateGet,
@@ -224,6 +227,7 @@ type ChatCallbacks = Pick<
   | "onConversation"
   | "onWrites"
   | "onTouched"
+  | "onTeam"
   | "onHandoff"
   | "onOpenTerminal"
   | "onHistory"
@@ -639,6 +643,7 @@ function App() {
   const [sessionInfo, setSessionInfo] = useState<Record<number, SessionInfo>>(
     {},
   );
+  const [teams, setTeams] = useState<Record<number, TeamView | null>>({});
   const chatHandles = useRef(new Map<number, ChatHandle>());
   const chatCallbacks = useRef(new Map<number, ChatCallbacks>());
   const pendingChat = useRef(
@@ -1256,6 +1261,7 @@ function App() {
     setSessionStates(without);
     setChatStates(without);
     setSessionInfo(without);
+    setTeams(without);
     chatHandles.current.delete(id);
     pendingChat.current.delete(id);
     chatCallbacks.current.delete(id);
@@ -2126,6 +2132,9 @@ function App() {
       onWrites: (data) => {
         if (isOpen()) setWrites((prev) => ({ ...prev, [id]: data }));
       },
+      onTeam: (view) => {
+        if (isOpen()) setTeams((all) => ({ ...all, [id]: view }));
+      },
       onTouched: (paths) => {
         if (isOpen())
           setTouched((all) =>
@@ -2839,6 +2848,32 @@ function App() {
           </button>
         </div>
       </div>
+      <TeamPanel
+        teams={projectTabs.flatMap((t) => {
+          const view = teams[t.id];
+          return view
+            ? {
+                id: t.id,
+                title: tabLabel(t),
+                agent: agentOf(t.kind),
+                state: chatStates[t.id] ?? "idle",
+                active: t.id === active && !activeView,
+                view,
+              }
+            : [];
+        })}
+        onShow={(id) => {
+          setActive(id);
+          setActiveView(null);
+        }}
+        onStop={(session, helper) =>
+          chatStopTask(session, helper).catch((error) => {
+            report(String(error));
+            throw error;
+          })
+        }
+        onClear={(id) => setTeams((all) => ({ ...all, [id]: null }))}
+      />
       {hasRemote && (
         <div className="changes-tabs" role="tablist" aria-label="Git">
           <button

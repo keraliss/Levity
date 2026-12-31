@@ -45,14 +45,15 @@ const toolNames: Record<string, string> = {
   web_search: "Search",
   ask_agent: "Ask agent",
   list_agents: "List agents",
+  wait_agents: "Wait for helpers",
 };
 
 /** Human tool name: local snake_case tools and MCP names get tidied. */
 export function toolLabel(name: string) {
-  if (toolNames[name]) return toolNames[name];
   const tail = name.startsWith("mcp__")
     ? (name.split("__").pop() ?? name)
-    : name;
+    : name.replace(/^levity\./, "");
+  if (toolNames[tail]) return toolNames[tail];
   const words = tail.replace(/[_-]+/g, " ").trim();
   return words ? words[0].toUpperCase() + words.slice(1) : "Tool";
 }

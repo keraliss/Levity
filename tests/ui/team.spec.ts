@@ -55,6 +55,7 @@ for (const [lead, helpers] of [
     await page.getByRole("button", { name: "Team Mode", exact: true }).click();
     const panel = page.getByRole("group", { name: / team$/ });
     await expect(panel).toBeInViewport({ ratio: 1 });
+    await expect(panel).toContainText("They all write at the same time");
     for (const [id, name] of [
       ["claude", /Claude Code/],
       ["codex", /^Codex/],

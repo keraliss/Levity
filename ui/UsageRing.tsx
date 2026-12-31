@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { agents, displayValue, type Metric } from "./usageMetrics";
+import { agents, displayValue, exactValue, type Metric } from "./usageMetrics";
 
 type Slice = {
   name: string;
@@ -93,7 +93,9 @@ export function UsageRing({
           >
             <i style={{ background: paint(i) }} />
             <span>{label}</span>
-            <b>{displayValue(value, metric)}</b>
+            <b title={exactValue(value, metric)}>
+              {displayValue(value, metric)}
+            </b>
             <small>{share == null ? "—" : percent(share)}</small>
           </div>
         ))}

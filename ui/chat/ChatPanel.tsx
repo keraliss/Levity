@@ -90,6 +90,7 @@ import {
   questionsOf,
 } from "./Prompt";
 import { startsTurn, Transcript } from "./Transcript";
+import { followTeam, helpersWorking, type TeamView } from "../teamView";
 import { Team, useTeam } from "./Team";
 import type { Choice } from "./teamPolicy";
 import { handoff } from "../context";
@@ -717,6 +718,7 @@ export const ChatPanel = memo(function ChatPanel({
   onTouched,
   onWrites,
   onHandoff,
+  onTeam,
 }: {
   /** Shown in desktop notifications. */
   tabTitle?: string;
@@ -725,6 +727,8 @@ export const ChatPanel = memo(function ChatPanel({
   /** Files this chat has written to, relative to the folder. */
   onTouched?: (paths: string[]) => void;
   onWrites?: (writes: Record<string, string[]>) => void;
+  /** Helpers started, did something or finished; null once a new message begins. */
+  onTeam?: (view: TeamView | null) => void;
   /** Forward a response or routed prompt to another agent tab in this project. */
   onHandoff?: (
     target: ChatAgent,
@@ -774,9 +778,19 @@ export const ChatPanel = memo(function ChatPanel({
     onTitle,
     onError,
     onConversation,
+    onTeam,
     tabTitle,
   });
-  callbacks.current = { onState, onTitle, onError, onConversation, tabTitle };
+  callbacks.current = {
+    onState,
+    onTitle,
+    onError,
+    onConversation,
+    onTeam,
+    tabTitle,
+  };
+  const teamView = useRef<TeamView | null>(null);
+  const [helping, setHelping] = useState(0);
   const [tasks, setTasks] = useState<AgentTask[]>([]);
   const [reveal, setReveal] = useState<{ callId: string; n: number } | null>(
     null,
@@ -938,6 +952,13 @@ export const ChatPanel = memo(function ChatPanel({
     };
     void onChatEvent(({ session: id, event }) => {
       if (id !== session.current) return;
+      const view = followTeam(teamView.current, id, event);
+      if (view !== teamView.current) {
+        teamView.current = view;
+        setHelping(helpersWorking(view));
+        callbacks.current.onTeam?.(view);
+      }
+      if (event.type === "team") return;
       if (event.type === "tasks") {
         setTasks(event.tasks);
         return;
@@ -2378,7 +2399,12 @@ export const ChatPanel = memo(function ChatPanel({
             </>
           )}
           {canLead && folder && (
-            <Team team={team} name={agentNames[kind]} save={saveSettings} />
+            <Team
+              team={team}
+              name={agentNames[kind]}
+              working={helping}
+              save={saveSettings}
+            />
           )}
           <span className="composer-spacer" />
           {!isLocal && (

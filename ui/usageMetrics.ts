@@ -33,7 +33,17 @@ export type Turn = {
 export const projectName = (t: Turn) => t.project ?? "No folder";
 export const agentName = (t: Turn) => agents[t.agent];
 export const modelName = (t: Turn) => t.model || agentName(t) + " default";
-export const count = (n: number | null) => n?.toLocaleString() ?? "—";
+// The same units for everyone: the system format can count in lakh and crore.
+const exact = new Intl.NumberFormat("en-US");
+const short = new Intl.NumberFormat("en-US", {
+  notation: "compact",
+  maximumSignificantDigits: 3,
+});
+/** Every digit, for details and titles. */
+export const count = (n: number | null) => (n == null ? "—" : exact.format(n));
+/** Three digits and K, M or B. Give the exact `count` as the title. */
+export const compact = (n: number | null) =>
+  n == null ? "—" : short.format(n);
 export function sum(
   rows: Turn[],
   ...keys: ("input" | "output" | "cached" | "apiEstimate" | "ms")[]
@@ -222,6 +232,9 @@ export const metrics = {
   "API cost": (rows: Turn[]) => sum(rows, "apiEstimate"),
 };
 export type Metric = keyof typeof metrics;
+/** The name inside a sentence. */
+export const metricName = (metric: Metric) =>
+  metric.startsWith("API") ? metric : metric.toLowerCase();
 export function ranking(
   rows: Turn[],
   key: (t: Turn) => string,
@@ -240,7 +253,10 @@ export function ranking(
     })
     .sort((a, b) => (b.value ?? -1) - (a.value ?? -1));
 }
-export function displayValue(n: number | null, metric: Metric) {
+/** The value on screen; `exactValue` is for its title. */
+export const displayValue = (n: number | null, metric: Metric) =>
+  metric === "Tokens" ? compact(n) : exactValue(n, metric);
+export function exactValue(n: number | null, metric: Metric) {
   if (n == null) return "—";
   if (metric === "Time") return formatTime(n);
   return metric === "API cost" || metric === "API value"
@@ -422,7 +438,7 @@ export function change(current: number | null, prior: number | null) {
   return delta === 0
     ? "Unchanged"
     : (delta > 0 ? "↑ " : "↓ ") +
-        Math.abs(delta * 100).toLocaleString(undefined, {
+        Math.abs(delta * 100).toLocaleString("en-US", {
           maximumFractionDigits: 1,
         }) +
         "%";
@@ -523,7 +539,7 @@ export function summary(
   const spend = sum(month, "apiEstimate");
   const alerts: Record<string, string> = {};
   const unknown: string[] = [];
-  const lines = ["Today · " + count(used) + " reported tokens"];
+  const lines = ["Today · " + compact(used) + " reported tokens"];
   let lowest: number | null = null;
   for (const a of providers) {
     const q = quotas[a];
