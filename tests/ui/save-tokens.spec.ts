@@ -6,7 +6,7 @@ test("saving tokens in long conversations is on and can be switched off", async 
 }) => {
   await mockDesktop(page);
   await page.goto("/");
-  await page.getByRole("button", { name: "Layout settings" }).click();
+  await page.getByTitle(/^Settings/).click();
   await page.getByRole("tab", { name: "Models & agents" }).click();
   const save = page.getByRole("switch", {
     name: "Save tokens in long conversations",

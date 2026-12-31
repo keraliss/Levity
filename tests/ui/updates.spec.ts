@@ -112,9 +112,9 @@ test("a skipped version stays quiet until the user asks", async ({ page }) => {
   await page.getByText("Skip this version").click();
   await expect(button(page)).toHaveCount(0);
   await page.reload();
-  await expect(page.getByTitle("Layout settings")).toBeVisible();
+  await expect(page.getByTitle(/^Settings/)).toBeVisible();
   await expect(button(page)).toHaveCount(0);
-  await page.getByTitle("Layout settings").click();
+  await page.getByTitle(/^Settings/).click();
   await page.getByText("Check for updates").click();
   await expect(dialog(page)).toBeVisible();
 });
@@ -123,7 +123,7 @@ test("the check can be switched off, and answers when asked", async ({
   page,
 }) => {
   await start(page, { update: null });
-  await page.getByTitle("Layout settings").click();
+  await page.getByTitle(/^Settings/).click();
   await page.getByText("Check for updates").click();
   await expect(page.locator(".update-setting")).toContainText(
     "You have the newest version.",
@@ -160,7 +160,7 @@ test("unsaved edits are named, and a copy that cannot update says why", async ({
   await page.evaluate(() => {
     (window as any).__test.update.blocked = "Move Levity first.";
   });
-  await page.getByTitle("Layout settings").click();
+  await page.getByTitle(/^Settings/).click();
   await page.getByText("Check for updates").click();
   await expect(dialog(page)).toContainText("Move Levity first.");
   await expect(page.getByText("Update and restart")).toHaveCount(0);

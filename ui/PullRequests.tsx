@@ -1,11 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  Bot,
-  ChevronRight,
-  ExternalLink,
-  GitBranch,
-  GitMerge,
-} from "lucide-react";
+import { ChevronRight, ExternalLink } from "lucide-react";
 import { openUrl } from "./chatApi";
 import { Markdown } from "./chat/markdown";
 import { call } from "./ipc";
@@ -124,15 +118,35 @@ export function statusOf(pr: PullRequest): {
   };
 }
 
-/** What the message box starts with after a click on Ask agent. */
-export function requestFor(pr: PullRequest) {
-  const name = `pull request #${pr.number} "${pr.title}" (branch ${pr.headRefName})`;
-  const place = "Add the changes to that pull request, not to a new one.";
-  if (pr.mergeable === "CONFLICTING")
-    return `Resolve the conflicts of ${name} with ${pr.baseRefName}. ${place} `;
-  if (pr.checks.failed.length)
-    return `Fix the failing checks of ${name}: ${pr.checks.failed.join(", ")}. ${place} `;
-  return `This is about ${name}. ${place} `;
+/**
+ * The one thing an agent can do for a pull request in its current state. The
+ * title stays out of the request: it is sent as is, and others can write titles.
+ */
+export function agentJob(pr: PullRequest, here: boolean) {
+  const name = `pull request #${pr.number}`;
+  const place = `Push the fix to its branch ${pr.headRefName}, not to a new pull request.${
+    here
+      ? ""
+      : " This folder is on another branch: work in a separate git worktree, so that this folder and other agents keep theirs."
+  }`;
+  // Only its author can push to the branch of a fork.
+  if (!pr.isCrossRepository && pr.mergeable === "CONFLICTING")
+    return {
+      label: "Fix conflicts",
+      hint: "An agent resolves the conflicts and updates the pull request",
+      text: `Resolve the conflicts of ${name} with ${pr.baseRefName}. Keep what both sides intended, and run the tests. ${place}`,
+    };
+  if (!pr.isCrossRepository && pr.checks.failed.length)
+    return {
+      label: "Fix checks",
+      hint: "An agent finds out why the checks fail and updates the pull request",
+      text: `Fix the failing checks of ${name}: ${pr.checks.failed.join(", ")}. Read their logs first. ${place}`,
+    };
+  return {
+    label: "Review",
+    hint: "An agent reads the changes and tells you if they are safe to merge",
+    text: `Review ${name}. Look for bugs, missing tests and anything that differs from its description. Do not change, comment on or merge anything. Say first whether it is safe to merge and why, then list the problems, the most important first.`,
+  };
 }
 
 export function PullRequests({
@@ -150,6 +164,7 @@ export function PullRequests({
   branch: string;
   busy: boolean;
   confirm: (title: string, message: string, label?: string) => Promise<boolean>;
+  /** Starts a session with this request. */
   onAsk: (text: string) => void;
   onSwitch: (branch: string) => void;
   onMerge: (pr: PullRequest, ignoreChecks: boolean) => Promise<void>;
@@ -204,6 +219,7 @@ export function PullRequests({
         const status = statusOf(pr);
         const expanded = open === pr.number;
         const here = pr.headRefName === branch && !pr.isCrossRepository;
+        const job = agentJob(pr, here);
         const blocked = pr.isDraft
           ? "It is a draft. Mark it as ready on GitHub first."
           : pr.mergeable === "CONFLICTING"
@@ -279,15 +295,10 @@ export function PullRequests({
                 title={blocked || `Merge into ${pr.baseRefName} on GitHub`}
                 onClick={() => void merge(pr)}
               >
-                <GitMerge size={12} />
                 {merging === pr.number ? "Merging…" : "Merge"}
               </button>
-              <button
-                title="Start a message to the agent about this pull request"
-                onClick={() => onAsk(requestFor(pr))}
-              >
-                <Bot size={12} />
-                Ask agent
+              <button title={job.hint} onClick={() => onAsk(job.text)}>
+                {job.label}
               </button>
               {!here && !pr.isCrossRepository && (
                 <button
@@ -295,7 +306,6 @@ export function PullRequests({
                   title={`Switch this folder to ${pr.headRefName}`}
                   onClick={() => onSwitch(pr.headRefName)}
                 >
-                  <GitBranch size={12} />
                   Switch
                 </button>
               )}

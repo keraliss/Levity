@@ -94,6 +94,7 @@ import { followTeam, helpersWorking, type TeamView } from "../teamView";
 import { Team, useTeam } from "./Team";
 import type { Choice } from "./teamPolicy";
 import { handoff } from "../context";
+import type { SessionNote } from "../sessions";
 import { VoiceInput } from "./Voice";
 import "./chat.css";
 
@@ -738,7 +739,7 @@ export const ChatPanel = memo(function ChatPanel({
   visible: boolean;
   folder: Folder | null;
   resume?: string;
-  onState: (state: ChatState) => void;
+  onState: (state: ChatState, note?: SessionNote) => void;
   onTitle?: (title: string) => void;
   onError: (error: string) => void;
   onHistory: () => void;
@@ -1059,9 +1060,6 @@ export const ChatPanel = memo(function ChatPanel({
   const agentsRunning = tasks.some((t) => t.status === "running");
   const shownState: ChatState =
     state === "idle" && agentsRunning ? "background" : state;
-  useEffect(() => {
-    callbacks.current.onState(shownState);
-  }, [shownState]);
 
   // Close the session when the panel goes away; the conversation stays saved.
   useEffect(
@@ -1261,6 +1259,9 @@ export const ChatPanel = memo(function ChatPanel({
       text,
       images: attached.length ? attached : undefined,
     });
+    // The first message names the session; a command says nothing about it.
+    const name = text.replace(/\s+/g, " ");
+    if (name && !/^[/$]/.test(name)) callbacks.current.onTitle?.(name);
     const plan = choice ?? team.take();
     stick.current = true;
     setState("working");
@@ -1459,6 +1460,7 @@ export const ChatPanel = memo(function ChatPanel({
     setEditing(null);
     setState("idle");
     callbacks.current.onConversation?.(null);
+    callbacks.current.onTitle?.("");
   };
   const openModelPicker = () => {
     if (isLocal) {
@@ -1684,6 +1686,31 @@ export const ChatPanel = memo(function ChatPanel({
   const agentAsks = asking
     ? undefined
     : pending.find((t) => t.parent && backgroundCalls.has(t.parent));
+  // For the session list: what it asks for, or the end of its answer.
+  const wants = asking ?? pending[0];
+  const wantsKind = !wants
+    ? undefined
+    : isPlan(wants)
+      ? "plan"
+      : isQuestion(wants)
+        ? "question"
+        : "approval";
+  const wantsText = !wants
+    ? ""
+    : wantsKind === "approval"
+      ? `${toolLabel(wants.name)} ${wants.summary}`.trim()
+      : wants.summary;
+  useEffect(() => {
+    const said = answer.current.replace(/[*_`#>]/g, "").replace(/\s+/g, " ");
+    callbacks.current.onState(
+      shownState,
+      shownState === "waiting"
+        ? wantsKind && { kind: wantsKind, text: wantsText }
+        : shownState === "idle" && said.trim()
+          ? { kind: "answer", text: said.trim().slice(0, 160) }
+          : undefined,
+    );
+  }, [shownState, wantsKind, wantsText]);
   const mode = config?.permissionMode ?? "";
   if (mode && mode !== "plan") beforePlan.current = mode;
   const modeAfterPlan = beforePlan.current || "auto";
@@ -1692,7 +1719,7 @@ export const ChatPanel = memo(function ChatPanel({
   const retryLast = useStable(retry);
   const handoffMessage = useStable((target: ChatAgent, text: string) => {
     if (!onHandoff) return;
-    onHandoff(target, handoff(agentNames[kind], text, touched || ""), "insert");
+    onHandoff(target, handoff(agentNames[kind], text, touched || ""), "send");
   });
 
   // Auto-grow composer.
@@ -1899,15 +1926,15 @@ export const ChatPanel = memo(function ChatPanel({
                       ],
                       [
                         "Plan a feature",
-                        "Help me plan the following feature before editing any files: ",
+                        "Help me plan a feature. Ask me first what it should do, then write the plan. Do not edit files yet.",
                       ],
-                    ].map(([label, draft]) => (
+                    ].map(([label, request]) => (
                       <button
                         key={label}
+                        title={request}
                         onClick={() => {
-                          setInput(draft);
-                          setCaret(draft.length);
-                          composer.current?.focus();
+                          void send(request);
+                          focus();
                         }}
                       >
                         {label}

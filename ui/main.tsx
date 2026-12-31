@@ -3,46 +3,39 @@ import { createRoot } from "react-dom/client";
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ComponentProps,
+  type ReactNode,
   type RefCallback,
 } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  Download,
-  ArrowDown,
-  ArrowUp,
   ArrowUpRight,
-  ChevronDown,
-  ChevronRight,
   Bot,
   Check,
+  ChevronDown,
+  ChevronRight,
   Circle,
-  ChevronUp,
-  Code2,
+  Contrast,
+  Download,
   Files,
-  Maximize2,
-  Minimize2,
   Folder as FolderIcon,
   FolderOpen,
   GitBranch,
   GitMerge,
-  GitPullRequest,
-  GitCommitHorizontal,
-  GitPullRequestArrow,
   Globe,
   History,
   Link2,
   Lock,
   Minus,
-  Palette,
-  PanelLeftClose,
-  PanelRightClose,
+  PanelBottom,
+  PanelLeft,
+  PanelRight,
   Plus,
   RefreshCw,
   Search,
-  Settings2,
   Sparkles,
   TerminalSquare,
   Undo2,
@@ -118,6 +111,10 @@ import { diffContext, untrackedContext } from "./context";
 import "./styles.css";
 import "./themes.css";
 import "./workspace.css";
+import { projectColor } from "./projectColor";
+import { RecentCommits } from "./RecentCommits";
+import { SessionList } from "./SessionList";
+import { groupOf, nextInfo, type SessionInfo } from "./sessions";
 
 type Change = { path: string; x: string; y: string };
 type Tab = {
@@ -282,6 +279,8 @@ type Layout = {
   leftWidth: number;
   rightWidth: number;
   terminalHeight: number;
+  /** Share of the left side that the sessions get, in percent. */
+  sessions: number;
 };
 const defaults: Layout = {
   files: true,
@@ -289,9 +288,10 @@ const defaults: Layout = {
   terminal: true,
   fileSide: "left",
   changeSide: "right",
-  leftWidth: 230,
+  leftWidth: 276,
   rightWidth: 290,
   terminalHeight: 230,
+  sessions: 50,
 };
 function savedLayout(): Layout {
   try {
@@ -393,11 +393,6 @@ function FileTree({
               ) : (
                 <span className="tree-indent" />
               )}
-              {entry.directory ? (
-                <FolderIcon size={14} className="folder-icon" />
-              ) : (
-                <FileIcon path={entry.path} />
-              )}
               <span>{entry.name}</span>
               {!entry.directory &&
                 touchedBy &&
@@ -407,7 +402,7 @@ function FileTree({
                   return (
                     <span
                       className="touch-marks"
-                      title={`Edited by ${agents.map((a) => a.title || a.kind).join(", ")}`}
+                      title={`Edited by ${agents.map((a) => (a.title ? `${a.kind} (${a.title})` : a.kind)).join(", ")}`}
                     >
                       {agents.map((t) => (
                         <i
@@ -553,7 +548,6 @@ function CommitForm({
         }
         onClick={submit}
       >
-        <GitCommitHorizontal size={15} />
         {busy
           ? "Working…"
           : amend
@@ -605,6 +599,12 @@ function App() {
   useEffect(() => {
     applyTheme(theme);
   }, [theme]);
+  // On the root, because the theme colors are worked out there.
+  useLayoutEffect(() => {
+    if (!folder) return;
+    for (const [name, value] of Object.entries(projectColor(folder.path)))
+      document.documentElement.style.setProperty(name, String(value));
+  }, [folder?.path]);
   const [searchQuery, setSearchQuery] = useState("");
   const [searchFocus, setSearchFocus] = useState(0);
   const searchingFiles = !!folder && searchFocus !== 0;
@@ -640,6 +640,9 @@ function App() {
   const usage = useUsage(settings && settingsTab === "usage", openUsage);
   const [history, setHistory] = useState(false);
   const [chatStates, setChatStates] = useState<Record<number, ChatState>>({});
+  const [sessionInfo, setSessionInfo] = useState<Record<number, SessionInfo>>(
+    {},
+  );
   const [teams, setTeams] = useState<Record<number, TeamView | null>>({});
   const chatHandles = useRef(new Map<number, ChatHandle>());
   const chatCallbacks = useRef(new Map<number, ChatCallbacks>());
@@ -691,6 +694,8 @@ function App() {
     });
   }, [folder?.path, projects.length]);
   const tabStrip = useRef<HTMLDivElement>(null);
+  /** The chat on screen, if any. */
+  const watched = useRef(0);
   const [activeView, setActiveView] = useState<string | null>(null);
   const projectTabs = tabs.filter(
     (t) => !t.projectPath || t.projectPath === folder?.path,
@@ -699,6 +704,20 @@ function App() {
     (v) => !v.projectPath || v.projectPath === folder?.path,
   );
   const viewer = projectViewers.find((item) => item.key === activeView) ?? null;
+  const onScreen = viewer ? 0 : active;
+  useEffect(() => {
+    watched.current = onScreen;
+    // A finished session counts as seen once it is in front of the user.
+    const see = () =>
+      setSessionInfo((all) =>
+        all[onScreen]?.unseen
+          ? { ...all, [onScreen]: { ...all[onScreen], unseen: false } }
+          : all,
+      );
+    if (document.hasFocus()) see();
+    window.addEventListener("focus", see);
+    return () => window.removeEventListener("focus", see);
+  }, [onScreen]);
   useEffect(() => {
     tabStrip.current
       ?.querySelector(".selected")
@@ -1241,6 +1260,7 @@ function App() {
     setTouched(without);
     setSessionStates(without);
     setChatStates(without);
+    setSessionInfo(without);
     setTeams(without);
     chatHandles.current.delete(id);
     pendingChat.current.delete(id);
@@ -2056,6 +2076,25 @@ function App() {
       else handle.focus();
     } else pendingChat.current.set(id, { text, mode });
   };
+  /** Gives an agent a job of its own: a fresh session, or the unused one on screen. */
+  const startSession = (text: string) => {
+    const title = text.slice(0, 48);
+    const same = projectTabs.find(
+      (t) => t.title === title && isWorkingState(chatStates[t.id]),
+    );
+    if (same) {
+      setActive(same.id);
+      setActiveView(null);
+      return;
+    }
+    const tab = projectTabs.find((t) => t.id === active);
+    if (tab && isChatTab(tab) && !tab.title && !tab.conversation)
+      return toChat(text, "send");
+    pendingChat.current.set(addTab(tab?.kind ?? "Claude"), {
+      text,
+      mode: "send",
+    });
+  };
   const registerChat = (id: number, handle: ChatHandle | null) => {
     if (!handle) {
       chatHandles.current.delete(id);
@@ -2121,12 +2160,22 @@ function App() {
         setSettings(true);
       },
       onTitle: (title) =>
-        updateTab((t) => (t.title ? t : { ...t, title: title.slice(0, 24) })),
-      onState: (state) => {
-        if (isOpen())
-          setChatStates((states) =>
-            states[id] === state ? states : { ...states, [id]: state },
-          );
+        updateTab((t) =>
+          t.title && title
+            ? t
+            : { ...t, title: title.slice(0, 48) || undefined },
+        ),
+      onState: (state, note) => {
+        if (!isOpen()) return;
+        setChatStates((states) =>
+          states[id] === state ? states : { ...states, [id]: state },
+        );
+        const watching = watched.current === id && document.hasFocus();
+        const now = Date.now();
+        setSessionInfo((all) => ({
+          ...all,
+          [id]: nextInfo(all[id], state, note, watching, now),
+        }));
       },
       handleRef: (handle) => {
         stable.registerChat(id, handle);
@@ -2148,7 +2197,7 @@ function App() {
     }
     addTab(kindOf(conversation.agent), {
       resume: conversation.id,
-      title: conversation.title.slice(0, 24) || "Chat",
+      title: conversation.title.slice(0, 48) || "Chat",
     });
   };
   const openSearch = (initial?: string) => {
@@ -2261,13 +2310,22 @@ function App() {
   }, [onShortcut]);
   const drag = (
     e: React.PointerEvent,
-    which: "leftWidth" | "rightWidth" | "terminalHeight",
+    which: "leftWidth" | "rightWidth" | "terminalHeight" | "sessions",
   ) => {
     e.preventDefault();
     const start = e.clientX;
     const y = e.clientY;
     const original = layout[which];
+    const room = e.currentTarget.parentElement?.clientHeight || 1;
     const move = (event: PointerEvent) => {
+      if (which === "sessions") {
+        const share = original + ((event.clientY - y) / room) * 100;
+        setLayout((l) => ({
+          ...l,
+          sessions: Math.max(15, Math.min(80, share)),
+        }));
+        return;
+      }
       const delta =
         which === "terminalHeight"
           ? y - event.clientY
@@ -2377,6 +2435,15 @@ function App() {
       tabs.slice(0, tabs.indexOf(tab) + 1).filter((t) => t.kind === tab.kind)
         .length
     }`;
+  const openSession = async (id: number) => {
+    const project = projects.find(
+      (p) => p.path === tabs.find((t) => t.id === id)?.projectPath,
+    );
+    if (project && project.path !== folder?.path)
+      await switchProjectTab(project);
+    setActive(id);
+    setActiveView(null);
+  };
   const newSession = () =>
     addTab(tabs.find((t) => t.id === active)?.kind ?? "Claude");
   const touchedBy = (path: string) =>
@@ -2389,57 +2456,37 @@ function App() {
   const unstaged = settled.filter((c) => c.y !== " " || c.x === "?");
   const filesPanel = (
     <section className="panel files-panel">
-      {folder && !searchingFiles && (
-        <nav className="session-nav" aria-label="Project sessions">
-          <button onClick={newSession}>
-            <Plus size={15} /> New session <kbd>{shortcut("⌘T")}</kbd>
-          </button>
-          <button onClick={() => setHistory(true)}>
-            <History size={15} /> Past sessions
-          </button>
-          <details open>
-            <summary>
-              Projects <small>{projects.length}</small>
-            </summary>
-            {projects.map((p) => (
-              <div key={p.path}>
-                <button
-                  title={p.path}
-                  aria-current={folder.path === p.path}
-                  onClick={() => void switchProjectTab(p)}
-                >
-                  {folder.path === p.path ? (
-                    <FolderOpen size={15} />
-                  ) : (
-                    <FolderIcon size={15} />
-                  )}
-                  <span>{p.name}</span>
-                </button>
-                {folder.path === p.path &&
-                  projectTabs.map((t) => (
-                    <button
-                      key={t.id}
-                      className="session-link"
-                      aria-label={"Resume " + tabLabel(t)}
-                      aria-current={!viewer && active === t.id}
-                      title={tabLabel(t)}
-                      onClick={() => {
-                        setActive(t.id);
-                        setViewer(null);
-                      }}
-                    >
-                      <span>{tabLabel(t)}</span>
-                      {t.terminal ? (
-                        <TerminalSquare size={13} />
-                      ) : (
-                        <i className={"agent-dot " + agentOf(t.kind)} />
-                      )}
-                    </button>
-                  ))}
-              </div>
-            ))}
-          </details>
-        </nav>
+      {folder && (
+        <>
+          <div
+            className="session-pane"
+            style={{ flexBasis: `${layout.sessions}%` }}
+          >
+            <SessionList
+              rows={tabs.map((t) => ({
+                id: t.id,
+                title: tabLabel(t),
+                agent: agentOf(t.kind),
+                agentName: t.kind,
+                project:
+                  projects.find((p) => p.path === t.projectPath)?.name ??
+                  folder.name,
+                terminal: t.terminal,
+                info: sessionInfo[t.id],
+                current: onScreen === t.id,
+              }))}
+              onOpen={(id) => void openSession(id)}
+              onNew={newSession}
+              onHistory={() => setHistory(true)}
+              newHint={shortcut("⌘T")}
+            />
+          </div>
+          <div
+            className="resize horizontal"
+            onPointerDown={(e) => drag(e, "sessions")}
+            onDoubleClick={() => setLayout((l) => ({ ...l, sessions: 50 }))}
+          />
+        </>
       )}
       <div className="panel-heading">
         <div role="tablist" aria-label="Project explorer">
@@ -2449,7 +2496,7 @@ function App() {
             aria-selected={!searchingFiles}
             onClick={() => setSearchFocus(0)}
           >
-            FILES
+            Files
           </button>
           {folder && (
             <button
@@ -2459,8 +2506,7 @@ function App() {
               title={`Search in files (${searchShortcut})`}
               onClick={() => openSearch()}
             >
-              <Search size={12} />
-              SEARCH
+              Search
             </button>
           )}
         </div>
@@ -2473,12 +2519,6 @@ function App() {
               <RefreshCw size={13} />
             </button>
           )}
-          <button
-            title="Hide Files"
-            onClick={() => setLayout((l) => ({ ...l, files: false }))}
-          >
-            <PanelLeftClose size={14} />
-          </button>
         </div>
       </div>
       {folder && (
@@ -2492,19 +2532,14 @@ function App() {
           onOpenFile={(p, line, proj, column, matchLength) =>
             void openFile(p, { line, column, matchLength, projectPath: proj })
           }
-          onAskAi={(prompt, proj) => toChat(prompt, "insert", undefined, proj)}
+          onAddToChat={(text, proj) => toChat(text, "insert", undefined, proj)}
         />
       )}
       <div className="file-browser" hidden={searchingFiles}>
         {" "}
         {folder ? (
           <>
-            <div className="folder-label">
-              <ChevronDown size={13} />
-              <FolderOpen size={14} />
-              {folder.name}
-              <span className="muted">/</span>
-            </div>
+            <div className="folder-label">{folder.name}</div>
             <div className="tree">
               <FileTree
                 key={folder.path}
@@ -2518,7 +2553,7 @@ function App() {
               />
             </div>
             <button className="quick-open" onClick={() => void openQuick()}>
-              <Files size={13} /> Quick open <kbd>{shortcut("⌘ P")}</kbd>
+              Quick open <kbd>{shortcut("⌘ P")}</kbd>
             </button>
           </>
         ) : (
@@ -2606,12 +2641,16 @@ function App() {
     items.map((c) => (
       <div className="change-row" key={c.path}>
         <button onClick={() => void openDiff(c.path, isStaged)}>
-          <FileIcon path={c.path} size={13} />
-          <span title={c.path}>{c.path}</span>
+          <span title={c.path}>
+            {c.path.split("/").pop()}{" "}
+            <small>{c.path.split("/").slice(0, -1).join("/")}</small>
+          </span>
           {(() => {
             const agents = touchedBy(c.path);
             if (!agents.length) return null;
-            const names = agents.map(tabLabel).join(", ");
+            const names = agents
+              .map((t) => (t.title ? `${t.kind} (${t.title})` : tabLabel(t)))
+              .join(", ");
             return (
               <span
                 className="touch-marks"
@@ -2692,9 +2731,8 @@ function App() {
       }
       onClick={() => void toggleAutoPr()}
     >
-      <GitPullRequest size={13} />
-      Open PRs automatically
-      <span className="auto-pr-state">{autoPr?.on ? "On" : "Off"}</span>
+      Agents open pull requests
+      <span className="switch" aria-hidden="true" />
     </button>
   );
   const hasRemote = !gitError && !!folder && !!remoteInfo?.remotes.length;
@@ -2725,9 +2763,6 @@ function App() {
   const changesPanel = (
     <section className="panel changes-panel">
       <div className="panel-heading">
-        <span>
-          CHANGES <small>{changes.length}</small>
-        </span>
         <div className="changes-head-actions">
           {branch && (
             <div className="branch-picker">
@@ -2811,12 +2846,6 @@ function App() {
               className={showPrs && pullRequests.loading ? "spin" : undefined}
             />
           </button>
-          <button
-            title="Hide Changes"
-            onClick={() => setLayout((l) => ({ ...l, changes: false }))}
-          >
-            <PanelRightClose size={14} />
-          </button>
         </div>
       </div>
       <TeamPanel
@@ -2853,6 +2882,7 @@ function App() {
             onClick={() => setChangesTab("changes")}
           >
             Changes
+            {changes.length > 0 && <small>{changes.length}</small>}
           </button>
           <button
             role="tab"
@@ -2875,7 +2905,7 @@ function App() {
             branch={branch}
             busy={busy}
             confirm={confirm}
-            onAsk={(text) => toChat(text, "insert")}
+            onAsk={startSession}
             onSwitch={(name) => void switchBranch(name)}
             onMerge={mergePullRequest}
             onError={report}
@@ -2962,7 +2992,7 @@ function App() {
             )}
             <div className="section-label">
               <ChevronDown size={12} />
-              Changes <small>{unstaged.length}</small>
+              Changed <small>{unstaged.length}</small>
               {unstaged.length > 0 && (
                 <button
                   className="section-action"
@@ -2977,7 +3007,6 @@ function App() {
             {changeRows(unstaged, false)}
             {!unstaged.length && !mergeState && (
               <div className="clean">
-                <GitPullRequestArrow size={23} />
                 <p>All caught up</p>
                 <span>
                   {remoteInfo && remoteInfo.remotes.length === 0
@@ -2999,56 +3028,27 @@ function App() {
           </>
         ) : (
           <div className="panel-empty">
-            <GitBranch size={24} />
             <p>Open a folder to see changes.</p>
           </div>
         )}
       </div>
-      {folder && projectTabs.length > 0 && (
-        <button
-          className="activity-preview"
-          aria-label="View activity across projects"
-          onClick={() => setActivityOpen(true)}
-        >
-          <span>Activity</span>
-          {projectTabs.map((t) => (
-            <span key={t.id}>
-              <i className={"agent-dot " + agentOf(t.kind)} />
-              <span>{tabLabel(t)}</span>
-              <small>
-                {(t.terminal ? sessionStates[t.id] : chatStates[t.id]) ||
-                  "idle"}
-              </small>
-            </span>
-          ))}
-        </button>
+      {folder && !gitError && !showPrs && (
+        <RecentCommits
+          projectPath={folder.path}
+          remote={
+            (
+              remoteInfo?.remotes.find((r) => r.name === "origin") ??
+              remoteInfo?.remotes[0]
+            )?.url
+          }
+          onError={report}
+          version={`${refresh} ${branch} ${changes.length} ${aheadBehind.ahead} ${aheadBehind.behind}`}
+        />
       )}
       {showPrs && <div className="pr-footer">{autoPrSwitch}</div>}
       <div className="commit-box" hidden={showPrs}>
-        <div className="commit-stage-bar">
-          <button
-            type="button"
-            className="stage-all-btn"
-            disabled={!unstaged.length || busy}
-            title="Stage all modified and untracked files"
-            onClick={() => void action("stage-all")}
-          >
-            <Plus size={12} />
-            Stage all{unstaged.length > 0 ? ` (${unstaged.length})` : ""}
-          </button>
-          <button
-            type="button"
-            className="stage-all-btn"
-            disabled={!staged.length || busy}
-            title="Unstage all staged files"
-            onClick={() => void action("unstage-all")}
-          >
-            <Minus size={12} />
-            Unstage all{staged.length > 0 ? ` (${staged.length})` : ""}
-          </button>
-        </div>
         <div className="commit-label-row">
-          <label htmlFor="commit">COMMIT MESSAGE</label>
+          <label htmlFor="commit">Commit message</label>
           <div className="commit-ai-actions">
             <div className="review-picker" ref={reviewPicker}>
               <button
@@ -3059,7 +3059,6 @@ function App() {
                 title="Ask Antigravity (Gemini), Claude, or Codex to review your changes"
                 onClick={() => setReviewMenu((v) => !v)}
               >
-                <Bot size={11} />
                 Review
                 <ChevronDown size={10} />
               </button>
@@ -3095,7 +3094,6 @@ function App() {
               title="Ask active agent to draft a commit message from current changes"
               onClick={() => void draftCommitMessage()}
             >
-              <Sparkles size={11} />
               Draft
             </button>
           </div>
@@ -3128,7 +3126,6 @@ function App() {
               disabled={!branch || busy}
               onClick={() => void action("pull")}
             >
-              <ArrowDown size={13} />
               Pull{aheadBehind.behind > 0 ? ` ↓${aheadBehind.behind}` : ""}
             </button>
             <button
@@ -3140,7 +3137,6 @@ function App() {
               }
               onClick={() => void action("push")}
             >
-              <ArrowUp size={13} />
               {remoteInfo && !remoteInfo.hasUpstream && branch
                 ? "Publish branch"
                 : `Push${aheadBehind.ahead > 0 ? ` ↑${aheadBehind.ahead}` : ""}`}
@@ -3181,48 +3177,101 @@ function App() {
       </>
     ) : null;
   };
-  const rail = (side: "left" | "right") => {
-    const hidden = [
-      !layout.files &&
-        (searchingFiles ? "left" : layout.fileSide) === side && {
-          key: "files" as const,
-          label: "Files",
-          icon: <Files size={14} />,
-        },
-      !layout.changes &&
-        layout.changeSide === side && {
-          key: "changes" as const,
-          label: "Changes",
-          icon: <GitBranch size={14} />,
-        },
-    ].filter((item) => item !== false);
-    return hidden.length ? (
-      <div className={`rail ${side}`}>
-        {hidden.map((item) => (
-          <button
-            key={item.key}
-            title={`Show ${item.label}`}
-            aria-label={`Show ${item.label}`}
-            onClick={() => setLayout((l) => ({ ...l, [item.key]: true }))}
-          >
-            {item.icon}
-          </button>
-        ))}
-      </div>
-    ) : null;
-  };
+  const panelToggle = (
+    key: "files" | "terminal" | "changes",
+    label: string,
+    icon: ReactNode,
+    keys = "",
+  ) => (
+    <button
+      title={`${layout[key] ? "Hide" : "Show"} ${label}${keys && ` (${shortcut(keys)})`}`}
+      aria-label={`${layout[key] ? "Hide" : "Show"} ${label}`}
+      aria-pressed={layout[key]}
+      onClick={() => setLayout((l) => ({ ...l, [key]: !l[key] }))}
+    >
+      {icon}
+    </button>
+  );
   return (
-    <div className="app">
-      <header className="topbar">
-        <div className="brand">
-          <svg className="brand-mark" viewBox="0 0 20 20" aria-hidden="true">
-            <path fill="currentColor" d="M5.5 4H9v9h6.5v3h-7a3 3 0 0 1-3-3Z" />
-          </svg>
-          Levity
-        </div>
+    <div className={isMac && desktop ? "app mac" : "app"}>
+      <header className="topbar" data-tauri-drag-region>
+        {projects.length > 0 && (
+          <div
+            ref={projectStrip}
+            className="project-tabs"
+            role="tablist"
+            aria-label="Open projects"
+          >
+            {projects.map((p) => {
+              const isCurrent = p.path === folder?.path;
+              const infos = tabs
+                .filter((t) => t.projectPath === p.path)
+                .map((t) => sessionInfo[t.id]);
+              const needs = infos.filter((i) => groupOf(i) === "needs").length;
+              const working = infos.filter((i) => groupOf(i) === "working");
+              const calm = working.every((i) => i?.state === "background");
+              return (
+                <div
+                  key={p.path}
+                  className={`project-tab ${isCurrent ? "selected" : ""}`}
+                  style={projectColor(p.path)}
+                >
+                  <button
+                    role="tab"
+                    aria-selected={isCurrent}
+                    title={p.path}
+                    onClick={() => void switchProjectTab(p)}
+                  >
+                    <i className="project-mark" aria-hidden="true">
+                      {p.name[0]?.toUpperCase()}
+                    </i>
+                    <span>{p.name}</span>
+                    {needs > 0 ? (
+                      <small
+                        className="count"
+                        title={`${needs} waiting for you`}
+                      >
+                        {needs}
+                      </small>
+                    ) : (
+                      working.length > 0 && (
+                        <small
+                          className={`project-working-dot ${calm ? "state-background" : ""}`}
+                          title={calm ? "Working in the background" : "Working"}
+                        />
+                      )
+                    )}
+                  </button>
+                  {projects.length > 1 && (
+                    <button
+                      className="project-tab-close"
+                      title={`Close ${p.name}`}
+                      aria-label={`Close ${p.name}`}
+                      onClick={() => void closeProjectTab(p.path)}
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+        {projects.length > 0 && (
+          <button
+            className="project-tab-add"
+            title="Open another project in a new tab"
+            aria-label="Open another project in a new tab"
+            onClick={() => void openProjectTab()}
+          >
+            <Plus size={15} />
+          </button>
+        )}
         <div className="workspace-menu">
           <button
             className="workspace-button"
+            aria-label={folder ? "Projects and windows" : undefined}
+            title="Projects and windows"
             aria-expanded={folderMenu}
             onClick={() => {
               if (!folderMenu) {
@@ -3232,9 +3281,8 @@ function App() {
               setFolderMenu(!folderMenu);
             }}
           >
-            <FolderIcon size={14} />
-            <span>{folder?.name || "Open a project"}</span>
-            <ChevronDown size={12} />
+            {!folder && "Open a project"}
+            <ChevronDown size={13} />
           </button>
           {folderMenu && (
             <>
@@ -3335,64 +3383,37 @@ function App() {
             </>
           )}
         </div>
-        {projects.length > 0 && (
-          <div
-            ref={projectStrip}
-            className="project-tabs"
-            role="tablist"
-            aria-label="Open projects"
-          >
-            {projects.map((p) => {
-              const isCurrent = p.path === folder?.path;
-              const states = tabs
-                .filter((t) => t.projectPath === p.path && !t.terminal)
-                .map((t) => chatStates[t.id]);
-              const isWorking = states.some(isWorkingState);
-              const isBackground = !isWorking && states.some(isBackgroundState);
-              return (
-                <div
-                  key={p.path}
-                  className={`project-tab ${isCurrent ? "selected" : ""}`}
-                >
-                  <button
-                    role="tab"
-                    aria-selected={isCurrent}
-                    title={p.path}
-                    onClick={() => void switchProjectTab(p)}
-                  >
-                    {(isWorking || isBackground) && (
-                      <span
-                        className={`project-working-dot ${isBackground ? "state-background" : ""}`}
-                      />
-                    )}
-                    <span>{p.name}</span>
-                  </button>
-                  {projects.length > 1 && (
-                    <button
-                      className="project-tab-close"
-                      title={`Close ${p.name}`}
-                      aria-label={`Close ${p.name}`}
-                      onClick={() => void closeProjectTab(p.path)}
-                    >
-                      <X size={11} />
-                    </button>
-                  )}
-                </div>
-              );
-            })}
-          </div>
-        )}
-        {projects.length > 0 && (
-          <button
-            className="project-tab-add"
-            title="Open another project in a new tab"
-            aria-label="Open another project in a new tab"
-            onClick={() => void openProjectTab()}
-          >
-            <Plus size={15} />
-          </button>
-        )}
         <div className="topbar-right">
+          {updates.news && (
+            <button
+              className="update-button"
+              title={`Levity ${updates.news.version} is out. See what is new.`}
+              onClick={updates.show}
+            >
+              <Download size={13} />
+              Update
+            </button>
+          )}
+          <button onClick={openUsage}>Usage</button>
+          <button
+            title={`Settings, all commands: ${shortcut("⌘K")}`}
+            onClick={() => {
+              setSettingsTab("layout");
+              setSettings((s) => !s);
+            }}
+          >
+            Settings
+          </button>
+          <span className="panel-toggles">
+            {panelToggle("files", "Files", <PanelLeft size={15} />)}
+            {panelToggle(
+              "terminal",
+              "terminal",
+              <PanelBottom size={15} />,
+              "⌘J",
+            )}
+            {panelToggle("changes", "Changes", <PanelRight size={15} />)}
+          </span>
           <div className="theme-picker">
             <button
               className="theme-trigger"
@@ -3400,8 +3421,7 @@ function App() {
               aria-label="Switch color theme"
               onClick={() => setThemeMenu((v) => !v)}
             >
-              <span className="theme-swatch-mini" />
-              <Palette size={13} />
+              <Contrast size={15} />
             </button>
             {themeMenu && (
               <>
@@ -3437,44 +3457,9 @@ function App() {
               </>
             )}
           </div>
-          {updates.news && (
-            <button
-              className="update-button"
-              title={`Levity ${updates.news.version} is out. See what is new.`}
-              onClick={updates.show}
-            >
-              <Download size={13} />
-              Update
-            </button>
-          )}
-          <button
-            className="palette-trigger"
-            title={`Command palette (${shortcut("⌘K")})`}
-            onClick={() => setPalette(true)}
-          >
-            Commands <kbd>{shortcut("⌘ K")}</kbd>
-          </button>
-          <button
-            title={`Focus mode (${shortcut("⌘⇧M")})`}
-            aria-pressed={focusMode}
-            onClick={() => setFocusMode((v) => !v)}
-          >
-            {focusMode ? <Minimize2 size={15} /> : <Maximize2 size={15} />}
-          </button>
-          <button onClick={openUsage}>Usage</button>
-          <button
-            title="Layout settings"
-            onClick={() => {
-              setSettingsTab("layout");
-              setSettings((s) => !s);
-            }}
-          >
-            <Settings2 size={16} />
-          </button>
         </div>
       </header>
       <div className={focusMode ? "workspace focus-mode" : "workspace"}>
-        {rail("left")}
         {sidebar("left")}
         <main className="center">
           <div className="agent-tabs" ref={tabStrip}>
@@ -3494,7 +3479,8 @@ function App() {
                       !tab.terminal && chatStates[tab.id] !== "idle"
                         ? `state-${chatStates[tab.id] ?? "idle"}`
                         : ""
-                    }`}
+                    } ${groupOf(sessionInfo[tab.id])}`}
+                    {...(tab.title && { role: "img", "aria-label": tab.kind })}
                   />
                   {tab.terminal && (
                     <TerminalSquare
@@ -3503,7 +3489,7 @@ function App() {
                       aria-label="terminal"
                     />
                   )}
-                  {tabLabel(tab)}
+                  <span title={tabLabel(tab)}>{tabLabel(tab)}</span>
                 </button>
                 <button
                   title="Close agent tab"
@@ -3874,8 +3860,8 @@ function App() {
                     throw e;
                   }
                 }}
-                onAskAi={(prompt) =>
-                  toChat(prompt, "insert", undefined, viewer.projectPath)
+                onAsk={(text, mode) =>
+                  toChat(text, mode, undefined, viewer.projectPath)
                 }
                 onRefresh={async () => {
                   const targetKey = viewer.key;
@@ -4061,10 +4047,6 @@ function App() {
                 style={{ height: layout.terminalHeight }}
               >
                 <div className="terminal-tabs">
-                  <span className="terminal-title">
-                    <TerminalSquare size={13} />
-                    TERMINAL
-                  </span>
                   {projectTerminals.map((id, i) => (
                     <div
                       className={`terminal-tab ${id === activeTerminal ? "selected" : ""}`}
@@ -4083,15 +4065,6 @@ function App() {
                   ))}
                   <button title="New terminal" onClick={newTerminal}>
                     <Plus size={14} />
-                  </button>
-                  <button
-                    className="terminal-hide"
-                    title="Hide terminal"
-                    onClick={() =>
-                      setLayout((l) => ({ ...l, terminal: false }))
-                    }
-                  >
-                    <Minus size={14} />
                   </button>
                 </div>
                 <div className="terminal-body">
@@ -4142,21 +4115,8 @@ function App() {
               </section>
             </div>
           }
-          {!layout.terminal && (
-            <button
-              className="terminal-bar"
-              aria-label="Show terminal"
-              onClick={() => setLayout((l) => ({ ...l, terminal: true }))}
-            >
-              <TerminalSquare size={12} />
-              TERMINAL
-              <ChevronUp size={13} />
-              <span className="terminal-bar-hint">{shortcut("⌘ J")}</span>
-            </button>
-          )}
         </main>
         {sidebar("right")}
-        {rail("right")}
       </div>
       <footer>
         <span>
@@ -4185,9 +4145,12 @@ function App() {
           <RuntimeFooter onError={report} />
           {(() => {
             const chats = tabs.filter((tab) => !tab.terminal);
-            const workingCount = chats.filter((tab) =>
-              isWorkingState(chatStates[tab.id]),
+            const waitingCount = chats.filter(
+              (tab) => chatStates[tab.id] === "waiting",
             ).length;
+            const workingCount =
+              chats.filter((tab) => isWorkingState(chatStates[tab.id])).length -
+              waitingCount;
             const backgroundCount = chats.filter((tab) =>
               isBackgroundState(chatStates[tab.id]),
             ).length;
@@ -4211,39 +4174,17 @@ function App() {
                     {workingCount} working ·{" "}
                   </strong>
                 )}
+                {waitingCount > 0 && <span>{waitingCount} waiting · </span>}
                 {backgroundCount > 0 && (
                   <span className="background-count">
                     {backgroundCount} in background ·{" "}
                   </span>
                 )}
-                {totalOpen} agent sessions open
+                {totalOpen} agent {totalOpen === 1 ? "session" : "sessions"}{" "}
+                open
               </button>
             );
           })()}
-          <button
-            className={layout.files ? "active" : ""}
-            aria-pressed={layout.files}
-            title="Toggle Files"
-            onClick={() => setLayout((l) => ({ ...l, files: !l.files }))}
-          >
-            <Files size={13} />
-          </button>
-          <button
-            className={layout.terminal ? "active" : ""}
-            aria-pressed={layout.terminal}
-            title="Toggle terminal"
-            onClick={() => setLayout((l) => ({ ...l, terminal: !l.terminal }))}
-          >
-            <TerminalSquare size={13} />
-          </button>
-          <button
-            className={layout.changes ? "active" : ""}
-            aria-pressed={layout.changes}
-            title="Toggle Changes"
-            onClick={() => setLayout((l) => ({ ...l, changes: !l.changes }))}
-          >
-            <GitBranch size={13} />
-          </button>
         </div>
       </footer>
       {dialog}
@@ -4455,6 +4396,13 @@ function App() {
                 run: () => {
                   if (folder) openSearch();
                 },
+              },
+              {
+                id: "focus-mode",
+                category: "View",
+                label: focusMode ? "Leave focus mode" : "Focus mode",
+                shortcut: shortcut("⌘⇧M"),
+                run: () => setFocusMode((v) => !v),
               },
               {
                 id: "agent-overview",
@@ -4750,9 +4698,6 @@ function App() {
                   <kbd>{shortcut("⌘ J")}</kbd>
                 </div>
                 <UpdateSettings updates={updates} />
-                <div className="theme-note">
-                  Dark theme · System WebView · Rust core
-                </div>
               </>
             )}
           </section>

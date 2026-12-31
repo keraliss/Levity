@@ -121,17 +121,59 @@ test("merging asks first and says when checks did not pass", async ({
   ]);
 });
 
-test("an agent can be pointed at a pull request", async ({ page }) => {
+test("the agent button names its job and starts it in a session of its own", async ({
+  page,
+}) => {
   await show(page);
-  await card(page, 32).getByRole("button", { name: "Ask agent" }).click();
-  const box = page.locator(".composer textarea:visible");
-  await expect(box).toHaveValue(
-    /^Resolve the conflicts of pull request #32 .*branch topic-32.*not to a new one\. $/,
+  const button = (number: number, name: string) =>
+    card(page, number).getByRole("button", { name, exact: true });
+  await expect(button(32, "Fix conflicts")).toBeVisible();
+  await expect(button(31, "Fix checks")).toBeVisible();
+  for (const number of [33, 30, 29])
+    await expect(button(number, "Review")).toBeVisible();
+
+  const sent = async () =>
+    (await calls(page, "chat_send")).map((c: any) => c.text as string);
+  // The unused session on screen takes the first job.
+  await button(32, "Fix conflicts").click();
+  await expect.poll(async () => (await sent()).length).toBe(1);
+  expect((await sent())[0]).toMatch(
+    /^Resolve the conflicts of pull request #32 with main\..*branch topic-32, not to a new pull request\..*separate git worktree/,
   );
-  await card(page, 30).getByRole("button", { name: "Switch" }).click();
+  await expect(page.locator(".agent-tab")).toHaveCount(1);
+  await expect(page.locator(".turn-footer:visible")).toBeVisible();
+
+  await button(31, "Fix checks").click();
+  await expect.poll(async () => (await sent()).length).toBe(2);
+  expect((await sent())[1]).toContain("#31: Test (Linux): failure.");
+  await expect(page.locator(".agent-tab")).toHaveCount(2);
+  await expect(page.locator(".agent-tab.selected")).toContainText("Fix the");
+
+  await button(30, "Review").click();
+  await expect.poll(async () => (await sent()).length).toBe(3);
+  expect((await sent())[2]).toMatch(/^Review pull request #30\./);
+  // Others can write titles, so a title never becomes part of a request.
+  expect((await sent()).join()).not.toContain("Show estimated");
+
+  await button(30, "Switch").click();
   await expect
     .poll(async () => (await calls(page, "git_checkout"))[0]?.branch)
     .toBe("topic-30");
+});
+
+test("a pull request from a fork is only reviewed", async ({ page }) => {
+  await show(page, [
+    pr(40, "From a fork", {
+      mergeable: "CONFLICTING",
+      isCrossRepository: true,
+    }),
+  ]);
+  await expect(
+    card(page, 40).getByRole("button", { name: "Review" }),
+  ).toBeVisible();
+  await expect(
+    card(page, 40).getByRole("button", { name: "Fix conflicts" }),
+  ).toHaveCount(0);
 });
 
 test("it says why there is nothing to show", async ({ page }) => {
@@ -179,10 +221,12 @@ for (const theme of ["graphite", "aurora", "porcelain"])
           await button.evaluate((b) => b.scrollWidth <= b.clientWidth + 1),
         ).toBe(true);
       // The buttons of a pull request stay in one row.
-      const rows = await card(page, 30)
-        .locator(".pr-actions button")
-        .evaluateAll(
-          (all) => new Set(all.map((b) => (b as HTMLElement).offsetTop)).size,
-        );
-      expect(rows).toBe(1);
+      for (const number of [32, 31, 30]) {
+        const rows = await card(page, number)
+          .locator(".pr-actions button")
+          .evaluateAll(
+            (all) => new Set(all.map((b) => (b as HTMLElement).offsetTop)).size,
+          );
+        expect(rows).toBe(1);
+      }
     });

@@ -249,7 +249,7 @@ test.describe("resolving", () => {
     await begin(page);
     await page
       .getByLabel("Conflicts", { exact: true })
-      .getByText("Ask agent")
+      .getByText("Let agent resolve")
       .click();
     const sent = page.locator(".local-live:visible");
     await expect(sent).toContainText("A git merge of");

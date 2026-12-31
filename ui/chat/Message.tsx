@@ -559,14 +559,14 @@ function HandoffMenu({
       <button
         type="button"
         className="handoff-button"
-        title="Hand off this response to another agent"
-        aria-label="Hand off to agent"
+        title="Another agent continues from here"
+        aria-label="Continue with another agent"
         aria-haspopup="menu"
         aria-expanded={open}
         onClick={() => toggle(!open)}
       >
         <ArrowRightLeft size={12} />
-        Hand off
+        Continue with…
       </button>
       {open && (
         <Popover
@@ -574,7 +574,7 @@ function HandoffMenu({
           onClose={() => toggle(false)}
           className="handoff-menu"
           role="menu"
-          aria-label="Hand off to agent"
+          aria-label="Continue with another agent"
         >
           {targets.map((t) => (
             <button

@@ -1212,6 +1212,47 @@ async fn git_branches(
     })
     .await
 }
+#[derive(Serialize)]
+struct Commit {
+    id: String,
+    subject: String,
+    author: String,
+    time: i64,
+}
+#[tauri::command]
+async fn git_log(
+    window: tauri::WebviewWindow,
+    state: State<'_, Workspace>,
+    project_path: Option<String>,
+) -> Reply<Vec<Commit>> {
+    let dir = state.resolve_root(window.label(), project_path.as_deref())?;
+    blocking(move || git_log_in(&dir)).await
+}
+fn git_log_in(dir: &Path) -> Reply<Vec<Commit>> {
+    let raw = git_in(
+        dir,
+        &[
+            "log",
+            "-n",
+            "20",
+            "--no-merges",
+            "--no-show-signature",
+            "--format=%h%x1f%ct%x1f%an%x1f%s",
+        ],
+    )?;
+    Ok(raw
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(4, '\u{1f}');
+            Some(Commit {
+                id: parts.next()?.to_owned(),
+                time: parts.next()?.parse().ok()?,
+                author: parts.next()?.to_owned(),
+                subject: parts.next()?.to_owned(),
+            })
+        })
+        .collect())
+}
 #[tauri::command]
 async fn git_checkout(
     window: tauri::WebviewWindow,
@@ -2479,6 +2520,7 @@ fn main() {
             git_file_diff,
             git_stage_hunk,
             git_branches,
+            git_log,
             git_checkout,
             git_action,
             git_merge::git_merge_state,
@@ -2588,6 +2630,25 @@ mod tests {
         git(&state, &["add", "--", "with spaces.txt"]).unwrap();
         let diff = git(&state, &["diff", "--cached", "--no-ext-diff"]).unwrap();
         assert!(diff.contains("+hello"));
+    }
+
+    #[test]
+    fn git_log_lists_the_newest_commit_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| git_in(dir.path(), args).unwrap();
+        git(&["init"]);
+        assert!(git_log_in(dir.path()).is_err(), "no commits yet");
+        git(&["config", "user.name", "Ada Example"]);
+        git(&["config", "user.email", "ada@example.com"]);
+        git(&["config", "commit.gpgsign", "false"]);
+        for subject in ["First", "Second: with | and spaces"] {
+            git(&["commit", "--allow-empty", "-m", subject, "-m", "More text"]);
+        }
+        let commits = git_log_in(dir.path()).unwrap();
+        let subjects: Vec<_> = commits.iter().map(|c| c.subject.as_str()).collect();
+        assert_eq!(subjects, ["Second: with | and spaces", "First"]);
+        assert_eq!(commits[0].author, "Ada Example");
+        assert!(commits[0].time > 1_600_000_000 && !commits[0].id.is_empty());
     }
 
     #[test]

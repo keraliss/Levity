@@ -5,11 +5,16 @@ import { mockDesktop } from "./mock";
 const unreadable = (page: Page) =>
   page.evaluate(() => {
     type Color = [number, number, number, number];
+    // Let the browser turn oklch(), color-mix() and the rest into plain numbers.
+    const paint = document
+      .createElement("canvas")
+      .getContext("2d", { willReadFrequently: true })!;
     const parse = (value: string): Color => {
-      const n = value.match(/[\d.]+/g)?.map(Number) ?? [0, 0, 0, 0];
-      const scale = value.startsWith("color(") ? 255 : 1;
-      const [r, g, b, a = 1] = value.startsWith("color(srgb") ? n : n;
-      return [r * scale, g * scale, b * scale, a];
+      paint.clearRect(0, 0, 1, 1);
+      paint.fillStyle = value;
+      paint.fillRect(0, 0, 1, 1);
+      const [r, g, b, a] = paint.getImageData(0, 0, 1, 1).data;
+      return [r, g, b, a / 255];
     };
     const over = (top: Color, below: Color): Color => {
       const mix = (i: 0 | 1 | 2) => top[i] * top[3] + below[i] * (1 - top[3]);
@@ -95,27 +100,23 @@ const screens: Record<string, (page: Page) => Promise<unknown>> = {
     await expect(page.locator(".team-report")).toBeVisible();
   },
   "the command palette": async (page) => {
-    await page.getByRole("button", { name: /Commands/ }).click();
+    await page.keyboard.press("Meta+k");
     await expect(page.locator(".palette-item").first()).toBeVisible();
   },
-  settings: (page) =>
-    page
-      .getByRole("button", { name: /settings/i })
-      .first()
-      .click(),
+  settings: (page) => page.getByTitle(/^Settings/).click(),
   history: async (page) => {
-    await page.getByText("Past sessions").click();
+    await page.getByRole("button", { name: "Past", exact: true }).click();
     await expect(page.locator(".history-title").first()).toBeVisible();
   },
   branches: (page) => page.locator(".branch-btn").click(),
-  projects: (page) => page.locator(".workspace-menu button").first().click(),
+  projects: (page) => page.locator(".workspace-button").click(),
   "a file": async (page) => {
     await page.locator(".tree-row").getByText("alpha.ts").click();
     await expect(page.locator(".cm-content")).toContainText("value");
   },
   "a diff": async (page) => {
     await page.locator(".change-row, .change").getByText("alpha.ts").click();
-    await expect(page.locator(".diff-line").first()).toBeVisible();
+    await expect(page.locator(".diff-split-row").first()).toBeVisible();
   },
   "the local agent": async (page) => {
     await page.getByRole("button", { name: "New agent", exact: true }).click();
@@ -126,15 +127,19 @@ const screens: Record<string, (page: Page) => Promise<unknown>> = {
   },
 };
 
-for (const [name, open] of Object.entries(screens))
-  test(`the light theme keeps ${name} readable`, async ({ page }) => {
-    await page.addInitScript(() =>
-      localStorage.setItem("levity.theme.v2", "porcelain"),
-    );
-    await mockDesktop(page);
-    await page.goto("/");
-    await expect(page.locator(".chat-panel").first()).toBeVisible();
-    await open(page);
-    await page.mouse.move(700, 5);
-    await expect.poll(() => unreadable(page)).toEqual([]);
-  });
+for (const theme of ["paper", "porcelain"])
+  for (const [name, open] of Object.entries(screens))
+    test(`the light theme ${theme} keeps ${name} readable`, async ({
+      page,
+    }) => {
+      await page.addInitScript(
+        (theme) => localStorage.setItem("levity.theme.v3", theme),
+        theme,
+      );
+      await mockDesktop(page);
+      await page.goto("/");
+      await expect(page.locator(".chat-panel").first()).toBeVisible();
+      await open(page);
+      await page.mouse.move(700, 5);
+      await expect.poll(() => unreadable(page)).toEqual([]);
+    });

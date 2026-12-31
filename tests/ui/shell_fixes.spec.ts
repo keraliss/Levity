@@ -108,7 +108,7 @@ test("closing a project forgets its working chats", async ({ page }) => {
   await dialog(page).getByRole("button", { name: "Close project" }).click();
   await expect(page.getByRole("tab", { name: "wallet" })).toHaveCount(0);
   await expect(footer).not.toContainText("working");
-  await expect(footer).toContainText("1 agent sessions open");
+  await expect(footer).toContainText("1 agent session open");
 });
 
 test("Cmd+W asks before closing an agent that started working", async ({
@@ -421,18 +421,19 @@ test("session sidebar and top tabs share the same open projects", async ({
   await mockDesktop(page);
   await page.goto("/");
   const nav = page.getByRole("navigation", { name: "Project sessions" });
-  await nav.getByRole("button", { name: /New session/ }).click();
+  await nav.getByRole("button", { name: "New", exact: true }).click();
   const sessions = nav.locator(".session-link");
   await expect(sessions).toHaveCount(2);
   await sessions.first().click();
   await openWallet(page);
-  await expect(sessions).toHaveCount(1);
-  await nav.getByRole("button", { name: "sample" }).click();
+  // The sessions of every open project stay in view, and a click goes there.
+  await expect(sessions).toHaveCount(3);
+  await expect(sessions.last()).toHaveAttribute("aria-current", "true");
+  await sessions.first().click();
   await expect(page.getByRole("tab", { name: "sample" })).toHaveAttribute(
     "aria-selected",
     "true",
   );
-  await expect(sessions).toHaveCount(2);
   await expect(sessions.first()).toHaveAttribute("aria-current", "true");
   await expect(page.getByRole("tab", { name: "wallet" })).toBeVisible();
 });
