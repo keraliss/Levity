@@ -30,7 +30,7 @@ const SOURCE: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/53598
 const RATE: usize = 16_000;
 const MAX_SECONDS: usize = 600;
 /// The loaded model takes about half a gigabyte, so it does not stay for long.
-const IDLE: Duration = Duration::from_secs(300);
+const IDLE: Duration = Duration::from_secs(20);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -215,6 +215,7 @@ pub async fn voice_start(window: tauri::Window, app: tauri::AppHandle) -> Reply<
         lock(&voice.recording).take();
         let id = voice.recordings.fetch_add(1, Ordering::Relaxed) + 1;
         let recording = record(id, window.label().to_owned())?;
+        *lock(&voice.engine.microphone) = Arc::downgrade(&recording.heard);
         *lock(&voice.recording) = Some(recording);
         // Load the model while the user is speaking.
         let (engine, model) = (voice.engine.clone(), model.clone());
@@ -475,6 +476,8 @@ fn has_speech(audio: &[f32]) -> bool {
 #[derive(Default)]
 struct Engine {
     context: Mutex<Option<WhisperContext>>,
+    // Keep the model warm during long recordings without retaining the audio.
+    microphone: Mutex<std::sync::Weak<Mutex<Heard>>>,
     uses: AtomicU64,
 }
 
@@ -504,11 +507,18 @@ impl Engine {
     fn unload_later(self: Arc<Self>) {
         let used = self.uses.load(Ordering::Relaxed);
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(IDLE).await;
-            if self.uses.load(Ordering::Relaxed) == used
-                && let Ok(mut context) = self.context.try_lock()
-            {
-                context.take();
+            loop {
+                tokio::time::sleep(IDLE).await;
+                if self.uses.load(Ordering::Relaxed) != used {
+                    return;
+                }
+                if lock(&self.microphone).strong_count() != 0 {
+                    continue;
+                }
+                if let Ok(mut context) = self.context.try_lock() {
+                    context.take();
+                }
+                return;
             }
         });
     }

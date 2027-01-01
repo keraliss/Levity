@@ -187,9 +187,13 @@ export function Terminal({
             decoder.decode(new Uint8Array(event.data), { stream: true }),
           ),
         );
+      // The listeners stay alive for the shell's lifetime. Release the startup
+      // buffers, including any output received from other terminals.
+      pending.length = 0;
       resize();
       if (host.current?.clientWidth) term.focus();
       if (exits.has(id)) exit(exits.get(id)!);
+      exits.clear();
     })().catch((e) => {
       if (!disposed) {
         update("error");

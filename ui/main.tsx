@@ -1,6 +1,8 @@
 import { useZoom } from "./useZoom";
 import { createRoot } from "react-dom/client";
 import {
+  lazy,
+  Suspense,
   useCallback,
   useEffect,
   useLayoutEffect,
@@ -50,7 +52,7 @@ import {
   type PullRequest,
 } from "./PullRequests";
 import { call, desktop, type Entry, type Folder } from "./ipc";
-import { Terminal, type SessionStatus } from "./Terminal";
+import type { SessionStatus } from "./Terminal";
 import { useConfirmation } from "./useConfirmation";
 import { Popover } from "./Popover";
 import { ChatPanel, type ChatHandle } from "./chat/ChatPanel";
@@ -98,14 +100,20 @@ import { DiffView } from "./DiffView";
 import { ImageView, isImage, isTextImage } from "./ImageView";
 import type { Location as DefinitionLocation } from "./definitions";
 import { FileIcon } from "./EditorNavigation";
-import { CodeEditor, type EditorMemory } from "./CodeEditor";
+import type { EditorMemory } from "./CodeEditor";
 import {
   CommandPalette,
   QuickOpen,
   type PaletteAction,
 } from "./CommandPalette";
 import { SearchPanel } from "./SearchPanel";
-import { folderFiles, invalidateFiles, toLf, withEndings } from "./files";
+import {
+  folderFiles,
+  forgetFiles,
+  invalidateFiles,
+  toLf,
+  withEndings,
+} from "./files";
 import { sha256Hex } from "./sha256";
 import { THEMES, applyTheme, loadTheme, type ThemeId } from "./themes";
 import { diffContext, untrackedContext } from "./context";
@@ -142,6 +150,7 @@ type SavedWorkspace = {
     kind: Tab["kind"];
     terminal?: boolean;
     conversation?: string;
+    touched?: string[];
     title?: string;
   }[];
   active: number;
@@ -573,6 +582,36 @@ interface WindowInfo {
   focused: boolean;
 }
 
+// Chat-only windows need neither CodeMirror nor its language packages.
+const Editor = lazy(() =>
+  import("./CodeEditor").then((m) => ({ default: m.CodeEditor })),
+);
+function CodeEditor(props: ComponentProps<typeof Editor>) {
+  return (
+    <Suspense fallback={null}>
+      <Editor {...props} />
+    </Suspense>
+  );
+}
+
+const Shell = lazy(() =>
+  import("./Terminal").then((m) => ({ default: m.Terminal })),
+);
+function Terminal(props: ComponentProps<typeof Shell>) {
+  // A hidden, unopened shell needs no PTY. Once started it must stay mounted.
+  const [started, setStarted] = useState(
+    props.visible || props.kind !== undefined,
+  );
+  useLayoutEffect(() => {
+    if (props.visible) setStarted(true);
+  }, [props.visible]);
+  return started || props.visible ? (
+    <Suspense fallback={null}>
+      <Shell {...props} />
+    </Suspense>
+  ) : null;
+}
+
 function App() {
   const { confirm, dialog } = useConfirmation();
   const confirmRef = useRef(confirm);
@@ -805,6 +844,8 @@ function App() {
     Record<number, Record<string, string[]>>
   >({});
   const [touched, setTouched] = useState<Record<number, string[]>>({});
+  const touchedRef = useRef(touched);
+  touchedRef.current = touched;
   /** Projects whose saved workspace has been restored; saving waits per project. */
   const restoredProjects = useRef(new Set<string>());
   const buildSavedWorkspace = useCallback(
@@ -835,7 +876,10 @@ function App() {
           kind: t.kind,
           ...(t.terminal ? { terminal: true } : {}),
           ...(t.conversation && !t.terminal
-            ? { conversation: t.conversation }
+            ? {
+                conversation: t.conversation,
+                touched: touchedRef.current[t.id],
+              }
             : {}),
           ...(t.title ? { title: t.title } : {}),
         })),
@@ -1298,6 +1342,7 @@ function App() {
       if (folder) flushWorkspaceState(folder.path);
       const f = await call<Folder | null>("open_path", { path });
       if (f) {
+        forgetFiles();
         restoredProjects.current.clear();
         viewerReqGen.current.clear();
         projectSelection.current.clear();
@@ -1476,6 +1521,7 @@ function App() {
       .filter((t) => t.projectPath === path)
       .forEach((t) => forgetTab(t.id));
     setTabs((list) => list.filter((t) => t.projectPath !== path));
+    forgetFiles(path);
     historyByProject.current.delete(path);
     for (const v of viewers)
       if (v.projectPath === path) editorMemory.current.delete(v.key);
@@ -1526,24 +1572,29 @@ function App() {
           "Antigravity",
           "Local",
         ];
-        const restored: Tab[] = saved.tabs
-          .filter((t) => kinds.includes(t.kind))
-          .map((t) => ({
-            id: nextTab.current++,
-            kind: t.kind,
-            projectPath: f.path,
-            // Terminal CLIs are not respawned until asked to.
-            terminal: t.terminal || undefined,
-            started: false,
-            resume: t.terminal ? undefined : t.conversation,
-            conversation: t.terminal ? undefined : t.conversation,
-            title: t.title,
-          }));
+        const validTabs = saved.tabs.filter((t) => kinds.includes(t.kind));
+        const restored: Tab[] = validTabs.map((t) => ({
+          id: nextTab.current++,
+          kind: t.kind,
+          projectPath: f.path,
+          // Terminal CLIs are not respawned until asked to.
+          terminal: t.terminal || undefined,
+          started: false,
+          resume: t.terminal ? undefined : t.conversation,
+          conversation: t.terminal ? undefined : t.conversation,
+          title: t.title,
+        }));
         if (restored.length) {
           const restoredActive = (restored[saved.active] ?? restored[0]).id;
           tabsRef.current
             .filter((t) => opts.replace || t.projectPath === f.path)
             .forEach((t) => forgetTab(t.id));
+          // Show file badges even before background conversations are opened.
+          const badges: Record<number, string[]> = {};
+          validTabs.forEach((t, i) => {
+            if (Array.isArray(t.touched)) badges[restored[i].id] = t.touched;
+          });
+          setTouched((all) => ({ ...all, ...badges }));
           if (opts.replace) {
             setTabs(restored);
           } else {
@@ -2227,19 +2278,27 @@ function App() {
     setLayout((l) => ({ ...l, files: true }));
     setSearchFocus((n) => n + 1);
   };
-  const openQuick = async () => {
+  const openQuick = () => {
     if (!folder) {
       void openFolder();
       return;
     }
-    setAllFiles([]);
     setQuick(true);
-    try {
-      setAllFiles(await folderFiles(folder.path));
-    } catch (e) {
-      report(String(e));
-    }
   };
+  useEffect(() => {
+    if (!quick || !folder) {
+      setAllFiles([]);
+      return;
+    }
+    let alive = true;
+    folderFiles(folder.path).then(
+      (files) => alive && setAllFiles(files),
+      (e) => alive && report(String(e)),
+    );
+    return () => {
+      alive = false;
+    };
+  }, [quick, folder?.path]);
   const { onShortcut } = useStableCallbacks({
     onShortcut: (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
@@ -2378,7 +2437,7 @@ function App() {
       400,
     );
     return () => clearTimeout(timer);
-  }, [folder, tabs, active, viewers, activeView, buildSavedWorkspace]);
+  }, [folder, tabs, active, viewers, activeView, touched, buildSavedWorkspace]);
   // For the diff on screen; stable, so DiffView only renders when its data changes.
   const diffActions = useStableCallbacks({
     onStage: () => {

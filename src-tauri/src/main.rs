@@ -2358,6 +2358,10 @@ async fn chat_history(app: tauri::AppHandle) -> Reply<Vec<ConversationSummary>> 
 async fn chat_load(app: tauri::AppHandle, id: String) -> Reply<Conversation> {
     blocking(move || app.state::<ChatManager>().load(&id)).await
 }
+#[tauri::command]
+async fn chat_resume(app: tauri::AppHandle, id: String) -> Reply<Conversation> {
+    blocking(move || app.state::<ChatManager>().resume(&id)).await
+}
 /// Every window hears the new name, also when the chat is open in another one.
 #[tauri::command]
 async fn chat_rename(app: tauri::AppHandle, id: String, title: String) -> Reply<()> {
@@ -2508,6 +2512,7 @@ fn main() {
             chat_rewind,
             chat_history,
             chat_load,
+            chat_resume,
             chat_delete,
             chat_rename,
             workspace,

@@ -7,6 +7,12 @@ type Walk = {
 };
 const cache = new Map<string, Walk>();
 
+/** Closing a project releases its index, including any refresh in flight. */
+export function forgetFiles(folder?: string) {
+  if (folder === undefined) cache.clear();
+  else cache.delete(folder);
+}
+
 async function walk(projectPath: string): Promise<Entry[]> {
   const files: Entry[] = [];
   const queue = [""];

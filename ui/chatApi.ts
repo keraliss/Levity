@@ -330,6 +330,9 @@ export const chatUpdate = (id: string, config: ChatConfig) =>
 export const chatClose = (id: string) => call<null>("chat_close", { id });
 export const chatHistory = () => call<ConversationSummary[]>("chat_history");
 export const chatLoad = (id: string) => call<Conversation>("chat_load", { id });
+/** Opens a saved chat and returns it; the `id` of the result is the session id. */
+export const chatResume = (id: string) =>
+  call<Conversation>("chat_resume", { id });
 /** The name then stays: no model changes it any more. */
 export const chatRename = (id: string, title: string) =>
   call<null>("chat_rename", { id, title });
