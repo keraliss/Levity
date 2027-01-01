@@ -61,6 +61,12 @@ pub struct Status {
 }
 
 impl Voice {
+    #[cfg(all(target_os = "macos", feature = "memory-probe"))]
+    pub fn in_use(&self) -> bool {
+        self.recording.try_lock().map_or(true, |r| r.is_some())
+            || self.engine.context.try_lock().map_or(true, |c| c.is_some())
+    }
+
     pub fn new(data_dir: &Path) -> Self {
         let mut models = vec![data_dir.join(FILE)];
         if cfg!(target_os = "macos")

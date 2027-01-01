@@ -10,6 +10,8 @@ mod fs_safe;
 mod git_diff;
 mod git_merge;
 mod mcp;
+#[cfg(all(target_os = "macos", feature = "memory-probe"))]
+mod memory;
 mod naming;
 mod platform;
 mod providers;
@@ -2482,6 +2484,8 @@ fn main() {
                 Err(e) => eprintln!("levity: {e}"),
             }
             app.manage(chat);
+            #[cfg(all(target_os = "macos", feature = "memory-probe"))]
+            memory::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2584,6 +2588,10 @@ fn main() {
             _ => {}
         })
         .on_window_event(|window, event| {
+            #[cfg(all(target_os = "macos", feature = "memory-probe"))]
+            if matches!(event, tauri::WindowEvent::Focused(_)) {
+                memory::focus_changed();
+            }
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 let app = window.app_handle();
                 let label = window.label();

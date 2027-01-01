@@ -1316,6 +1316,20 @@ pub struct ChatManager {
 }
 
 impl ChatManager {
+    #[cfg(all(target_os = "macos", feature = "memory-probe"))]
+    pub fn memory_counts(&self) -> Option<(usize, usize)> {
+        let sessions = self.sessions.try_lock().ok()?;
+        let mut busy = 0;
+        for session in sessions.values() {
+            if session.turn.try_lock().ok()?.is_some()
+                || session.tasks.try_lock().ok()?.iter().any(TaskInfo::running)
+            {
+                busy += 1;
+            }
+        }
+        Some((sessions.len(), busy))
+    }
+
     pub fn new(app_data_dir: &Path) -> Self {
         if let Err(e) = crate::usage::maintain(&app_data_dir.join("conversations")) {
             eprintln!("levity: usage privacy settings: {e}");

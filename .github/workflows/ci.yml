@@ -45,7 +45,7 @@ jobs:
         run: cargo test --manifest-path Cargo.toml
 
       - name: Run desktop Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --manifest-path src-tauri/Cargo.toml --features memory-probe
 
       - name: Install Playwright Chromium
         run: npx playwright install chromium
