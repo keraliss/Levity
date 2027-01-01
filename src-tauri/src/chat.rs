@@ -3955,6 +3955,7 @@ async fn agy_turn(
         conversation: conversation.as_deref(),
         model: &config.model,
         auto_approve,
+        sandbox: false,
         mode: match config.permission_mode.trim() {
             "plan" => "plan",
             "acceptEdits" | "accept-edits" => "accept-edits",
