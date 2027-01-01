@@ -5,6 +5,7 @@ pub const SCRUBBED_VARIABLES: &[&str] = &[
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "OPENAI_API_KEY",
+    "CODEX_API_KEY",
 ];
 
 pub fn scrub(command: &mut Command) {
