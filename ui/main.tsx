@@ -632,6 +632,14 @@ function App() {
     >(),
   );
   const [layout, setLayout] = useState(savedLayout);
+  const terminalPanel = useRef<HTMLElement>(null);
+  const terminalShown = useRef(layout.terminal);
+  useLayoutEffect(() => {
+    // Explicitly revealing the panel requests focus, even while xterm is loading.
+    if (layout.terminal && !terminalShown.current)
+      terminalPanel.current?.focus();
+    terminalShown.current = layout.terminal;
+  }, [layout.terminal]);
   const [tabs, setTabs] = useState<Tab[]>([{ id: 1, kind: "Claude" }]);
   const [active, setActive] = useState(1);
   const nextTab = useRef(2);
@@ -4124,6 +4132,8 @@ function App() {
               />
               <section
                 className="terminal-panel"
+                ref={terminalPanel}
+                tabIndex={-1}
                 style={{ height: layout.terminalHeight }}
               >
                 <div className="terminal-tabs">
