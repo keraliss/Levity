@@ -14,6 +14,8 @@ export type Provider = {
 export type Approval = "auto" | "ask-writes" | "ask-all";
 export type Settings = {
   teamEnabled?: boolean;
+  codexApiKey?: string;
+  codexKeyRef?: string;
   saveTokens?: boolean;
   teamTargets?: Record<string, string | null>;
   providers: Provider[];

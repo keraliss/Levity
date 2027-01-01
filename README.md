@@ -17,9 +17,9 @@ I built it because my 16 GB MacBook was swapping. One evening the numbers were: 
 
 ## What it does
 
-- **Multiple agents, one folder.** Independent Claude Code, Codex and Antigravity (Gemini) sessions sharing one real local folder, each running its official CLI on your own subscription. No API keys, no proxying your login through someone else's server.
+- **Multiple agents, one folder.** Independent Claude Code, Codex and Antigravity (Gemini) sessions sharing one real local folder, each running its official CLI on your own subscription. Claude can also delegate to a separate, optional Codex API helper.
 - **Agents that work together.** Hand an answer to another agent with one click, write `@codex` to send a message straight to it, or let one agent ask another by itself.
-- **Your keys stay out.** Agent environments have API-key variables scrubbed, so a session can't quietly bill an API key instead of your subscription.
+- **Your keys stay out.** Levity strips inherited API keys. Only the Codex API helper gets the OpenAI key you save for it.
 - **Real terminals.** Multiple PTY terminal tabs that survive tab switches; hiding one doesn't kill its process.
 - **A local agent too.** Levity's own agent runs on GGUF models through llama.cpp, on Ollama, or on any OpenAI-compatible server. [More below](#local-agent-and-chat).
 - **Speak instead of typing.** Click the microphone in the message box, then speak. Text appears at the cursor as you talk. You can correct it while recording. Click the microphone again to finish, then review and send. It runs on your computer with a 190 MB Whisper model that is downloaded only when you ask for it.
@@ -113,6 +113,12 @@ Projects open with the tabs and conversations you left. You get a notification w
 - Usage history is local and on by default. It records project paths, session identifiers, agents, models, timing, billing type, token counts and available cost estimates. It excludes messages and keys. Provider quota checks can contact the provider through its CLI. Levity checks counters in the matching local Codex session log to separate each request from the thread total. Opening Usage corrects verifiable older counts. Requests without verifiable counts still contribute time and activity. If Codex cannot return limits, Levity looks for quota information in recent local Codex logs.
 - **Usage → Privacy & data** lets you stop recording, delete all usage records, view the file location or choose 7, 30 or 90 days instead of keeping history indefinitely. Expiry runs on launch and when history is accessed. Chats and exports are separate. Short retention can reduce monthly budget totals.
 - Usage preferences, alert state and manual labels are stored locally in the app. Private CSV uses numbered project and session aliases. Full CSV includes project paths and session IDs. Both contain usage metadata, so check the destination before saving.
+
+## Using two Codex helpers with Claude
+
+Keep Codex signed in to your subscription. In **Models & agents → Team Mode**, enter your OpenAI key under **Codex API key** and save. Levity stores it in Keychain or Secret Service. In a Claude chat, open **Team** and enable **Codex · API** alongside **Codex**. The API helper is disabled by default in every project. Enable it only for trusted projects, since it runs with your key and can incur API charges.
+
+Tell Claude how to divide the work, for example “Use codex for implementation and codex-api for the final review.” Claude decides which tasks match your instructions. Turn off the API helper to prevent API calls on future turns. Standalone Codex tabs keep their existing CLI login.
 
 ## Local agent and chat
 

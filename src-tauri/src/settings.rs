@@ -64,6 +64,10 @@ pub enum Approval {
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub team_enabled: bool,
+    #[serde(skip_serializing)]
+    pub codex_api_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub codex_key_ref: Option<String>,
     /// Summarize long conversations of the CLI agents earlier than they do themselves.
     pub save_tokens: bool,
     /// Missing key allows all projects, null disables, an absolute path reserves one root.
@@ -155,6 +159,8 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             team_enabled: true,
+            codex_api_key: None,
+            codex_key_ref: None,
             save_tokens: true,
             team_targets: Default::default(),
             providers: default_providers(),

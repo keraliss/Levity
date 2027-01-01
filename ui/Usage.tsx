@@ -417,13 +417,19 @@ function RequestDetails({ rows }: { rows: Turn[] }) {
           {t.team && (
             <span>
               Available helpers ·{" "}
-              {t.team.eligible.map((id) => agents[id]).join(", ") || "None"} ·{" "}
-              {t.team.calls.length} calls
+              {t.team.eligible
+                .map((id) => (id === "codex-api" ? "Codex · API" : agents[id]))
+                .join(", ") || "None"}{" "}
+              · {t.team.calls.length} calls
             </span>
           )}
           {t.team?.calls.map((c) => (
             <span key={c.helper}>
-              {c.helper === "agy" ? "Antigravity" : agents[c.helper]}
+              {c.helper === "codex-api"
+                ? "Codex · API"
+                : c.helper === "agy"
+                  ? "Antigravity"
+                  : agents[c.helper]}
               {c.model && " · Requested " + c.model} ·{" "}
               {c.success == null
                 ? "Unfinished"

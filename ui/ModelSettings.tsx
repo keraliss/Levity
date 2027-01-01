@@ -482,6 +482,7 @@ export function ModelSettings({
       <div className="form-grid">
         {Object.entries({
           claude: "Claude Code",
+          "codex-api": "Codex · API",
           codex: "Codex",
           agy: "Antigravity",
         }).map(([id, name]) => {
@@ -513,6 +514,39 @@ export function ModelSettings({
           );
         })}
       </div>
+      <div className="form-grid">
+        <label htmlFor="codex-key">Codex API key</label>
+        <input
+          id="codex-key"
+          type="password"
+          autoComplete="off"
+          value={draft.codexApiKey ?? ""}
+          placeholder={
+            draft.codexApiKey === ""
+              ? "Removed on save"
+              : draft.codexKeyRef
+                ? "Saved · enter to replace"
+                : "OpenAI API key"
+          }
+          onChange={(e) =>
+            set({ codexApiKey: e.target.value.trim() || undefined })
+          }
+        />
+      </div>
+      {draft.codexKeyRef && (
+        <button
+          type="button"
+          onClick={() =>
+            set({ codexApiKey: draft.codexApiKey === "" ? undefined : "" })
+          }
+        >
+          {draft.codexApiKey === "" ? "Undo removal" : "Remove Codex API key"}
+        </button>
+      )}
+      <p className="form-hint">
+        Saved in the system credential store. Enable Codex · API in Claude’s
+        Team menu for each trusted project. API calls are billed separately.
+      </p>
       {bridge && (
         <>
           <div className="form-section">AGENT-TO-AGENT MCP BRIDGE</div>

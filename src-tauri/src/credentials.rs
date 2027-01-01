@@ -164,9 +164,31 @@ pub fn migrate(path: &Path, bytes: &[u8]) -> Result<Option<Vec<u8>>, String> {
     result
 }
 
+fn codex_provider(settings: &Settings) -> Provider {
+    Provider {
+        id: "codex-api".into(),
+        base_url: "https://api.openai.com/v1".into(),
+        key_ref: settings.codex_key_ref.clone(),
+        ..Default::default()
+    }
+}
+
+pub async fn codex_key(settings: &Settings) -> Result<String, String> {
+    lookup(&codex_provider(settings))
+        .await?
+        .ok_or_else(|| "Set the Codex API key in Models & agents.".into())
+}
+
 pub fn save(path: &Path, old: &Settings, next: &mut Settings) -> Result<(), String> {
     let mut created = vec![];
     let result = (|| {
+        next.codex_key_ref = old.codex_key_ref.clone();
+        if let Some(key) = next.codex_api_key.take() {
+            let mut provider = codex_provider(old);
+            provider.api_key = Some(key);
+            replace(&mut provider, &mut created)?;
+            next.codex_key_ref = provider.key_ref;
+        }
         for p in &mut next.providers {
             let prev = old.provider(&p.id);
             if p.api_key.is_none() {
@@ -191,6 +213,12 @@ pub fn save(path: &Path, old: &Settings, next: &mut Settings) -> Result<(), Stri
     if let Err(e) = result {
         rollback(created);
         return Err(e);
+    }
+    if let Some(id) = &old.codex_key_ref
+        && old.codex_key_ref != next.codex_key_ref
+        && let Err(e) = store::delete(&account(&codex_provider(old), id))
+    {
+        eprintln!("levity: {e}");
     }
     for p in &old.providers {
         if let Some(id) = &p.key_ref
@@ -238,6 +266,30 @@ mod store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn codex_key_is_private_and_removable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let old = Settings::default();
+        let mut next = old.clone();
+        next.codex_api_key = Some("test-secret".into());
+        save(&path, &old, &mut next).unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("test-secret")
+        );
+        assert_eq!(
+            codex_key(&Settings::load(&path)).await.unwrap(),
+            "test-secret"
+        );
+        let mut cleared = next.clone();
+        cleared.codex_api_key = Some(String::new());
+        save(&path, &next, &mut cleared).unwrap();
+        assert!(codex_key(&next).await.is_err());
+        assert!(codex_key(&cleared).await.is_err());
+    }
+
     #[tokio::test]
     async fn failed_migration_and_save_preserve_original() {
         let dir = tempfile::tempdir().unwrap();
