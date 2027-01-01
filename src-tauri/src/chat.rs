@@ -380,6 +380,17 @@ impl From<&StoredConversation> for Conversation {
     }
 }
 
+impl From<StoredConversation> for Conversation {
+    fn from(c: StoredConversation) -> Self {
+        Conversation {
+            id: c.id,
+            title: c.title,
+            config: c.config,
+            items: c.items,
+        }
+    }
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -395,8 +406,26 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
     write_file(path, bytes, false)
 }
 
+/// Saves a conversation without first building the whole JSON text in memory.
+fn write_json(path: &Path, data: &StoredConversation) -> Result<(), String> {
+    write_with(path, true, |file| {
+        let mut out = std::io::BufWriter::new(file);
+        serde_json::to_writer_pretty(&mut out, data)?;
+        std::io::Write::flush(&mut out)
+    })
+}
+
 fn write_file(path: &Path, bytes: &[u8], preserve: bool) -> Result<(), String> {
-    use std::io::Write as _;
+    write_with(path, preserve, |file| {
+        std::io::Write::write_all(file, bytes)
+    })
+}
+
+fn write_with(
+    path: &Path,
+    preserve: bool,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> Result<(), String> {
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
     let parent = path
@@ -415,8 +444,7 @@ fn write_file(path: &Path, bytes: &[u8], preserve: bool) -> Result<(), String> {
         .mode(0o600)
         .open(&tmp)
         .map_err(|e| e.to_string())?;
-    let write_res = file.write_all(bytes).and_then(|_| file.flush());
-    if let Err(e) = write_res {
+    if let Err(e) = write(&mut file) {
         drop(file);
         let _ = std::fs::remove_file(&tmp);
         return Err(e.to_string());
@@ -1288,6 +1316,20 @@ pub struct ChatManager {
 }
 
 impl ChatManager {
+    #[cfg(all(target_os = "macos", feature = "memory-probe"))]
+    pub fn memory_counts(&self) -> Option<(usize, usize)> {
+        let sessions = self.sessions.try_lock().ok()?;
+        let mut busy = 0;
+        for session in sessions.values() {
+            if session.turn.try_lock().ok()?.is_some()
+                || session.tasks.try_lock().ok()?.iter().any(TaskInfo::running)
+            {
+                busy += 1;
+            }
+        }
+        Some((sessions.len(), busy))
+    }
+
     pub fn new(app_data_dir: &Path) -> Self {
         if let Err(e) = crate::usage::maintain(&app_data_dir.join("conversations")) {
             eprintln!("levity: usage privacy settings: {e}");
@@ -1484,15 +1526,37 @@ impl ChatManager {
     fn read_stored(&self, id: &str) -> Result<StoredConversation, String> {
         self.read_file(id).map(|mut stored| {
             close_unfinished(&mut stored.items);
+            // The on-disk format contains both transcript and provider history.
+            // Share matching image bytes even if compaction removed older turns.
+            let mut attachments = HashSet::new();
+            for item in &stored.items {
+                if let ChatItem::User { images, .. } = item {
+                    attachments.extend(images.iter().map(|image| image.data.clone()));
+                }
+            }
+            for message in &mut stored.messages {
+                if let Message::User { images, .. } = message {
+                    for image in images {
+                        if let Some(data) = attachments.get(&image.data) {
+                            image.data = data.clone();
+                        }
+                    }
+                }
+            }
             stored
         })
     }
 
     fn read_file(&self, id: &str) -> Result<StoredConversation, String> {
         valid_id(id)?;
-        let bytes =
-            std::fs::read(self.path(id)).map_err(|_| format!("Conversation {id} not found"))?;
-        serde_json::from_slice(&bytes).map_err(|e| format!("Conversation {id} is corrupt: {e}"))
+        let file = std::fs::File::open(self.path(id))
+            .map_err(|_| format!("Conversation {id} not found"))?;
+        let chat: StoredConversation = serde_json::from_reader(std::io::BufReader::new(file))
+            .map_err(|e| format!("Conversation {id} is corrupt: {e}"))?;
+        if chat.id != id {
+            return Err(format!("Conversation {id} has a mismatched id"));
+        }
+        Ok(chat)
     }
 
     /// Opens a session. With `resume`, the saved conversation is loaded and `config` replaces
@@ -1529,27 +1593,48 @@ impl ChatManager {
             }
         };
         let id = stored.id.clone();
-        lock(&self.sessions).insert(
-            id.clone(),
-            Arc::new(Session {
-                id: id.clone(),
-                data: Mutex::new(stored),
-                turn: Mutex::new(None),
-                approvals: Mutex::new(HashMap::new()),
-                claude: tokio::sync::Mutex::new(None),
-                config_changed: tokio::sync::Notify::new(),
-                network_warned: AtomicBool::new(false),
-                idle: Mutex::new(CancellationToken::new()),
-                commands: Mutex::new(None),
-                context: AtomicU64::new(0),
-                tasks: Mutex::new(Vec::new()),
-                crew: Mutex::new(None),
-                cli_pid: Arc::new(AtomicU32::new(0)),
-                closed: AtomicBool::new(false),
-                deleted: AtomicBool::new(false),
-            }),
-        );
+        lock(&self.sessions).insert(id.clone(), Self::new_session(stored));
         Ok(id)
+    }
+
+    /// Opens a saved conversation with its own config and returns it, reading the file once.
+    /// A chat that is already open, busy or not, is returned as it is.
+    pub fn resume(&self, id: &str) -> Result<Conversation, String> {
+        if let Ok(live) = self.session(id) {
+            return Ok(Conversation::from(&*lock(&live.data)));
+        }
+        let stored = self.read_stored(id)?;
+        let mut sessions = lock(&self.sessions);
+        // Deleted while it was being read: do not bring it back.
+        if !self.path(id).exists() {
+            return Err(format!("Conversation {id} not found"));
+        }
+        let session = sessions
+            .entry(stored.id.clone())
+            .or_insert_with(|| Self::new_session(stored))
+            .clone();
+        drop(sessions);
+        Ok(Conversation::from(&*lock(&session.data)))
+    }
+
+    fn new_session(stored: StoredConversation) -> Arc<Session> {
+        Arc::new(Session {
+            id: stored.id.clone(),
+            data: Mutex::new(stored),
+            turn: Mutex::new(None),
+            approvals: Mutex::new(HashMap::new()),
+            claude: tokio::sync::Mutex::new(None),
+            config_changed: tokio::sync::Notify::new(),
+            network_warned: AtomicBool::new(false),
+            idle: Mutex::new(CancellationToken::new()),
+            commands: Mutex::new(None),
+            context: AtomicU64::new(0),
+            tasks: Mutex::new(Vec::new()),
+            crew: Mutex::new(None),
+            cli_pid: Arc::new(AtomicU32::new(0)),
+            closed: AtomicBool::new(false),
+            deleted: AtomicBool::new(false),
+        })
     }
 
     pub fn send(
@@ -1742,8 +1827,7 @@ impl ChatManager {
         }
         rewind_conversation(&mut stored, index)?;
         stored.updated_at = now_ms();
-        let json = serde_json::to_vec_pretty(&stored).map_err(|e| e.to_string())?;
-        write_atomic(&self.path(id), &json)?;
+        write_json(&self.path(id), &stored)?;
         if let Some(session) = live {
             *lock(&session.data) = stored;
         }
@@ -1872,8 +1956,8 @@ impl ChatManager {
             .filter(|e| e.path().extension().is_some_and(|x| x == "json"))
             .filter_map(|e| {
                 // Only the header: transcripts can hold megabytes of images and tool output.
-                let c: StoredHeader =
-                    serde_json::from_slice(&std::fs::read(e.path()).ok()?).ok()?;
+                let file = std::io::BufReader::new(std::fs::File::open(e.path()).ok()?);
+                let c: StoredHeader = serde_json::from_reader(file).ok()?;
                 let model = match (c.config.agent, c.config.model.is_empty()) {
                     (Agent::Claude, true) => "claude".to_owned(),
                     (Agent::Codex, true) => "codex".to_owned(),
@@ -1897,7 +1981,7 @@ impl ChatManager {
         if let Ok(live) = self.session(id) {
             return Ok(Conversation::from(&*lock(&live.data)));
         }
-        Ok(Conversation::from(&self.read_stored(id)?))
+        self.read_stored(id).map(Conversation::from)
     }
 
     /// Gives a chat the user's own name, which then stays. Returns it as it was saved.
@@ -1954,8 +2038,7 @@ fn persist(data: &StoredConversation, path: &Path) -> Result<(), String> {
     if data.items.is_empty() {
         return Ok(());
     }
-    let json = serde_json::to_vec_pretty(data).map_err(|e| e.to_string())?;
-    write_atomic(path, &json)
+    write_json(path, data)
 }
 
 fn save(turn: &Turn, path: &Path) {
@@ -5144,7 +5227,7 @@ out({"type":"turn.completed","usage":{"input_tokens":7,"cached_input_tokens":0,"
             "",
             vec![Image {
                 mime: "image/png".into(),
-                data: png_b64(),
+                data: png_b64().into(),
                 name: Some("red.png".into()),
             }],
         );
@@ -5759,7 +5842,7 @@ else:
                 String::new(),
                 vec![Image {
                     mime: "image/png".into(),
-                    data: png_b64(),
+                    data: png_b64().into(),
                     name: None,
                 }],
                 folder.clone(),
@@ -5844,7 +5927,7 @@ else:
                 "what is it".into(),
                 vec![Image {
                     mime: "image/png".into(),
-                    data: png_b64(),
+                    data: png_b64().into(),
                     name: None,
                 }],
                 None,
@@ -5928,7 +6011,9 @@ else:
         use base64::Engine;
         let image = Image {
             mime: "image/png".into(),
-            data: base64::engine::general_purpose::STANDARD.encode(red_png(32, 32)),
+            data: base64::engine::general_purpose::STANDARD
+                .encode(red_png(32, 32))
+                .into(),
             name: Some("red.png".into()),
         };
         let started = Instant::now();
@@ -6821,6 +6906,57 @@ else:
         chat.manager.delete(&chat.id).unwrap();
         chat.turn().await;
         assert!(chat.manager.read_stored(&chat.id).is_err());
+    }
+
+    #[test]
+    fn resume_opens_a_saved_chat_once_and_keeps_its_config() {
+        let data = tempfile::tempdir().unwrap();
+        let manager = ChatManager::new(data.path());
+        let config = ChatConfig {
+            model: "m".into(),
+            ..ChatConfig::default()
+        };
+        let id = manager.start(config.clone(), None).unwrap();
+        let session = manager.session(&id).unwrap();
+        {
+            let mut chat = lock(&session.data);
+            chat.items.push(ChatItem::User {
+                text: "hi".into(),
+                images: vec![Image {
+                    mime: "image/png".into(),
+                    data: png_b64().into(),
+                    name: None,
+                }],
+            });
+            chat.messages = messages_from_items(&chat.items);
+        }
+        manager.close(&id).unwrap();
+        assert!(manager.session(&id).is_err());
+
+        let resumed = manager.resume(&id).unwrap();
+        assert_eq!((&resumed.id, &resumed.config), (&id, &config));
+        let [ChatItem::User { images, .. }] = resumed.items.as_slice() else {
+            panic!()
+        };
+        {
+            let live = manager.session(&id).unwrap();
+            let chat = lock(&live.data);
+            let Message::User { images: sent, .. } = &chat.messages[0] else {
+                panic!()
+            };
+            assert!(Arc::ptr_eq(&images[0].data, &sent[0].data));
+        }
+        assert_eq!(manager.history().len(), 1);
+
+        // Open already: the same session answers, even while it is busy.
+        let session = manager.session(&id).unwrap();
+        *lock(&session.turn) = Some(CancellationToken::new());
+        lock(&session.data).title = "live".into();
+        assert_eq!(manager.resume(&id).unwrap().title, "live");
+        assert!(Arc::ptr_eq(&session, &manager.session(&id).unwrap()));
+
+        manager.delete(&id).unwrap();
+        assert!(manager.resume(&id).is_err());
     }
 
     fn ndjson(content: &str, prompt: u64) -> String {

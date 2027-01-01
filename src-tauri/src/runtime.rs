@@ -274,7 +274,7 @@ impl<F: Fn(&RuntimeStatus) + Send + Sync + 'static> StatusSink for F {
 /// Physical footprint of a process (`ri_phys_footprint`, what Activity Monitor shows). RSS misses
 /// Metal/mmapped weight memory on macOS.
 #[cfg(target_os = "macos")]
-pub fn memory_bytes(pid: u32) -> Option<u64> {
+pub fn physical_footprint(pid: u32) -> Option<u64> {
     let mut info = std::mem::MaybeUninit::<libc::rusage_info_v2>::zeroed();
     // SAFETY: the buffer is a properly sized rusage_info_v2 for flavor RUSAGE_INFO_V2.
     let rc = unsafe {
@@ -284,11 +284,15 @@ pub fn memory_bytes(pid: u32) -> Option<u64> {
             info.as_mut_ptr() as *mut libc::rusage_info_t,
         )
     };
-    if rc != 0 {
+    // SAFETY: proc_pid_rusage filled the struct on success.
+    (rc == 0).then(|| unsafe { info.assume_init() }.ri_phys_footprint)
+}
+
+#[cfg(target_os = "macos")]
+pub fn memory_bytes(pid: u32) -> Option<u64> {
+    let Some(footprint) = physical_footprint(pid) else {
         return rss_bytes(pid);
-    }
-    // SAFETY: proc_pid_rusage filled the struct.
-    let footprint = unsafe { info.assume_init() }.ri_phys_footprint;
+    };
     // Footprint excludes the mmapped weight file, RSS includes it; report what is really resident.
     Some(footprint.max(rss_bytes(pid).unwrap_or(0)))
 }
