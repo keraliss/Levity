@@ -259,7 +259,8 @@ its `args` include `subagent_type`/`description`/`prompt` as sent.
 ### Workspace state and recents
 - `workspace_state_get { path }` → `unknown | null`; `workspace_state_set { path, state: unknown }`.
   Stored at `<app_data>/workspaces/<sha256(path) first 16 hex>.json`. Opaque to the backend (the UI
-  stores open tabs + their conversation ids, active tab, open viewers).
+  stores open tabs + their conversation ids and unsent messages, active tab, open viewers with unsaved
+  edits, the number of shells, open folders of the file tree).
 - `recent_folders` → `{ name: string; path: string; openedAt: number }[]` (max 12, newest first),
   updated by `open_path` and on startup with an initial folder.
 
@@ -340,7 +341,7 @@ Each window has its own workspace (VS Code style). Backend state is keyed by win
 its own terminals per window. Commands that use the root (`workspace`, `open_path`, `pick_folder`,
 `list_files`, `read_file`, `open_in_editor`, `git_*`, `terminal_open`, `chat_send`, `chat_compact`)
 act on the calling window. `fs-changed`, `pty-data` and `pty-exit` are delivered only to the owning
-window. Window titles are `Levity — <folder>`. A startup folder argument applies to `main`.
+window. Window titles are `Levity — <folder>`.
 
 Commands:
 
@@ -352,6 +353,16 @@ Commands:
 - `window_focus { label }`.
 - `scratch_folder` → creates if missing and returns `~/Levity Scratch`, a plain folder (no `git
   init`) for research and documents that are not tied to a project.
+
+- `window_session` → `{ projects: { name, path }[], active, missing: string[], ui }`: what this window
+  has open; after a start, what was restored. `missing` are saved folders that could not be opened.
+- `window_session_set { projects: string[], ui }`: the project tabs in order, and an opaque value (the
+  UI keeps the commit message and focus mode there).
+- `window_close_cancelled`: the user kept the window, which ends a running quit.
+
+The open windows are kept in `<app_data>/session.json` with their projects, position and size, and
+are created again at the next start. Closing a window removes it, except for the last one and while
+quitting. A startup folder argument opens in addition to them.
 
 When a window is destroyed its terminals are killed and its root and watcher dropped. Chat sessions
 are app-wide; the UI closes its own on window close (after confirming if an agent turn is running,

@@ -12,6 +12,7 @@
   "app": {
     "windows": [
       {
+        "create": false,
         "title": "Levity",
         "width": 1440,
         "height": 940,
