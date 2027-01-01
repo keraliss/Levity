@@ -706,6 +706,8 @@ export const ChatPanel = memo(function ChatPanel({
   visible,
   folder,
   resume,
+  draft,
+  onDraft,
   onState,
   onTitle,
   onError,
@@ -739,6 +741,9 @@ export const ChatPanel = memo(function ChatPanel({
   visible: boolean;
   folder: Folder | null;
   resume?: string;
+  /** The unsent message to start with. */
+  draft?: string;
+  onDraft?: (text: string) => void;
   onState: (state: ChatState, note?: SessionNote) => void;
   onTitle?: (title: string) => void;
   onError: (error: string) => void;
@@ -758,7 +763,8 @@ export const ChatPanel = memo(function ChatPanel({
   });
   const runtime = useRuntime();
   const [modelsLoading, setModelsLoading] = useState(false);
-  const [input, setInput] = useState("");
+  const [input, setInput] = useState(draft ?? "");
+  useEffect(() => onDraft?.(input), [input, onDraft]);
   const [images, setImages] = useState<ImageAttachment[]>([]);
   const [dragging, setDragging] = useState(false);
   const [lightbox, setLightbox] = useState<ImageAttachment | null>(null);

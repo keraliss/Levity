@@ -1,4 +1,5 @@
 import { useZoom } from "./useZoom";
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import {
   useCallback,
@@ -83,6 +84,9 @@ import {
   useRuntime,
   workspaceStateGet,
   workspaceStateSet,
+  windowCloseCancelled,
+  windowSession,
+  windowSessionSet,
   type ChatState,
   type ConversationSummary,
   type DiffHunk,
@@ -134,6 +138,8 @@ type Tab = {
   job?: string;
   /** Saved conversation shown in this chat tab, for workspace restore. */
   conversation?: string;
+  /** The unsent message it was restored with. */
+  draft?: string;
 };
 /** What workspace_state_set stores per folder (opaque to the backend). */
 type SavedWorkspace = {
@@ -143,10 +149,30 @@ type SavedWorkspace = {
     terminal?: boolean;
     conversation?: string;
     title?: string;
+    renamed?: boolean;
+    draft?: string;
   }[];
   active: number;
-  viewers: { path: string; diff: boolean; staged?: boolean }[];
+  viewers: {
+    path: string;
+    diff: boolean;
+    staged?: boolean;
+    /** Unsaved edits, and the version of the file they were made to. */
+    draft?: string;
+    baseSha256?: string;
+  }[];
   activeViewer: number;
+  /** How many shells were open. They start anew. */
+  terminals?: number;
+  activeTerminal?: number;
+  expanded?: string[];
+};
+/** What window_session_set stores per window (opaque to the backend). */
+type WindowUi = { commit?: string; focus?: boolean };
+type Selection = {
+  active: number;
+  activeView: string | null;
+  activeTerminal: number;
 };
 /** Directories whose listing changed on disk (from fs-changed). */
 type FsChange = { n: number; dirs: string[] };
@@ -230,6 +256,7 @@ function runningWork(
 type ChatCallbacks = Pick<
   ComponentProps<typeof ChatPanel>,
   | "onConversation"
+  | "onDraft"
   | "onWrites"
   | "onTouched"
   | "onTeam"
@@ -336,6 +363,8 @@ function FileTree({
   projectPath,
   refresh,
   fsChange,
+  expanded,
+  onToggle,
   touchedBy,
   onOpen,
   onMention,
@@ -345,13 +374,15 @@ function FileTree({
   projectPath?: string;
   refresh: number;
   fsChange: FsChange;
+  /** Open folders at every level. */
+  expanded: string[];
+  onToggle: (path: string) => void;
   touchedBy?: (path: string) => Tab[];
   onOpen: (path: string) => void;
   onMention: (path: string) => void;
   onError: (e: string) => void;
 }) {
   const [entries, setEntries] = useState<Entry[]>([]);
-  const [expanded, setExpanded] = useState<string[]>([]);
   const [version, setVersion] = useState(0);
   useEffect(() => {
     if (fsChange.dirs.includes(path)) setVersion((v) => v + 1);
@@ -380,13 +411,7 @@ function FileTree({
             <button
               className="tree-row"
               onClick={() =>
-                entry.directory
-                  ? setExpanded((prev) =>
-                      prev.includes(entry.path)
-                        ? prev.filter((p) => p !== entry.path)
-                        : [...prev, entry.path],
-                    )
-                  : onOpen(entry.path)
+                entry.directory ? onToggle(entry.path) : onOpen(entry.path)
               }
             >
               {entry.directory ? (
@@ -436,6 +461,8 @@ function FileTree({
                 projectPath={projectPath}
                 refresh={refresh}
                 fsChange={fsChange}
+                expanded={expanded}
+                onToggle={onToggle}
                 touchedBy={touchedBy}
                 onOpen={onOpen}
                 onMention={onMention}
@@ -493,6 +520,7 @@ function CommitForm({
   amend,
   busy,
   onAmend,
+  onDraft,
   onCommit,
 }: {
   /** Keeps the message while the panel is hidden or moved. */
@@ -502,6 +530,7 @@ function CommitForm({
   amend: boolean;
   busy: boolean;
   onAmend: (checked: boolean) => void;
+  onDraft: () => void;
   onCommit: () => Promise<boolean>;
 }) {
   const [message, setMessage] = useState(draft.current);
@@ -521,6 +550,7 @@ function CommitForm({
         onChange={(e) => {
           draft.current = e.target.value;
           setMessage(e.target.value);
+          onDraft();
         }}
         onKeyDown={(e) => {
           if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -586,12 +616,24 @@ function App() {
   const [terminalProjects, setTerminalProjects] = useState<
     Record<number, string>
   >({});
-  const projectSelection = useRef(
-    new Map<
-      string,
-      { active: number; activeView: string | null; activeTerminal: number }
-    >(),
+  const projectSelection = useRef(new Map<string, Selection>());
+  /** Open folders in the file tree, per project. */
+  const [expandedDirs, setExpandedDirs] = useState<Record<string, string[]>>(
+    {},
   );
+  const toggleDir = (dir: string) => {
+    if (!folder) return;
+    const p = folder.path;
+    setExpandedDirs((all) => {
+      const open = all[p] ?? [];
+      return {
+        ...all,
+        [p]: open.includes(dir)
+          ? open.filter((d) => d !== dir)
+          : [...open, dir],
+      };
+    });
+  };
   const [layout, setLayout] = useState(savedLayout);
   const [tabs, setTabs] = useState<Tab[]>([{ id: 1, kind: "Claude" }]);
   const [active, setActive] = useState(1);
@@ -795,6 +837,15 @@ function App() {
   tabsRef.current = tabs;
   const viewersRef = useRef(viewers);
   viewersRef.current = viewers;
+  const shells = { terminals, terminalProjects, activeTerminal };
+  const shellsRef = useRef(shells);
+  shellsRef.current = shells;
+  const expandedRef = useRef(expandedDirs);
+  expandedRef.current = expandedDirs;
+  const focusModeRef = useRef(focusMode);
+  focusModeRef.current = focusMode;
+  /** Unsent messages per chat tab. A ref, so that typing renders only the chat. */
+  const chatDrafts = useRef(new Map<number, string>());
   /** Latest async request generation per viewer key (to reject superseded reads). */
   const viewerReqGen = useRef(new Map<string, number>());
   const jumpSeq = useRef(1);
@@ -807,10 +858,15 @@ function App() {
   const [touched, setTouched] = useState<Record<number, string[]>>({});
   /** Projects whose saved workspace has been restored; saving waits per project. */
   const restoredProjects = useRef(new Set<string>());
+  /** The same for the window: its projects, commit message and focus mode. */
+  const windowRestored = useRef(false);
+  /** What was last written, per project and for the window (""). */
+  const lastSaved = useRef(new Map<string, string>());
   const buildSavedWorkspace = useCallback(
     (
       projectPath: string,
       sel?: { active: number; activeView: string | null },
+      keepEdits = true,
     ): SavedWorkspace => {
       const pTabs = tabsRef.current.filter(
         (t) => !t.projectPath || t.projectPath === projectPath,
@@ -829,6 +885,10 @@ function App() {
           : folderRef.current?.path === projectPath
             ? activeViewRef.current
             : (projectSelection.current.get(projectPath)?.activeView ?? null);
+      const shells = shellsRef.current;
+      const pTerminals = shells.terminals.filter(
+        (id) => shells.terminalProjects[id] === projectPath,
+      );
       return {
         version: 1,
         tabs: pTabs.map((t) => ({
@@ -838,6 +898,10 @@ function App() {
             ? { conversation: t.conversation }
             : {}),
           ...(t.title ? { title: t.title } : {}),
+          ...(t.renamed ? { renamed: true } : {}),
+          ...(chatDrafts.current.get(t.id)
+            ? { draft: chatDrafts.current.get(t.id) }
+            : {}),
         })),
         active: Math.max(
           0,
@@ -847,23 +911,84 @@ function App() {
           path: v.path,
           diff: v.diff,
           ...(v.diff ? { staged: Boolean(v.staged) } : {}),
+          ...(keepEdits && v.dirty && v.draft !== undefined
+            ? { draft: v.draft, baseSha256: v.baseSha256 }
+            : {}),
         })),
         activeViewer: pViewers.findIndex((v) => v.key === effView),
+        terminals: pTerminals.length,
+        activeTerminal: pTerminals.indexOf(
+          folderRef.current?.path === projectPath
+            ? shells.activeTerminal
+            : (projectSelection.current.get(projectPath)?.activeTerminal ?? 0),
+        ),
+        expanded: expandedRef.current[projectPath] ?? [],
       };
     },
     [],
   );
+  /** Runs `save` unless `value` is what was written last. */
+  const saveChanged = useCallback(
+    async (key: string, value: unknown, save: () => Promise<unknown>) => {
+      const json = JSON.stringify(value);
+      if (lastSaved.current.get(key) === json) return;
+      lastSaved.current.set(key, json);
+      await save().catch(() => lastSaved.current.delete(key));
+    },
+    [],
+  );
   const flushWorkspaceState = useCallback(
-    (
+    async (
       projectPath: string,
       sel?: { active: number; activeView: string | null },
+      keepEdits = true,
     ) => {
       if (!desktop || !restoredProjects.current.has(projectPath)) return;
-      const state = buildSavedWorkspace(projectPath, sel);
-      void workspaceStateSet(projectPath, state).catch(() => {});
+      const state = buildSavedWorkspace(projectPath, sel, keepEdits);
+      await saveChanged(projectPath, state, () =>
+        workspaceStateSet(projectPath, state),
+      );
     },
-    [buildSavedWorkspace],
+    [buildSavedWorkspace, saveChanged],
   );
+  const saveTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  /** Writes down everything a restart brings back. */
+  const saveAll = useCallback(async () => {
+    clearTimeout(saveTimer.current);
+    if (!desktop) return;
+    const open = projectsRef.current.map((p) => p.path);
+    const ui: WindowUi = {
+      commit: commitDraft.current,
+      focus: focusModeRef.current,
+    };
+    await Promise.all([
+      ...open.map((path) => flushWorkspaceState(path)),
+      windowRestored.current &&
+        saveChanged("", [open, folderRef.current?.path, ui], () =>
+          windowSessionSet(open, ui),
+        ),
+    ]);
+  }, [flushWorkspaceState, saveChanged]);
+  const saveSoon = useCallback(() => {
+    clearTimeout(saveTimer.current);
+    saveTimer.current = setTimeout(() => void saveAll(), 400);
+  }, [saveAll]);
+  // Background projects too: their agents go on, and get titles and conversations.
+  useEffect(saveSoon, [
+    saveSoon,
+    projects,
+    folder,
+    tabs,
+    active,
+    viewers,
+    activeView,
+    touched,
+    terminals,
+    activeTerminal,
+    expandedDirs,
+    focusMode,
+    commitForm,
+  ]);
   useEffect(() => {
     if (!projectTabs.some((t) => t.id === active))
       setActive(projectTabs[0]?.id ?? 0);
@@ -876,19 +1001,54 @@ function App() {
       .catch(() => {});
   useEffect(() => {
     if (!desktop) return;
-    void call<Folder | null>("workspace")
-      .then((f) => {
-        setFolder(f);
-        if (f) {
-          setProjects([f]);
-          setTabs((items) =>
-            items.map((t) =>
-              t.projectPath ? t : { ...t, projectPath: f.path },
-            ),
-          );
-          setTerminalProjects((m) => ({ ...m, 1: f.path }));
-          void restoreWorkspace(f, { replace: true });
+    void Promise.all([
+      call<Folder | null>("workspace"),
+      windowSession().catch(() => null),
+    ])
+      .then(([f, session]) => {
+        const ui = (session?.ui ?? {}) as WindowUi;
+        if (ui.commit) {
+          commitDraft.current = ui.commit;
+          setCommitForm((n) => n + 1);
         }
+        setFocusMode(Boolean(ui.focus));
+        windowRestored.current = true;
+        if (session?.missing.length)
+          report(
+            `Could not reopen ${session.missing.join(", ")}: the folder was moved or is not available.`,
+          );
+        if (!f) return;
+        const open = session?.projects.some((p) => p.path === f.path)
+          ? session.projects
+          : [f];
+        // Each project starts with one tab and one shell, like when it is opened.
+        const first = open.map((p) => ({
+          p,
+          tab: p.path === f.path ? 1 : nextTab.current++,
+          shell: p.path === f.path ? 1 : nextTerminal.current++,
+        }));
+        // Rendered at once: restoring looks at what is open.
+        flushSync(() => {
+          setFolder(f);
+          setProjects(open);
+          setTabs(
+            first.map(({ p, tab }) => ({
+              id: tab,
+              kind: "Claude",
+              projectPath: p.path,
+            })),
+          );
+          setTerminals(first.map(({ shell }) => shell));
+          setTerminalProjects(
+            Object.fromEntries(first.map(({ p, shell }) => [shell, p.path])),
+          );
+        });
+        for (const { p, tab, shell } of first)
+          void restoreWorkspace(p, {
+            replace: false,
+            placeholderTabId: tab,
+            shell,
+          });
       })
       .catch(report);
     loadRecents();
@@ -1181,22 +1341,30 @@ function App() {
             chatStatesRef.current,
             sessionStatesRef.current,
           );
-          const hasDirty = viewersRef.current.some((v) => v.dirty);
+          // Edits come back with the window; choices in a conflict do not.
+          const hasDirty = viewersRef.current.some(
+            (v) => v.dirty && v.conflict,
+          );
           if (
             (working || hasDirty) &&
             !(await confirmRef.current(
               "Close window?",
               working && hasDirty
-                ? `${working.reason}, and you have unsaved file edits. Close the window anyway?`
+                ? `${working.reason}, and you have unsaved choices in a merge conflict. Close the window anyway?`
                 : working
                   ? `${working.reason} in this window. Stop ${working.them} and close the window? Conversations stay in history.`
-                  : "You have unsaved file edits in this window. Close without saving?",
+                  : "You have unsaved choices in a merge conflict. Close without saving them?",
               "Close window",
             ))
           ) {
             event.preventDefault();
+            void windowCloseCancelled().catch(() => {});
             return;
           }
+          await saveAll();
+          // Nothing may save the emptied window.
+          restoredProjects.current.clear();
+          windowRestored.current = false;
           // Unmounting the chat panels closes their sessions.
           setTabs([]);
           await new Promise((resolve) => setTimeout(resolve, 50));
@@ -1270,6 +1438,7 @@ function App() {
     chatHandles.current.delete(id);
     pendingChat.current.delete(id);
     chatCallbacks.current.delete(id);
+    chatDrafts.current.delete(id);
   };
   const openPath = async (path: string) => {
     setFolderMenu(false);
@@ -1295,7 +1464,9 @@ function App() {
         )
           return;
       }
-      if (folder) flushWorkspaceState(folder.path);
+      clearTimeout(saveTimer.current);
+      for (const p of projects)
+        void flushWorkspaceState(p.path, undefined, false);
       const f = await call<Folder | null>("open_path", { path });
       if (f) {
         restoredProjects.current.clear();
@@ -1327,7 +1498,7 @@ function App() {
         setAllFiles([]);
         setRefresh((v) => v + 1);
         loadRecents();
-        void restoreWorkspace(f, { replace: true });
+        void restoreWorkspace(f, { replace: true, shell: firstTerm });
       }
     } catch (e) {
       report(String(e));
@@ -1342,7 +1513,7 @@ function App() {
         activeView,
         activeTerminal,
       });
-      flushWorkspaceState(folder.path, { active, activeView });
+      void flushWorkspaceState(folder.path, { active, activeView });
     }
     try {
       gitStatusGen.current++;
@@ -1396,7 +1567,7 @@ function App() {
         activeView,
         activeTerminal,
       });
-      flushWorkspaceState(folder.path, { active, activeView });
+      void flushWorkspaceState(folder.path, { active, activeView });
       gitStatusGen.current++;
       const f = await call<Folder | null>("open_path", {
         path: targetPath,
@@ -1426,7 +1597,11 @@ function App() {
       setAllFiles([]);
       setRefresh((v) => v + 1);
       loadRecents();
-      void restoreWorkspace(f, { replace: false, placeholderTabId: newTabId });
+      void restoreWorkspace(f, {
+        replace: false,
+        placeholderTabId: newTabId,
+        shell: newTermId,
+      });
     } catch (e) {
       report(String(e));
     }
@@ -1464,7 +1639,7 @@ function App() {
       )
         return;
     }
-    flushWorkspaceState(path);
+    void flushWorkspaceState(path, undefined, false);
     restoredProjects.current.delete(path);
     void call("close_project_path", { path }).catch(() => {});
     const remaining = projects.filter((p) => p.path !== path);
@@ -1508,9 +1683,18 @@ function App() {
   /** Reopen the tabs and viewers saved for this folder. */
   const restoreWorkspace = async (
     f: Folder,
-    opts: { replace: boolean; placeholderTabId?: number } = { replace: true },
+    /** `shell` is the one the project was opened with. */
+    opts: { replace: boolean; placeholderTabId?: number; shell: number },
   ) => {
     restoredProjects.current.delete(f.path);
+    const select = (change: Partial<Selection>) =>
+      projectSelection.current.set(f.path, {
+        active: 0,
+        activeView: null,
+        activeTerminal: 0,
+        ...projectSelection.current.get(f.path),
+        ...change,
+      });
     try {
       const saved = (await workspaceStateGet(f.path)) as SavedWorkspace | null;
       if (
@@ -1538,12 +1722,16 @@ function App() {
             resume: t.terminal ? undefined : t.conversation,
             conversation: t.terminal ? undefined : t.conversation,
             title: t.title,
+            renamed: t.renamed,
+            draft: t.draft,
           }));
         if (restored.length) {
           const restoredActive = (restored[saved.active] ?? restored[0]).id;
           tabsRef.current
             .filter((t) => opts.replace || t.projectPath === f.path)
             .forEach((t) => forgetTab(t.id));
+          for (const t of restored)
+            if (t.draft) chatDrafts.current.set(t.id, t.draft);
           if (opts.replace) {
             setTabs(restored);
           } else {
@@ -1558,19 +1746,47 @@ function App() {
           if (folderRef.current?.path === f.path) {
             setActive(restoredActive);
           } else {
-            const prev = projectSelection.current.get(f.path);
-            projectSelection.current.set(f.path, {
-              active: restoredActive,
-              activeView: prev?.activeView ?? null,
-              activeTerminal: prev?.activeTerminal ?? 0,
-            });
+            select({ active: restoredActive });
           }
         }
+      }
+      if (Array.isArray(saved?.expanded)) {
+        const expanded = saved.expanded;
+        setExpandedDirs((all) => ({ ...all, [f.path]: expanded }));
+      }
+      if (typeof saved?.terminals === "number") {
+        const ids = Array.from({ length: saved.terminals }, (_, i) =>
+          i ? nextTerminal.current++ : opts.shell,
+        );
+        setTerminals((list) => [
+          ...list.filter((id) => id !== opts.shell),
+          ...ids,
+        ]);
+        setTerminalProjects((m) => ({
+          ...m,
+          ...Object.fromEntries(ids.map((id) => [id, f.path])),
+        }));
+        const shown = ids[saved.activeTerminal ?? 0] ?? ids[0] ?? 0;
+        if (folderRef.current?.path === f.path) setActiveTerminal(shown);
+        else select({ activeTerminal: shown });
       }
       const views = Array.isArray(saved?.viewers) ? saved.viewers : [];
       for (const v of views)
         if (v.diff) await openDiff(v.path, Boolean(v.staged), f.path);
-        else await openFile(v.path, { projectPath: f.path });
+        else {
+          await openFile(v.path, { projectPath: f.path });
+          const { draft, baseSha256 } = v;
+          if (draft === undefined) continue;
+          const key = viewerKey(f.path, v.path, false);
+          // The old base makes a save ask when the file has changed since, or is gone.
+          setViewers((items) =>
+            items.map((item) =>
+              item.key === key && draft !== item.text
+                ? { ...item, draft, dirty: true, baseSha256, error: undefined }
+                : item,
+            ),
+          );
+        }
       if (views.length) {
         const target = views[saved!.activeViewer];
         const targetKey = target
@@ -1584,18 +1800,14 @@ function App() {
         if (folderRef.current?.path === f.path) {
           setActiveView(targetKey);
         } else {
-          const prev = projectSelection.current.get(f.path);
-          projectSelection.current.set(f.path, {
-            active: prev?.active ?? 0,
-            activeView: targetKey,
-            activeTerminal: prev?.activeTerminal ?? 0,
-          });
+          select({ activeView: targetKey });
         }
       }
     } catch {
       /* nothing saved, or the backend can't restore: start fresh */
     }
     restoredProjects.current.add(f.path);
+    saveSoon();
   };
   const closeAgent = async (id: number) => {
     // Refs, not this render's values: shortcuts can fire before a re-render.
@@ -2005,6 +2217,7 @@ function App() {
       });
       if (act === "commit" || act === "amend") {
         commitDraft.current = "";
+        saveSoon();
         if (targetProject) {
           setAmendByProject((m) => ({ ...m, [targetProject]: false }));
         }
@@ -2134,6 +2347,11 @@ function App() {
     const updateTab = (change: (tab: Tab) => Tab) =>
       setTabs((items) => items.map((t) => (t.id === id ? change(t) : t)));
     const created: ChatCallbacks = {
+      onDraft: (text) => {
+        if (text === (chatDrafts.current.get(id) ?? "")) return;
+        chatDrafts.current.set(id, text);
+        saveSoon();
+      },
       onConversation: (conversation) => {
         const tab = tabsRef.current.find((t) => t.id === id);
         if (conversation && tab?.renamed && tab.title)
@@ -2367,18 +2585,6 @@ function App() {
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", up);
   };
-  // Remember open tabs and viewers per folder (debounced).
-  useEffect(() => {
-    if (!folder || !desktop || !restoredProjects.current.has(folder.path))
-      return;
-    const path = folder.path;
-    const state = buildSavedWorkspace(path, { active, activeView });
-    const timer = setTimeout(
-      () => void workspaceStateSet(path, state).catch(() => {}),
-      400,
-    );
-    return () => clearTimeout(timer);
-  }, [folder, tabs, active, viewers, activeView, buildSavedWorkspace]);
   // For the diff on screen; stable, so DiffView only renders when its data changes.
   const diffActions = useStableCallbacks({
     onStage: () => {
@@ -2442,10 +2648,10 @@ function App() {
     const working = runningWork(tabs, chatStates, sessionStates);
     return [
       working && `${working.reason}. Updating stops ${working.them}.`,
-      viewers.some((v) => v.dirty) &&
-        "You have unsaved file edits, which would be lost.",
+      viewers.some((v) => v.dirty && v.conflict) &&
+        "You have unsaved choices in a merge conflict, which would be lost.",
       windows.length > 1 &&
-        "Other Levity windows close too, with their agents and unsaved edits.",
+        "Other Levity windows restart too, which stops their agents.",
     ].filter((text): text is string => Boolean(text));
   };
   /** "Claude 2", or the conversation title. */
@@ -2567,6 +2773,8 @@ function App() {
                 projectPath={folder.path}
                 refresh={refresh}
                 fsChange={fsChange}
+                expanded={expandedDirs[folder.path] ?? []}
+                onToggle={toggleDir}
                 touchedBy={touchedBy}
                 onOpen={openFile}
                 onMention={(path) => toChat(`@${path}`, "insert")}
@@ -3127,6 +3335,7 @@ function App() {
           amend={amendCommit}
           busy={busy}
           onAmend={setAmendCommit}
+          onDraft={saveSoon}
           onCommit={() => action(amendCommit ? "amend" : "commit")}
         />
         {branch && remoteInfo && remoteInfo.remotes.length === 0 ? (
@@ -3672,6 +3881,7 @@ function App() {
                     visible={tabVisible}
                     folder={tabFolder}
                     resume={tab.resume}
+                    draft={tab.draft}
                     onError={report}
                     {...callbacksFor(tab.id, tab.kind)}
                   />
@@ -4728,7 +4938,7 @@ function App() {
         <UpdateDialog
           update={updates.found}
           warnings={updateWarnings()}
-          onBefore={() => projects.forEach((p) => flushWorkspaceState(p.path))}
+          onBefore={() => void saveAll()}
           onSkip={updates.skip}
           onClose={updates.close}
         />

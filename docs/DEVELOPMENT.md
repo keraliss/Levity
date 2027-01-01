@@ -25,7 +25,7 @@ When Claude asks a question, shows a plan or needs a permission, a card opens ab
 
 Agents that Claude starts are listed above the message box with their current activity, tool calls, tokens and time. Each can be stopped on its own. They keep running after the turn ends (the tab dot and the footer show it), and Claude's follow-up appears by itself when they finish.
 
-The app starts on the welcome screen with your recent projects; opening one restores its tabs and conversations. File changes are picked up by a watcher, with a slow poll as a fallback while the window is visible.
+The app starts with the windows, projects and tabs that were open when it last ran, including unsent messages, the commit message and unsaved file edits. Shells start anew in their folders, agent terminals wait for a click, and attached images are not kept. Without an open project it shows the welcome screen with your recent projects. File changes are picked up by a watcher, with a slow poll as a fallback while the window is visible.
 
 ### Voice input
 

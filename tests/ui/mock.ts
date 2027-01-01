@@ -536,6 +536,26 @@ export async function mockDesktop(
             return initiallyOpen
               ? { name: "sample", path: "/tmp/sample" }
               : null;
+          if (command === "window_session")
+            return (
+              w.__test.session ?? {
+                projects: initiallyOpen
+                  ? [{ name: "sample", path: "/tmp/sample" }]
+                  : [],
+                active: initiallyOpen ? "/tmp/sample" : null,
+                missing: [],
+                ui: null,
+              }
+            );
+          if (command === "window_session_set") {
+            w.__test.savedSession = args;
+            return null;
+          }
+          if (
+            command === "window_close_cancelled" ||
+            command === "plugin:window|destroy"
+          )
+            return null;
           if (command === "pick_folder") {
             if (w.__test.failPick) throw new Error("Picker unavailable");
             return w.__test.pickFolderResult ?? "/tmp/sample";
