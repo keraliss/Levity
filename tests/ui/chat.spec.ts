@@ -286,9 +286,11 @@ test("history reopens a saved chat and deletes one", async ({ page }) => {
   await page.getByRole("button", { name: /^Earlier chat about Rust/ }).click();
   await expect(page.locator(".bubble")).toHaveText("How do lifetimes work?");
   await expect(page.locator(".md strong")).toHaveText("how long");
-  const starts = await calls(page, "chat_start");
-  expect(starts[0].args.resume).toBe("old-1");
-  expect(await calls(page, "chat_load")).toHaveLength(1);
+  expect((await calls(page, "chat_resume")).map((c) => c.args.id)).toEqual([
+    "old-1",
+  ]);
+  expect(await calls(page, "chat_start")).toHaveLength(0);
+  expect(await calls(page, "chat_load")).toHaveLength(0);
   await expect(
     page.getByRole("button", { name: "Chat", exact: true }),
   ).toHaveAttribute("aria-pressed", "true");

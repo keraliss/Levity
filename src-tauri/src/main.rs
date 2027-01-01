@@ -10,6 +10,8 @@ mod fs_safe;
 mod git_diff;
 mod git_merge;
 mod mcp;
+#[cfg(all(target_os = "macos", feature = "memory-probe"))]
+mod memory;
 mod naming;
 mod platform;
 mod providers;
@@ -2531,6 +2533,10 @@ async fn chat_history(app: tauri::AppHandle) -> Reply<Vec<ConversationSummary>> 
 async fn chat_load(app: tauri::AppHandle, id: String) -> Reply<Conversation> {
     blocking(move || app.state::<ChatManager>().load(&id)).await
 }
+#[tauri::command]
+async fn chat_resume(app: tauri::AppHandle, id: String) -> Reply<Conversation> {
+    blocking(move || app.state::<ChatManager>().resume(&id)).await
+}
 /// Every window hears the new name, also when the chat is open in another one.
 #[tauri::command]
 async fn chat_rename(app: tauri::AppHandle, id: String, title: String) -> Reply<()> {
@@ -2642,6 +2648,8 @@ fn main() {
             }
             app.manage(chat);
             restore_windows(app.handle(), initial)?;
+            #[cfg(all(target_os = "macos", feature = "memory-probe"))]
+            memory::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2672,6 +2680,7 @@ fn main() {
             chat_rewind,
             chat_history,
             chat_load,
+            chat_resume,
             chat_delete,
             chat_rename,
             workspace,
@@ -2754,6 +2763,10 @@ fn main() {
                     window.state::<Workspace>().session().focus(window.label());
                 }
                 _ => {}
+            }
+            #[cfg(all(target_os = "macos", feature = "memory-probe"))]
+            if matches!(event, tauri::WindowEvent::Focused(_)) {
+                memory::focus_changed();
             }
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 let app = window.app_handle();

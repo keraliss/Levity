@@ -27,6 +27,32 @@ Agents that Claude starts are listed above the message box with their current ac
 
 The app starts with the windows, projects and tabs that were open when it last ran, including unsent messages, the commit message and unsaved file edits. Shells start anew in their folders, agent terminals wait for a click, and attached images are not kept. Without an open project it shows the welcome screen with your recent projects. File changes are picked up by a watcher, with a slow poll as a fallback while the window is visible.
 
+### Measuring memory on macOS
+
+Build a release copy with local sampling enabled. Regular builds omit the recorder.
+
+```sh
+npx tauri build --bundles app --features memory-probe --config "{\"productName\":\"Levity Memory\",\"version\":\"0.1.0+memory.$(git rev-parse --short HEAD)\"}"
+```
+
+Quit the normal app first. Both builds share settings and conversation files. Open
+`src-tauri/target/release/bundle/macos/Levity Memory.app` in Finder. Use the same workspace
+and tab counts for comparisons. Switch away for at least three minutes early in the session
+and again after several hours. Run `node scripts/memory-report.mjs` to see the first reading,
+sampled peak, idle checkpoints and share of idle samples within 200 MB (decimal).
+
+The first sample is about ten seconds after setup, then once a minute. Idle means all windows
+have been unfocused for two minutes and the sample shows no active chat turn, background
+chat task, recording or loaded voice model. Terminals can still be working. Totals add macOS
+physical footprints for Levity and its attributed WebKit services, excluding shell and agent
+processes. WebKit attribution uses a private macOS function. Samples without a readable page
+process are excluded from totals. Brief peaks between samples can be missed.
+
+The two rotating `memory*.jsonl` files in `~/Library/Logs/dev.levity.desktop/` use about
+8 MiB at most. They contain timestamps, session IDs, versions, counts, activity flags and
+byte sizes. Nothing is uploaded. Quit the test build to stop recording and delete these files
+to clear the history.
+
 ### Voice input
 
 `src-tauri/src/voice.rs` records with cpal and transcribes with whisper.cpp, which is compiled into the app and needs CMake. `.cargo/config.toml` keeps that build independent of the computer it runs on. To check the real model, which has to be downloaded in the app first, pass a mono 16-bit WAV file:

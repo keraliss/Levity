@@ -25,6 +25,7 @@ pub struct AgyOptions<'a> {
     pub conversation: Option<&'a str>,
     pub model: &'a str,
     pub auto_approve: bool,
+    pub sandbox: bool,
     pub mode: &'a str,
 }
 
@@ -44,6 +45,9 @@ pub fn args(o: &AgyOptions) -> Vec<String> {
     }
     if matches!(o.mode.trim(), "accept-edits" | "auto" | "plan") {
         args.extend(["--mode".into(), o.mode.trim().to_owned()]);
+    }
+    if o.sandbox {
+        args.push("--sandbox".into());
     }
     if o.auto_approve {
         args.push("--dangerously-skip-permissions".into());
@@ -834,6 +838,7 @@ mod tests {
             conversation: Some("conv-42"),
             model: "gemini-4-neon-high",
             auto_approve: true,
+            sandbox: false,
             mode: "auto",
         });
         assert_eq!(
@@ -850,6 +855,27 @@ mod tests {
                 "--mode",
                 "auto",
                 "--dangerously-skip-permissions",
+            ]
+        );
+
+        let sandboxed = args(&AgyOptions {
+            prompt: "Fix bug",
+            conversation: None,
+            model: "",
+            auto_approve: false,
+            sandbox: true,
+            mode: "auto",
+        });
+        assert_eq!(
+            sandboxed,
+            vec![
+                "-p",
+                "Fix bug",
+                "--output-format",
+                "stream-json",
+                "--mode",
+                "auto",
+                "--sandbox",
             ]
         );
     }

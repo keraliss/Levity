@@ -349,8 +349,8 @@ test("the workspace reopens saved tabs and viewers, and saves changes", async ({
   expect((await calls(page, "workspace_state_get"))[0].args.path).toBe(
     "/tmp/sample",
   );
-  const starts = await calls(page, "chat_start");
-  expect(starts.some((c) => c.args.resume === "old-1")).toBe(true);
+  const resumes = await calls(page, "chat_resume");
+  expect(resumes.some((c) => c.args.id === "old-1")).toBe(true);
   // Changes are saved (debounced) with the conversation ids.
   await page.getByRole("button", { name: "New agent", exact: true }).click();
   await page.getByRole("button", { name: "New Codex" }).click();
@@ -503,4 +503,71 @@ test("a background subagent's two results update one block", async ({
   await expect(block.locator(".subagent-calls .tool-row")).toHaveCount(2);
   await expect(page.locator(".turn-footer")).toBeVisible();
   await expect(block).toContainText("Done");
+});
+
+test("restore opens only the selected chat and pages back without losing turns", async ({
+  page,
+}) => {
+  await mockDesktop(page);
+  await page.addInitScript(() => {
+    const w = window as any;
+    w.__test.workspaceState = {
+      version: 1,
+      tabs: [
+        { kind: "Local", conversation: "old-1", title: "Earlier chat" },
+        {
+          kind: "Local",
+          conversation: "later",
+          title: "Second chat",
+          touched: ["beta.ts"],
+        },
+      ],
+      active: 0,
+      viewers: [],
+      activeViewer: -1,
+    };
+    localStorage.setItem("levity.layout", JSON.stringify({ terminal: false }));
+    const api = w.__TAURI_INTERNALS__;
+    const invoke = api.invoke;
+    api.invoke = async (command: string, args: any) => {
+      const result = await invoke(command, args);
+      if (command === "chat_resume" && args.id === "old-1")
+        result.items = Array.from({ length: 30 }, (_, n) => ({
+          type: "user",
+          text: "Turn " + n,
+        }));
+      return result;
+    };
+  });
+  await page.goto("/");
+  const bubbles = page.locator(".bubble");
+  await expect(bubbles).toHaveCount(12);
+  expect((await calls(page, "chat_resume")).map((c) => c.args.id)).toEqual([
+    "old-1",
+  ]);
+  expect(await calls(page, "terminal_open")).toHaveLength(0);
+  const earlier = page.getByRole("button", { name: "Show earlier messages" });
+  await earlier.click();
+  await expect(bubbles).toHaveCount(24);
+  await earlier.click();
+  await expect(bubbles).toHaveText(
+    Array.from({ length: 30 }, (_, n) => "Turn " + n),
+  );
+  await expect(earlier).toHaveCount(0);
+  const tabs = page.locator(".agent-tab");
+  await tabs.last().click();
+  await expect(bubbles).toHaveText("How do lifetimes work?");
+  await tabs.first().click();
+  await expect(bubbles).toHaveCount(30);
+  expect((await calls(page, "chat_resume")).map((c) => c.args.id)).toEqual([
+    "old-1",
+    "later",
+  ]);
+  expect(await calls(page, "chat_close")).toHaveLength(0);
+  await page.getByRole("button", { name: "Show terminal" }).click();
+  await expect
+    .poll(async () => (await calls(page, "terminal_open")).length)
+    .toBe(1);
+  await page.getByRole("button", { name: "Hide terminal" }).click();
+  expect(await calls(page, "terminal_close")).toHaveLength(0);
 });

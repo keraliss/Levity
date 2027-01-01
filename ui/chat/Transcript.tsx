@@ -9,10 +9,7 @@ import {
   type UiItem,
 } from "./Message";
 import { isPlan, isQuestion, PlanRow, QuestionRow } from "./Prompt";
-
-/** A turn starts with a user message, or when the agent woke up by itself. */
-export const startsTurn = (item: UiItem) =>
-  item.type === "user" || (item.type === "notice" && Boolean(item.wake));
+import { startsTurn } from "./pages";
 
 const agentsNote = (tools: { background?: boolean }[]) => {
   const n = tools.filter((t) => t.background).length;
@@ -21,7 +18,8 @@ const agentsNote = (tools: { background?: boolean }[]) => {
 
 /** The conversation. Memoised, so typing in the composer costs nothing here. */
 export const Transcript = memo(function Transcript({
-  items,
+  items: history,
+  start,
   busy,
   kind,
   root,
@@ -35,6 +33,7 @@ export const Transcript = memo(function Transcript({
   onHandoff,
 }: {
   items: UiItem[];
+  start: number;
   busy: boolean;
   kind: ChatAgent;
   root?: string;
@@ -49,6 +48,8 @@ export const Transcript = memo(function Transcript({
   onRetry: () => void;
   onHandoff?: (target: ChatAgent, text: string) => void;
 }) {
+  const items = start ? history.slice(start) : history;
+  lastUser = Math.max(-1, lastUser - start);
   let lastTurn = 0;
   for (let i = items.length - 1; i > 0; i--)
     if (startsTurn(items[i])) {
@@ -89,7 +90,7 @@ export const Transcript = memo(function Transcript({
     }
     rendered.push(
       <Work
-        key={`w${w.start}`}
+        key={`w${start + w.start}`}
         steps={w.tools.length}
         running={
           busy && w.turn === lastTurn && turnMs.get(w.turn) === undefined
@@ -164,12 +165,13 @@ export const Transcript = memo(function Transcript({
     }
     if (item.type === "tool" && item.parent && callIds.has(item.parent)) return;
     const answer = answerAt.get(turnStartAt) ?? -1;
+    const index = start + i;
     const key =
       item.type === "assistant"
-        ? `a${item.id}-${i}`
+        ? `a${item.id}-${index}`
         : item.type === "tool"
-          ? `t${item.callId}`
-          : `${item.type}${i}`;
+          ? `t${item.callId}-${index}`
+          : `${item.type}${index}`;
     const inWork =
       (item.type === "tool" || item.type === "assistant") &&
       (answer < 0 || i < answer);

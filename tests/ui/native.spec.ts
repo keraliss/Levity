@@ -316,8 +316,8 @@ test("history rows show the agent and reopen Claude chats as Claude tabs", async
   await expect(page.locator(".agent-tab.selected .agent-dot")).toHaveClass(
     /claude/,
   );
-  expect((await calls(page, "chat_start")).at(-1).args).toMatchObject({
-    resume: "claude-1",
+  expect((await calls(page, "chat_resume")).at(-1).args).toMatchObject({
+    id: "claude-1",
   });
 });
 

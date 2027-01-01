@@ -2,6 +2,8 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
+  type ComponentProps,
   memo,
   useMemo,
   useReducer,
@@ -30,7 +32,7 @@ import {
   chatCompact,
   chatRewind,
   notify,
-  chatLoad,
+  chatResume,
   chatSend,
   chatStart,
   chatStop,
@@ -89,7 +91,8 @@ import {
   QuestionCard,
   questionsOf,
 } from "./Prompt";
-import { startsTurn, Transcript } from "./Transcript";
+import { Transcript } from "./Transcript";
+import { pageStart, startsTurn } from "./pages";
 import { followTeam, helpersWorking, type TeamView } from "../teamView";
 import { Team, useTeam } from "./Team";
 import type { Choice } from "./teamPolicy";
@@ -196,10 +199,9 @@ function patch(
   update: (item: UiItem) => UiItem,
   create: () => UiItem,
 ) {
-  const from = turnStart(items);
-  const found = items.slice(from).findIndex(match);
-  const at = found < 0 ? -1 : found + from;
-  if (at < 0) return [...items, create()];
+  let at = turnStart(items);
+  while (at < items.length && !match(items[at])) at++;
+  if (at === items.length) return [...items, create()];
   const next = items.slice();
   next[at] = update(items[at]);
   return next;
@@ -701,7 +703,17 @@ function useStable<A extends unknown[], R>(fn: (...args: A) => R) {
 /** Streamed text is applied at most this often (ms). */
 const FLUSH_MS = 32;
 
-export const ChatPanel = memo(function ChatPanel({
+// Restoring a workspace must not start every saved session. Once opened,
+// keep the controller alive for approvals, queued messages and background work.
+export function ChatPanel(props: ComponentProps<typeof LiveChat>) {
+  const [opened, setOpened] = useState(props.visible || !props.resume);
+  useLayoutEffect(() => {
+    if (props.visible) setOpened(true);
+  }, [props.visible]);
+  return opened || props.visible ? <LiveChat {...props} /> : null;
+}
+
+const LiveChat = memo(function LiveChat({
   agent = "local",
   visible,
   folder,
@@ -777,6 +789,9 @@ export const ChatPanel = memo(function ChatPanel({
   configRef.current = config;
   const stick = useRef(true);
   const scroller = useRef<HTMLDivElement>(null);
+  const [historyFrom, setHistoryFrom] = useState<number | null>(null);
+  const prepend = useRef<number | null>(null);
+  const scrollTop = useRef(0);
   const composer = useRef<HTMLTextAreaElement>(null);
   const filePicker = useRef<HTMLInputElement>(null);
   const callbacks = useRef({
@@ -818,10 +833,9 @@ export const ChatPanel = memo(function ChatPanel({
   const [editing, setEditing] = useState<number | null>(null);
   const [modelRequest, setModelRequest] = useState(0);
   const chipModel = useRef<HTMLSelectElement>(null);
-  /** Text of the answer being streamed, for notifications. */
+  /** A short preview for notifications and the session list. */
   const answer = useRef("");
   const woke = useRef(false);
-  const names = useRef(new Map<string, string>());
   /** Latest `status` event text of the running turn. */
   const [status, setStatus] = useState("");
   const [cliList, setCliList] = useState<CliModel[] | null>(null);
@@ -910,9 +924,9 @@ export const ChatPanel = memo(function ChatPanel({
     void (async () => {
       try {
         if (resume) {
-          const conversation = await chatLoad(resume);
+          const conversation = await chatResume(resume);
           const loaded = normalizeConfig(conversation.config, agent);
-          const id = await chatStart(loaded, resume);
+          const id = conversation.id;
           if (!alive) {
             void chatClose(id).catch(() => {});
             return;
@@ -1013,9 +1027,8 @@ export const ChatPanel = memo(function ChatPanel({
         answer.current = "";
         woke.current = true;
       }
-      if (event.type === "delta") answer.current += event.text;
-      if (event.type === "tool_call" || event.type === "approval")
-        names.current.set(event.callId, event.name);
+      if (event.type === "delta" && answer.current.length < 512)
+        answer.current = (answer.current + event.text).slice(0, 512);
       const away = () => !document.hasFocus();
       const title = () => callbacks.current.tabTitle || "Levity";
       if (event.type === "approval" && away())
@@ -1271,6 +1284,7 @@ export const ChatPanel = memo(function ChatPanel({
     });
     const plan = choice ?? team.take();
     stick.current = true;
+    setHistoryFrom(null);
     setState("working");
     try {
       const id = await ensureSession();
@@ -1365,10 +1379,23 @@ export const ChatPanel = memo(function ChatPanel({
     );
   }, []);
   /** Scroll to an agent's row, opening whatever hides it. */
-  const showCall = useCallback((callId: string) => {
-    stick.current = false;
-    setReveal((r) => ({ callId, n: (r?.n ?? 0) + 1 }));
-  }, []);
+  const showCall = useCallback(
+    (callId: string) => {
+      stick.current = false;
+      const at = model.items.findIndex(
+        (i) => i.type === "tool" && i.callId === callId,
+      );
+      if (at >= 0)
+        setHistoryFrom((prev) =>
+          Math.min(
+            prev ?? pageStart(model.items),
+            pageStart(model.items, at + 1),
+          ),
+        );
+      setReveal((r) => ({ callId, n: (r?.n ?? 0) + 1 }));
+    },
+    [model.items],
+  );
   useEffect(() => {
     if (!reveal) return;
     const row = scroller.current?.querySelector(
@@ -1462,6 +1489,8 @@ export const ChatPanel = memo(function ChatPanel({
     dispatch({ type: "reset", items: [] });
     setTasks([]);
     setReveal(null);
+    setHistoryFrom(null);
+    stick.current = true;
     setQueue([]);
     setContext(null);
     setEditing(null);
@@ -1490,7 +1519,10 @@ export const ChatPanel = memo(function ChatPanel({
   const agentMentionOpen =
     token?.kind === "mention" && token.start === 0 && Boolean(onHandoff);
   useEffect(() => {
-    if (!mentionOpen || !folder) return;
+    if (!mentionOpen || !folder) {
+      setFiles(null);
+      return;
+    }
     let alive = true;
     folderFiles(folder.path).then(
       (list) => alive && setFiles(list),
@@ -1658,19 +1690,20 @@ export const ChatPanel = memo(function ChatPanel({
     return toolsRef.current;
   }, [model.items]);
   // Files this chat wrote to, for the Changes panel.
-  const { touched, writes, signature } = useMemo(() => {
+  const { touched, writes } = useMemo(() => {
     const writes: Record<string, string[]> = Object.create(null);
     const touched = touchedFiles(tools, folder?.path, writes).join("\n");
-    return { touched, writes, signature: JSON.stringify(writes) };
+    return { touched, writes };
   }, [tools, folder?.path]);
   useEffect(() => {
     onWrites?.(writes);
-  }, [signature]);
+  }, [writes, onWrites]);
   const onTouchedRef = useRef(onTouched);
   onTouchedRef.current = onTouched;
   useEffect(() => {
-    onTouchedRef.current?.(touched ? touched.split("\n") : []);
-  }, [touched]);
+    if (!resume || session.current)
+      onTouchedRef.current?.(touched ? touched.split("\n") : []);
+  }, [touched, resume, configured]);
 
   // What Claude waits for: a question or plan docks above the composer. So does
   // an approval inside a background agent, whose row may be far up the chat.
@@ -1729,17 +1762,41 @@ export const ChatPanel = memo(function ChatPanel({
     if (visible) focus();
   }, [visible]);
 
-  // Auto-scroll unless the user scrolled up.
-  useEffect(() => {
+  // Keep earlier pages while reading. Even a pending approval in an old
+  // background task must be reachable, along with its parent tool.
+  let start = Math.min(historyFrom ?? Infinity, pageStart(model.items));
+  if (start && pending.length) {
+    const requests = new Set(pending.map((t) => t.parent ?? t.callId));
+    const at = model.items.findIndex(
+      (i) =>
+        i.type === "tool" && (i.status === "pending" || requests.has(i.callId)),
+    );
+    if (at >= 0 && at < start) start = pageStart(model.items, at + 1);
+  }
+  const earlier = () => {
+    const el = scroller.current!;
+    stick.current = false;
+    prepend.current = el.scrollHeight - el.scrollTop;
+    setHistoryFrom(pageStart(model.items, start));
+  };
+  // Leave the controller and composer mounted in hidden tabs. Restore the
+  // reading position before paint when the transcript comes back.
+  useLayoutEffect(() => {
     const el = scroller.current;
-    // The start screen of a new chat is read from the top.
-    if (el && stick.current)
+    if (!el || !visible) return;
+    if (prepend.current !== null) {
+      el.scrollTop = el.scrollHeight - prepend.current;
+      prepend.current = null;
+    } else if (stick.current) {
       el.scrollTop = model.items.length ? el.scrollHeight : 0;
-  }, [model.items, visible, busy]);
+    } else el.scrollTop = scrollTop.current;
+  }, [model.items, visible, busy, start]);
   const onScroll = () => {
     const el = scroller.current;
-    if (!el) return;
+    if (!el || !visible) return;
+    scrollTop.current = el.scrollTop;
     const near = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+    if (!near && stick.current) setHistoryFrom(start);
     stick.current = near;
     setAtBottom(near);
   };
@@ -1945,28 +2002,45 @@ export const ChatPanel = memo(function ChatPanel({
               </p>
             </div>
           ) : (
-            <Transcript
-              items={model.items}
-              busy={busy}
-              kind={kind}
-              root={folder?.path}
-              canRewind={canRewind}
-              lastUser={lastUser}
-              reveal={reveal}
-              onDecide={decide}
-              onImage={setLightbox}
-              onEdit={editLast}
-              onRetry={retryLast}
-              onHandoff={onHandoff ? handoffMessage : undefined}
-            />
+            visible && (
+              <>
+                {start > 0 && (
+                  <button
+                    className="head-button"
+                    type="button"
+                    onClick={earlier}
+                  >
+                    Show earlier messages
+                  </button>
+                )}
+                <Transcript
+                  start={start}
+                  items={model.items}
+                  busy={busy}
+                  kind={kind}
+                  root={folder?.path}
+                  canRewind={canRewind}
+                  lastUser={lastUser}
+                  reveal={reveal}
+                  onDecide={decide}
+                  onImage={setLightbox}
+                  onEdit={editLast}
+                  onRetry={retryLast}
+                  onHandoff={onHandoff ? handoffMessage : undefined}
+                />
+              </>
+            )
           )}
-          {busy && !empty && <WorkingLine label={working} status={status} />}
+          {visible && busy && !empty && (
+            <WorkingLine label={working} status={status} />
+          )}
         </div>
         {!atBottom && !empty && (
           <button
             className="jump-latest"
             onClick={() => {
               stick.current = true;
+              setHistoryFrom(null);
               const el = scroller.current;
               if (el) el.scrollTop = el.scrollHeight;
               setAtBottom(true);
