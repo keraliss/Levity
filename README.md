@@ -22,7 +22,7 @@ I built it because my 16 GB MacBook was swapping. One evening the numbers were: 
 - **Your keys stay out.** Agent environments have API-key variables scrubbed, so a session can't quietly bill an API key instead of your subscription.
 - **Real terminals.** Multiple PTY terminal tabs that survive tab switches; hiding one doesn't kill its process.
 - **A local agent too.** Levity's own agent runs on GGUF models through llama.cpp, on Ollama, or on any OpenAI-compatible server. [More below](#local-agent-and-chat).
-- **Speak instead of typing.** Click the microphone in the message box, talk, and click it again: the text appears at the cursor, for you to check and send. It runs on your computer with a 190 MB Whisper model that is downloaded only when you ask for it.
+- **Speak instead of typing.** Click the microphone in the message box, then speak. Text appears at the cursor as you talk. You can correct it while recording. Click the microphone again to finish, then review and send. It runs on your computer with a 190 MB Whisper model that is downloaded only when you ask for it.
 - **Light by design.** Tauri 2, a Rust core and the system WebView. No bundled Chromium, no Electron tax.
 
 ### Answer without leaving the chat

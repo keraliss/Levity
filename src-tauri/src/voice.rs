@@ -243,31 +243,95 @@ pub fn voice_level(voice: State<'_, Voice>, id: u64) -> Reply<f32> {
     Ok(((decibels(&heard.samples[latest..]) + 60.0) / 50.0).clamp(0.0, 1.0))
 }
 
-/// Stops recording and returns what was said, or nothing when nobody spoke.
+#[derive(Serialize)]
+pub struct Phrase {
+    text: String,
+    end: usize,
+    complete: bool,
+}
+
+/// Prefer a pause between words. Bound the work even for uninterrupted speech.
+fn phrase_end(samples: &[f32], rate: usize) -> Option<usize> {
+    let frame = rate / 20;
+    let mut quiet = 0;
+    let mut softest = (f32::INFINITY, 0);
+    for (i, chunk) in samples.chunks_exact(frame).enumerate() {
+        let level = decibels(chunk);
+        quiet = if level < -48.0 { quiet + 1 } else { 0 };
+        let end = (i + 1) * frame;
+        if end >= rate && quiet >= 8 {
+            return Some(end);
+        }
+        if end >= 7 * rate && level < softest.0 {
+            softest = (level, end - frame / 2);
+        }
+        if end >= 9 * rate {
+            return Some(softest.1);
+        }
+    }
+    None
+}
+
+// Only the caller advances the offset. A preview that races Stop or an edit can
+// safely be ignored without consuming any of the next phrase.
 #[tauri::command]
-pub async fn voice_stop(app: tauri::AppHandle, id: u64) -> Reply<String> {
+pub async fn voice_transcribe(
+    app: tauri::AppHandle,
+    id: u64,
+    offset: usize,
+    finish: bool,
+) -> Reply<Phrase> {
     blocking(move || {
         use tauri::Manager;
         let voice = app.state::<Voice>();
-        let recording = lock(&voice.recording)
-            .take_if(|r| r.id == id)
-            .ok_or("The recording was stopped by another one.")?;
-        let samples = std::mem::take(&mut lock(&recording.heard).samples);
-        let rate = recording.rate;
-        drop(recording);
-        if samples.iter().all(|s| *s == 0.0) {
+        let (mut samples, rate, silent) = {
+            let mut active = lock(&voice.recording);
+            let recording = active
+                .as_ref()
+                .filter(|r| r.id == id)
+                .ok_or("The recording was stopped by another one.")?;
+            let rate = recording.rate;
+            let (samples, silent) = {
+                let heard = lock(&recording.heard);
+                let tail = heard.samples.get(offset..).ok_or("Invalid audio offset.")?;
+                if finish {
+                    (tail.to_vec(), heard.samples.iter().all(|s| *s == 0.0))
+                } else {
+                    (tail[..tail.len().min(9 * rate)].to_vec(), false)
+                }
+            };
+            if finish {
+                active.take();
+            }
+            (samples, rate, silent)
+        };
+        if silent {
             return Err("The microphone is silent. Check the input in your sound settings.".into());
         }
-        let audio = resample(&samples, rate);
-        if !has_speech(&audio) {
-            return Ok(String::new());
+        let boundary = if finish {
+            None
+        } else {
+            phrase_end(&samples, rate)
+        };
+        if let Some(end) = boundary {
+            samples.truncate(end);
         }
-        let model = voice.model().ok_or("Download the voice model first.")?;
-        let text = voice
-            .engine
-            .with(model, |context| transcribe(context, audio));
-        voice.engine.clone().unload_later();
-        text
+        let audio = resample(&samples, rate);
+        let text = if has_speech(&audio) {
+            let model = voice.model().ok_or("Download the voice model first.")?;
+            let result = voice
+                .engine
+                .with(model, |context| transcribe(context, audio));
+            voice.engine.clone().unload_later();
+            result?
+        } else {
+            String::new()
+        };
+        Ok(Phrase {
+            text,
+            end: offset + samples.len(),
+            complete: finish || boundary.is_some(),
+        })
     })
     .await
 }
@@ -535,6 +599,17 @@ mod tests {
         (0..(rate as f32 * seconds) as usize)
             .map(|n| (n as f32 * hertz * std::f32::consts::TAU / rate as f32).sin() * 0.5)
             .collect()
+    }
+
+    #[test]
+    fn live_phrase_ends_at_a_pause_or_a_quiet_word_boundary() {
+        let mut speech = vec![0.2; RATE * 8];
+        assert_eq!(phrase_end(&speech, RATE), None);
+        speech.extend(vec![0.; RATE / 2]);
+        assert_eq!(phrase_end(&speech, RATE), Some(RATE * 8 + RATE * 2 / 5));
+        let mut continuous = vec![0.2; RATE * 9];
+        continuous[RATE * 8..RATE * 8 + RATE / 20].fill(0.01);
+        assert_eq!(phrase_end(&continuous, RATE), Some(RATE * 8 + RATE / 40));
     }
 
     #[test]

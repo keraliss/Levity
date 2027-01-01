@@ -2560,7 +2560,7 @@ fn main() {
             voice::voice_download_cancel,
             voice::voice_start,
             voice::voice_level,
-            voice::voice_stop,
+            voice::voice_transcribe,
             voice::voice_cancel,
             notify,
             terminal_open,
