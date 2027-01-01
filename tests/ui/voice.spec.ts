@@ -24,7 +24,13 @@ const start = async (page: Page, voice: Record<string, unknown>) => {
       if (command === "voice_download") return t.tell({ percent: 0 });
       if (command === "voice_download_cancel") return t.tell({ percent: null });
       if (command === "voice_level") return 0.5;
-      if (command === "voice_stop") return t.text;
+      if (command === "voice_transcribe") {
+        if (args.finish) return { text: t.text, complete: true, end: 300 };
+        const result = t.previews?.shift();
+        if (result?.delay)
+          await new Promise((resolve) => (t.release = resolve));
+        return result ?? { text: "", complete: false, end: args.offset };
+      }
       if (command !== "voice_start") return null;
       if (t.denied) throw t.denied;
       return 7;
@@ -36,7 +42,7 @@ const start = async (page: Page, voice: Record<string, unknown>) => {
 const mic = (page: Page) =>
   page.getByRole("button", { name: "Voice input", exact: true });
 const stop = (page: Page) =>
-  page.getByRole("button", { name: "Stop and write it down" });
+  page.getByRole("button", { name: "Stop dictation" });
 const popup = (page: Page) => page.getByRole("dialog", { name: "Voice input" });
 const message = (page: Page) =>
   page.getByRole("textbox", { name: "Message", exact: true });
@@ -85,7 +91,7 @@ test("spoken text lands at the cursor and is not sent", async ({ page }) => {
   expect(await calls(page)).toEqual([
     "voice_status",
     "voice_start",
-    "voice_stop",
+    "voice_transcribe",
   ]);
 });
 
@@ -110,4 +116,47 @@ test("silence and a refused microphone are explained", async ({ page }) => {
   await mic(page).click();
   await mic(page).click();
   await expect(popup(page)).toContainText("may not use the microphone");
+});
+
+test("a live correction survives the next phrase and Stop", async ({
+  page,
+}) => {
+  await start(page, {
+    previews: [
+      { text: "add", end: 50 },
+      { text: "add a test", end: 100 },
+      { text: "today", end: 200, complete: true },
+    ],
+    text: "please",
+  });
+  await mic(page).click();
+  const box = message(page);
+  await expect(box).toHaveValue("add");
+  await expect(box).toHaveValue("add a test");
+  await box.fill("add two tests");
+  await box.press("Enter");
+  await expect(box).toHaveValue("add two tests today");
+  await stop(page).click();
+  await expect(box).toHaveValue("add two tests today please");
+});
+
+test("cancel restores the draft and ignores late previews", async ({
+  page,
+}) => {
+  await start(page, {
+    previews: [
+      { text: "new words", end: 50 },
+      { text: "late", end: 100, delay: 300 },
+    ],
+  });
+  await message(page).fill("original");
+  await mic(page).click();
+  await expect(message(page)).toHaveValue("original new words");
+  await expect
+    .poll(async () => (await calls(page)).length)
+    .toBeGreaterThanOrEqual(4);
+  await page.keyboard.press("Escape");
+  await expect(mic(page)).toBeVisible();
+  await page.evaluate(() => (window as any).__test.voice.release());
+  await expect(message(page)).toHaveValue("original");
 });

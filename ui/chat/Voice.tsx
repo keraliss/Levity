@@ -1,6 +1,13 @@
-import { useEffect, useRef, useState, type CSSProperties } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type RefObject,
+  type CSSProperties,
+} from "react";
 import { listen } from "@tauri-apps/api/event";
 import { LoaderCircle, Mic, Square, X } from "lucide-react";
+import { dictation, type Phrase } from "./dictation";
 import { call, desktop } from "../ipc";
 
 type Status = {
@@ -9,7 +16,7 @@ type Status = {
   percent: number | null;
   problem: string | null;
 };
-type Phase = "idle" | "starting" | "recording" | "writing";
+export type Phase = "idle" | "starting" | "recording" | "writing";
 
 const LIMIT_SECONDS = 600;
 const reason = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -21,12 +28,18 @@ export function VoiceInput({
   visible,
   disabled,
   onText,
+  composer,
+  phase,
+  setPhase,
 }: {
   visible: boolean;
   disabled: boolean;
+  composer: RefObject<HTMLTextAreaElement | null>;
+  phase: Phase;
+  setPhase: (phase: Phase) => void;
   onText: (text: string) => void;
 }) {
-  const [phase, setPhase] = useState<Phase>("idle");
+  const draft = useRef<ReturnType<typeof dictation> | null>(null);
   const [status, setStatus] = useState<Status | null>(null);
   const [open, setOpen] = useState(false);
   const [note, setNote] = useState("");
@@ -61,6 +74,9 @@ export function VoiceInput({
         if (mine === turn.current) setPhase("idle");
         return;
       }
+      draft.current = dictation(composer.current!, (value) =>
+        write.current(value),
+      );
       recording.current = id;
       setPhase("recording");
     } catch (e) {
@@ -69,7 +85,9 @@ export function VoiceInput({
       say(reason(e));
     }
   };
-  const cancel = () => {
+  const cancel = (discard = true) => {
+    if (discard) draft.current?.cancel();
+    draft.current = null;
     turn.current++;
     const id = recording.current;
     recording.current = null;
@@ -82,18 +100,35 @@ export function VoiceInput({
     const mine = turn.current;
     recording.current = null;
     setPhase("writing");
-    try {
-      const text = await call<string>("voice_stop", { id });
-      if (mine !== turn.current) return;
-      if (text) write.current(text);
-      else say("No speech was heard. Try again a little closer.");
-    } catch (e) {
-      if (mine === turn.current) say(reason(e));
+    await update(id, mine, true);
+    if (mine === turn.current) {
+      draft.current = null;
+      setPhase("idle");
     }
-    if (mine === turn.current) setPhase("idle");
   };
-  const actions = useRef({ finish, cancel });
-  actions.current = { finish, cancel };
+  const update = async (id: number, mine: number, finish: boolean) => {
+    const editor = draft.current!;
+    const offset = editor.sync();
+    try {
+      const phrase = await call<Phrase>("voice_transcribe", {
+        id,
+        offset,
+        finish,
+      });
+      if (mine !== turn.current || (!finish && recording.current !== id))
+        return;
+      const heard = editor.apply(offset, phrase, finish && shown.current);
+      if (finish && heard === false)
+        say("No speech was heard. Try again a little closer.");
+    } catch (e) {
+      if (mine !== turn.current || (!finish && recording.current !== id))
+        return;
+      cancel(false);
+      say(reason(e));
+    }
+  };
+  const actions = useRef({ finish, cancel, update });
+  actions.current = { finish, cancel, update };
 
   const click = async () => {
     if (phase === "recording") return void finish();
@@ -121,10 +156,19 @@ export function VoiceInput({
   useEffect(() => {
     if (!visible) void actions.current.finish();
   }, [visible]);
-  useEffect(() => () => actions.current.cancel(), []);
+  useEffect(() => () => actions.current.cancel(false), []);
   useEffect(() => {
     if (phase !== "recording") return;
     const began = Date.now();
+    let pending = false;
+    const preview = window.setInterval(() => {
+      const id = recording.current;
+      if (id === null || pending) return;
+      pending = true;
+      void actions.current.update(id, turn.current, false).finally(() => {
+        pending = false;
+      });
+    }, 700);
     const timer = window.setInterval(() => {
       const id = recording.current;
       if (id === null) return;
@@ -133,11 +177,14 @@ export function VoiceInput({
       if (passed >= LIMIT_SECONDS) return void actions.current.finish();
       call<number>("voice_level", { id }).then(setLevel, (e) => {
         if (recording.current !== id) return;
-        actions.current.cancel();
+        actions.current.cancel(false);
         say(reason(e));
       });
     }, 100);
-    return () => window.clearInterval(timer);
+    return () => {
+      window.clearInterval(timer);
+      window.clearInterval(preview);
+    };
   }, [phase]);
   useEffect(() => {
     if (phase === "idle" || !visible) return;
@@ -163,7 +210,7 @@ export function VoiceInput({
   const label = {
     idle: "Voice input",
     starting: "Cancel voice input",
-    recording: "Stop and write it down",
+    recording: "Stop dictation",
     writing: "Cancel voice input",
   }[phase];
   return (
@@ -175,7 +222,7 @@ export function VoiceInput({
             className="tool-button"
             aria-label="Discard recording"
             title="Discard (Esc)"
-            onClick={cancel}
+            onClick={() => cancel()}
           >
             <X size={13} />
           </button>

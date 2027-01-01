@@ -95,7 +95,7 @@ import { Team, useTeam } from "./Team";
 import type { Choice } from "./teamPolicy";
 import { handoff } from "../context";
 import type { SessionNote } from "../sessions";
-import { VoiceInput } from "./Voice";
+import { VoiceInput, type Phase } from "./Voice";
 import "./chat.css";
 
 export type ChatHandle = {
@@ -1564,21 +1564,10 @@ export const ChatPanel = memo(function ChatPanel({
       composer.current.setSelectionRange(at, at);
     });
   };
-  /** Puts spoken text where the cursor is, with spaces around it where needed. */
+  const [voicePhase, setVoicePhase] = useState<Phase>("idle");
   const dictate = (text: string) => {
-    const el = composer.current;
-    const before = input.slice(0, el?.selectionStart ?? input.length);
-    const after = input.slice(el?.selectionEnd ?? input.length);
-    const start = before + (/\S$/.test(before) ? " " : "") + text;
-    const next = start + (/^\S/.test(after) ? " " : "") + after;
-    setInput(next);
-    setCaret(start.length);
+    setInput(text);
     setMenuClosed(true);
-    requestAnimationFrame(() => {
-      if (!visible || el?.value !== next) return;
-      el.focus();
-      el.setSelectionRange(start.length, start.length);
-    });
   };
   const pick = (item: MenuItem, complete = false) => {
     if (!token) return;
@@ -1809,7 +1798,8 @@ export const ChatPanel = memo(function ChatPanel({
             ? "Local chat"
             : "Local agent";
   const empty = model.items.length === 0;
-  const canSend = Boolean(config) && (input.trim() || images.length);
+  const canSend =
+    voicePhase === "idle" && Boolean(config) && (input.trim() || images.length);
   const working =
     state === "waiting"
       ? asking
@@ -2100,6 +2090,7 @@ export const ChatPanel = memo(function ChatPanel({
         )}
         <textarea
           ref={composer}
+          readOnly={voicePhase === "writing"}
           aria-label="Message"
           rows={1}
           disabled={!config}
@@ -2423,7 +2414,14 @@ export const ChatPanel = memo(function ChatPanel({
               onCompact={kind === "codex" ? undefined : () => void compact()}
             />
           ) : null}
-          <VoiceInput visible={visible} disabled={!config} onText={dictate} />
+          <VoiceInput
+            visible={visible}
+            disabled={!config}
+            composer={composer}
+            onText={dictate}
+            phase={voicePhase}
+            setPhase={setVoicePhase}
+          />
           {busy ? (
             <button
               type="button"
