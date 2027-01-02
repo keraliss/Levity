@@ -2486,7 +2486,12 @@ mod tests {
     /// A delegate whose Antigravity binary is a shell script running `body`.
     fn fake_agy(dir: &Path, body: &str) -> Arc<CliAgentDelegate> {
         use std::os::unix::fs::PermissionsExt;
-        let script = dir.join("agy");
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_SCRIPT: AtomicUsize = AtomicUsize::new(1);
+        let script = dir.join(format!(
+            "agy-{}",
+            NEXT_SCRIPT.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let settings = Settings {

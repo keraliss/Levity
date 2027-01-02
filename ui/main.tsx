@@ -29,6 +29,8 @@ import {
   History,
   Link2,
   Lock,
+  MessageSquare,
+  MessageSquarePlus,
   Minus,
   PanelBottom,
   PanelLeft,
@@ -175,6 +177,9 @@ type Viewer = {
   work?: ConflictWork;
   jumpTo?: { line: number; column?: number; matchLength?: number; seq: number };
 };
+const CHAT_SPACE_PATH = "__levity_chat__";
+const CHAT_SPACE: Folder = { name: "Chat", path: CHAT_SPACE_PATH };
+const isChatSpace = (path?: string | null) => path === CHAT_SPACE_PATH;
 const viewerKey = (
   projectPath: string | undefined,
   path: string,
@@ -237,6 +242,7 @@ type ChatCallbacks = Pick<
   | "onOpenTerminal"
   | "onHistory"
   | "onOpenSettings"
+  | "onMoveToProject"
   | "onTitle"
   | "onState"
 > & { handleRef: RefCallback<ChatHandle> };
@@ -580,8 +586,11 @@ function App() {
   const [sessionStates, setSessionStates] = useState<
     Record<number, SessionStatus>
   >({});
-  const [folder, setFolder] = useState<Folder | null>(null);
-  /** Multiple open projects in this same window (shown as top-bar project tabs). */
+  const [activeWorkspace, setActiveWorkspace] = useState<Folder | null>(null);
+  const inChatSpace = isChatSpace(activeWorkspace?.path);
+  /** Real project folder when a project tab is active; null in welcome or standalone Chat. */
+  const folder = inChatSpace ? null : activeWorkspace;
+  /** Multiple open projects (and optional standalone Chat) in this window. */
   const [projects, setProjects] = useState<Folder[]>([]);
   const [terminalProjects, setTerminalProjects] = useState<
     Record<number, string>
@@ -635,6 +644,8 @@ function App() {
   const [newRepoGit, setNewRepoGit] = useState(true);
   const [newRepoReadme, setNewRepoReadme] = useState(true);
   const [creatingRepo, setCreatingRepo] = useState(false);
+  const [moveChatId, setMoveChatId] = useState<number | null>(null);
+  const [newRepoMoveTabId, setNewRepoMoveTabId] = useState<number | null>(null);
   const [settingsTab, setSettingsTab] = useState<"layout" | "models" | "usage">(
     "layout",
   );
@@ -697,17 +708,20 @@ function App() {
       block: "nearest",
       inline: "nearest",
     });
-  }, [folder?.path, projects.length]);
+  }, [activeWorkspace?.path, projects.length]);
   const tabStrip = useRef<HTMLDivElement>(null);
   /** The chat on screen, if any. */
   const watched = useRef(0);
   const [activeView, setActiveView] = useState<string | null>(null);
-  const projectTabs = tabs.filter(
-    (t) => !t.projectPath || t.projectPath === folder?.path,
+  const projectTabs = tabs.filter((t) =>
+    activeWorkspace
+      ? t.projectPath === activeWorkspace.path ||
+        (!t.projectPath && !inChatSpace)
+      : !t.projectPath,
   );
-  const projectViewers = viewers.filter(
-    (v) => !v.projectPath || v.projectPath === folder?.path,
-  );
+  const projectViewers = inChatSpace
+    ? []
+    : viewers.filter((v) => !v.projectPath || v.projectPath === folder?.path);
   const viewer = projectViewers.find((item) => item.key === activeView) ?? null;
   const onScreen = viewer ? 0 : active;
   useEffect(() => {
@@ -779,6 +793,8 @@ function App() {
   useEffect(() => {
     if (updateShown) loadWindows();
   }, [updateShown]);
+  const activeWorkspaceRef = useRef(activeWorkspace);
+  activeWorkspaceRef.current = activeWorkspace;
   const folderRef = useRef(folder);
   folderRef.current = folder;
   const projectsRef = useRef(projects);
@@ -867,7 +883,7 @@ function App() {
   useEffect(() => {
     if (!projectTabs.some((t) => t.id === active))
       setActive(projectTabs[0]?.id ?? 0);
-  }, [tabs, active, folder]);
+  }, [tabs, active, activeWorkspace]);
   const report = useCallback((e: string) => setError(e), []);
   const zoom = useZoom();
   const loadRecents = () =>
@@ -878,7 +894,7 @@ function App() {
     if (!desktop) return;
     void call<Folder | null>("workspace")
       .then((f) => {
-        setFolder(f);
+        setActiveWorkspace(f);
         if (f) {
           setProjects([f]);
           setTabs((items) =>
@@ -1214,8 +1230,10 @@ function App() {
       unlisten?.();
     };
   }, []);
-  const openNewRepoModal = () => {
+  const openNewRepoModal = (moveTabId: number | null = null) => {
     setFolderMenu(false);
+    setMoveChatId(null);
+    setNewRepoMoveTabId(moveTabId);
     if (folder?.path) {
       const cut = folder.path.lastIndexOf("/");
       if (cut > 0) setNewRepoParent(folder.path.slice(0, cut));
@@ -1235,8 +1253,11 @@ function App() {
         gitInit: newRepoGit,
         readme: newRepoReadme,
       });
+      const moveId = newRepoMoveTabId;
       setNewRepoModal(false);
-      await openProjectTab(createdPath);
+      setNewRepoMoveTabId(null);
+      if (moveId !== null) await moveChatToProject(moveId, createdPath);
+      else await openProjectTab(createdPath);
     } catch (e) {
       report(String(e));
     } finally {
@@ -1302,7 +1323,7 @@ function App() {
         viewerReqGen.current.clear();
         projectSelection.current.clear();
         gitStatusGen.current++;
-        setFolder(f);
+        setActiveWorkspace(f);
         setProjects([f]);
         historyByProject.current.clear();
         editorMemory.current.clear();
@@ -1333,24 +1354,32 @@ function App() {
       report(String(e));
     }
   };
-  /** Switch to an already-open project tab in this window, keeping all other projects alive. */
+  /** Switch to an already-open project (or standalone Chat) tab in this window. */
   const switchProjectTab = async (target: Folder) => {
-    if (target.path === folder?.path) return;
-    if (folder) {
-      projectSelection.current.set(folder.path, {
-        active,
-        activeView,
+    if (target.path === activeWorkspaceRef.current?.path) return;
+    const prev = activeWorkspaceRef.current;
+    if (prev) {
+      projectSelection.current.set(prev.path, {
+        active: activeRef.current,
+        activeView: activeViewRef.current,
         activeTerminal,
       });
-      flushWorkspaceState(folder.path, { active, activeView });
+      if (!isChatSpace(prev.path)) {
+        flushWorkspaceState(prev.path, {
+          active: activeRef.current,
+          activeView: activeViewRef.current,
+        });
+      }
     }
     try {
       gitStatusGen.current++;
-      await call<Folder | null>("open_path", {
-        path: target.path,
-        keepTerminals: true,
-      });
-      setFolder(target);
+      if (!isChatSpace(target.path)) {
+        await call<Folder | null>("open_path", {
+          path: target.path,
+          keepTerminals: true,
+        });
+      }
+      setActiveWorkspace(target);
       setBranch("");
       setAheadBehind({ ahead: 0, behind: 0 });
       setChanges([]);
@@ -1364,7 +1393,9 @@ function App() {
         (id) => terminalProjects[id] === target.path,
       );
       setActive(saved?.active ?? targetTabs[0]?.id ?? 0);
-      setActiveView(saved?.activeView ?? null);
+      setActiveView(
+        isChatSpace(target.path) ? null : (saved?.activeView ?? null),
+      );
       setActiveTerminal(
         targetTerms.find((id) => id === saved?.activeTerminal) ??
           targetTerms[0] ??
@@ -1372,6 +1403,106 @@ function App() {
       );
       setAllFiles([]);
       setRefresh((v) => v + 1);
+    } catch (e) {
+      report(String(e));
+    }
+  };
+  /** Open or focus a standalone Chat workspace (not connected to any project). */
+  const openChatSpace = (kind: Tab["kind"] = "Claude") => {
+    setFolderMenu(false);
+    const existing = projectsRef.current.find((p) => isChatSpace(p.path));
+    if (existing) {
+      if (activeWorkspaceRef.current?.path === CHAT_SPACE_PATH) {
+        addTab(kind, { projectPath: CHAT_SPACE_PATH });
+        return;
+      }
+      void switchProjectTab(existing);
+      return;
+    }
+    const prev = activeWorkspaceRef.current;
+    if (prev) {
+      projectSelection.current.set(prev.path, {
+        active: activeRef.current,
+        activeView: activeViewRef.current,
+        activeTerminal,
+      });
+      if (!isChatSpace(prev.path)) {
+        flushWorkspaceState(prev.path, {
+          active: activeRef.current,
+          activeView: activeViewRef.current,
+        });
+      }
+    }
+    gitStatusGen.current++;
+    setProjects((list) =>
+      list.some((p) => isChatSpace(p.path)) ? list : [...list, CHAT_SPACE],
+    );
+    setActiveWorkspace(CHAT_SPACE);
+    setActiveView(null);
+    setBranch("");
+    setAheadBehind({ ahead: 0, behind: 0 });
+    setChanges([]);
+    setGitError("");
+    setRemoteInfo(null);
+    const newTabId = nextTab.current++;
+    setTabs((list) => [
+      ...(prev ? list : list.filter((t) => t.projectPath || t.conversation)),
+      { id: newTabId, kind, projectPath: CHAT_SPACE_PATH },
+    ]);
+    setActive(newTabId);
+  };
+  /** Move a standalone chat tab into an existing or newly created project folder. */
+  const moveChatToProject = async (tabId: number, targetPath: string) => {
+    setMoveChatId(null);
+    try {
+      const existing = projectsRef.current.find((p) => p.path === targetPath);
+      let targetFolder: Folder;
+      if (existing) {
+        targetFolder = existing;
+        await call<Folder | null>("open_path", {
+          path: targetFolder.path,
+          keepTerminals: true,
+        });
+      } else {
+        const f = await call<Folder | null>("open_path", {
+          path: targetPath,
+          keepTerminals: true,
+        });
+        if (!f) return;
+        targetFolder = f;
+        setProjects((list) =>
+          list.some((p) => p.path === f.path) ? list : [...list, f],
+        );
+        const newTermId = nextTerminal.current++;
+        setTerminals((list) => [...list, newTermId]);
+        setTerminalProjects((m) => ({ ...m, [newTermId]: f.path }));
+        setActiveTerminal(newTermId);
+        void restoreWorkspace(f, { replace: false, keepTabId: tabId });
+      }
+      const remainingChatTabs = tabsRef.current.filter(
+        (t) => t.id !== tabId && isChatSpace(t.projectPath),
+      );
+      setTabs((list) =>
+        list.map((t) =>
+          t.id === tabId ? { ...t, projectPath: targetFolder.path } : t,
+        ),
+      );
+      if (remainingChatTabs.length === 0) {
+        setProjects((list) => list.filter((p) => !isChatSpace(p.path)));
+        projectSelection.current.delete(CHAT_SPACE_PATH);
+      }
+      gitStatusGen.current++;
+      setActiveWorkspace(targetFolder);
+      setActive(tabId);
+      setActiveView(null);
+      setBranch("");
+      setAheadBehind({ ahead: 0, behind: 0 });
+      setChanges([]);
+      setGitError("");
+      setRemoteInfo(null);
+      setAllFiles([]);
+      setRefresh((v) => v + 1);
+      loadRecents();
     } catch (e) {
       report(String(e));
     }
@@ -1387,16 +1518,18 @@ function App() {
         await switchProjectTab(existing);
         return;
       }
-      if (!folder) {
+      if (!activeWorkspace) {
         await openPath(targetPath);
         return;
       }
-      projectSelection.current.set(folder.path, {
+      projectSelection.current.set(activeWorkspace.path, {
         active,
         activeView,
         activeTerminal,
       });
-      flushWorkspaceState(folder.path, { active, activeView });
+      if (!isChatSpace(activeWorkspace.path)) {
+        flushWorkspaceState(activeWorkspace.path, { active, activeView });
+      }
       gitStatusGen.current++;
       const f = await call<Folder | null>("open_path", {
         path: targetPath,
@@ -1406,7 +1539,7 @@ function App() {
       setProjects((list) =>
         list.some((p) => p.path === f.path) ? list : [...list, f],
       );
-      setFolder(f);
+      setActiveWorkspace(f);
       setBranch("");
       setAheadBehind({ ahead: 0, behind: 0 });
       setChanges([]);
@@ -1464,9 +1597,11 @@ function App() {
       )
         return;
     }
-    flushWorkspaceState(path);
-    restoredProjects.current.delete(path);
-    void call("close_project_path", { path }).catch(() => {});
+    if (!isChatSpace(path)) {
+      flushWorkspaceState(path);
+      restoredProjects.current.delete(path);
+      void call("close_project_path", { path }).catch(() => {});
+    }
     const remaining = projects.filter((p) => p.path !== path);
     const pTermIds = new Set(
       terminals.filter((id) => terminalProjects[id] === path),
@@ -1492,13 +1627,13 @@ function App() {
       return next;
     });
     projectSelection.current.delete(path);
-    if (folder?.path === path) {
+    if (activeWorkspace?.path === path) {
       const nextProj = remaining[remaining.length - 1] ?? null;
       if (nextProj) {
         await switchProjectTab(nextProj);
       } else {
         gitStatusGen.current++;
-        setFolder(null);
+        setActiveWorkspace(null);
         setActive(0);
         setActiveView(null);
         setActiveTerminal(0);
@@ -1508,7 +1643,11 @@ function App() {
   /** Reopen the tabs and viewers saved for this folder. */
   const restoreWorkspace = async (
     f: Folder,
-    opts: { replace: boolean; placeholderTabId?: number } = { replace: true },
+    opts: {
+      replace: boolean;
+      placeholderTabId?: number;
+      keepTabId?: number;
+    } = { replace: true },
   ) => {
     restoredProjects.current.delete(f.path);
     try {
@@ -1540,9 +1679,14 @@ function App() {
             title: t.title,
           }));
         if (restored.length) {
-          const restoredActive = (restored[saved.active] ?? restored[0]).id;
+          const restoredActive =
+            opts.keepTabId ?? (restored[saved.active] ?? restored[0]).id;
           tabsRef.current
-            .filter((t) => opts.replace || t.projectPath === f.path)
+            .filter(
+              (t) =>
+                (opts.replace || t.projectPath === f.path) &&
+                t.id !== opts.keepTabId,
+            )
             .forEach((t) => forgetTab(t.id));
           if (opts.replace) {
             setTabs(restored);
@@ -1550,7 +1694,8 @@ function App() {
             setTabs((list) => [
               ...list.filter(
                 (t) =>
-                  t.id !== opts.placeholderTabId && t.projectPath !== f.path,
+                  t.id === opts.keepTabId ||
+                  (t.id !== opts.placeholderTabId && t.projectPath !== f.path),
               ),
               ...restored,
             ]);
@@ -1628,6 +1773,27 @@ function App() {
       return;
     setTabs((items) => items.filter((item) => item.id !== id));
     forgetTab(id);
+    if (isChatSpace(tab.projectPath)) {
+      const remainingChatTabs = tabsRef.current.filter(
+        (item) => item.id !== id && isChatSpace(item.projectPath),
+      );
+      if (remainingChatTabs.length === 0) {
+        const remaining = projectsRef.current.filter(
+          (p) => !isChatSpace(p.path),
+        );
+        setProjects(remaining);
+        projectSelection.current.delete(CHAT_SPACE_PATH);
+        if (isChatSpace(activeWorkspaceRef.current?.path)) {
+          const nextProj = remaining[remaining.length - 1] ?? null;
+          if (nextProj) void switchProjectTab(nextProj);
+          else {
+            setActiveWorkspace(null);
+            setActive(0);
+            setActiveView(null);
+          }
+        }
+      }
+    }
   };
   const newTerminal = () => {
     const id = nextTerminal.current++;
@@ -2024,12 +2190,13 @@ function App() {
   };
   const addTab = (kind: Tab["kind"], extra: Partial<Tab> = {}) => {
     const id = nextTab.current++;
+    const projectPath = extra.projectPath ?? activeWorkspace?.path;
     setTabs((t) => [
       ...t,
       {
         id,
         kind,
-        projectPath: folder?.path,
+        projectPath,
         ...extra,
         started: Boolean(extra.terminal && folder && desktop),
       },
@@ -2183,6 +2350,7 @@ function App() {
         setSettingsTab("models");
         setSettings(true);
       },
+      onMoveToProject: () => setMoveChatId(id),
       onTitle: (title) =>
         updateTab((t) => ({ ...t, title: title || undefined })),
       onState: (state, note) => {
@@ -2262,6 +2430,7 @@ function App() {
         setHistory(false);
         setMenu(false);
         setActivityOpen(false);
+        setMoveChatId(null);
         if (!publishBusy) setPublishModal(false);
       }
       if (!hasModifier(e)) return;
@@ -2459,7 +2628,7 @@ function App() {
     const project = projects.find(
       (p) => p.path === tabs.find((t) => t.id === id)?.projectPath,
     );
-    if (project && project.path !== folder?.path)
+    if (project && project.path !== activeWorkspace?.path)
       await switchProjectTab(project);
     setActive(id);
     setActiveView(null);
@@ -3169,6 +3338,7 @@ function App() {
     </section>
   );
   const sidebar = (side: "left" | "right") => {
+    if (inChatSpace) return null;
     const panels = [
       layout.files && (searchingFiles ? "left" : layout.fileSide) === side
         ? filesPanel
@@ -3224,7 +3394,8 @@ function App() {
             aria-label="Open projects"
           >
             {projects.map((p) => {
-              const isCurrent = p.path === folder?.path;
+              const isChat = isChatSpace(p.path);
+              const isCurrent = p.path === activeWorkspace?.path;
               const infos = tabs
                 .filter((t) => t.projectPath === p.path)
                 .map((t) => sessionInfo[t.id]);
@@ -3240,11 +3411,15 @@ function App() {
                   <button
                     role="tab"
                     aria-selected={isCurrent}
-                    title={p.path}
+                    title={isChat ? "Chat (no project)" : p.path}
                     onClick={() => void switchProjectTab(p)}
                   >
                     <i className="project-mark" aria-hidden="true">
-                      {p.name[0]?.toUpperCase()}
+                      {isChat ? (
+                        <MessageSquare size={12} />
+                      ) : (
+                        p.name[0]?.toUpperCase()
+                      )}
                     </i>
                     <span>{p.name}</span>
                     {needs > 0 ? (
@@ -3263,7 +3438,7 @@ function App() {
                       )
                     )}
                   </button>
-                  {projects.length > 1 && (
+                  {(projects.length > 1 || isChat) && (
                     <button
                       className="project-tab-close"
                       title={`Close ${p.name}`}
@@ -3288,10 +3463,18 @@ function App() {
             <Plus size={15} />
           </button>
         )}
+        <button
+          className="project-tab-add"
+          title="New chat (without a project)"
+          aria-label="New chat"
+          onClick={() => openChatSpace()}
+        >
+          <MessageSquarePlus size={14} />
+        </button>
         <div className="workspace-menu">
           <button
             className="workspace-button"
-            aria-label={folder ? "Projects and windows" : undefined}
+            aria-label={activeWorkspace ? "Projects and windows" : undefined}
             title="Projects and windows"
             aria-expanded={folderMenu}
             onClick={() => {
@@ -3302,7 +3485,7 @@ function App() {
               setFolderMenu(!folderMenu);
             }}
           >
-            {!folder && "Open a project"}
+            {!activeWorkspace && "Open a project"}
             <ChevronDown size={13} />
           </button>
           {folderMenu && (
@@ -3346,6 +3529,11 @@ function App() {
                     <div className="dropdown-sep" />
                   </>
                 )}
+                <button role="menuitem" onClick={() => openChatSpace()}>
+                  <MessageSquarePlus size={13} />
+                  New chat
+                </button>
+                <div className="dropdown-sep" />
                 <button role="menuitem" onClick={() => void openFolder()}>
                   <FolderOpen size={13} />
                   Open folder…
@@ -3354,7 +3542,7 @@ function App() {
                   <Plus size={13} />
                   Open project in new tab…
                 </button>
-                <button role="menuitem" onClick={openNewRepoModal}>
+                <button role="menuitem" onClick={() => openNewRepoModal()}>
                   <GitBranch size={13} />
                   New project / repo…
                 </button>
@@ -3425,16 +3613,18 @@ function App() {
           >
             Settings
           </button>
-          <span className="panel-toggles">
-            {panelToggle("files", "Files", <PanelLeft size={15} />)}
-            {panelToggle(
-              "terminal",
-              "terminal",
-              <PanelBottom size={15} />,
-              "⌘J",
-            )}
-            {panelToggle("changes", "Changes", <PanelRight size={15} />)}
-          </span>
+          {!inChatSpace && (
+            <span className="panel-toggles">
+              {panelToggle("files", "Files", <PanelLeft size={15} />)}
+              {panelToggle(
+                "terminal",
+                "terminal",
+                <PanelBottom size={15} />,
+                "⌘J",
+              )}
+              {panelToggle("changes", "Changes", <PanelRight size={15} />)}
+            </span>
+          )}
           <div className="theme-picker">
             <button
               className="theme-trigger"
@@ -3573,20 +3763,30 @@ function App() {
                     New Local<kbd>{shortcut("⌘ N")}</kbd>
                   </button>
                   <div className="dropdown-sep" />
-                  <button onClick={() => addTab("Claude", { terminal: true })}>
-                    <TerminalSquare size={13} />
-                    Claude in terminal
-                  </button>
-                  <button onClick={() => addTab("Codex", { terminal: true })}>
-                    <TerminalSquare size={13} />
-                    Codex in terminal
-                  </button>
-                  <button
-                    onClick={() => addTab("Antigravity", { terminal: true })}
-                  >
-                    <TerminalSquare size={13} />
-                    Antigravity in terminal
-                  </button>
+                  {!inChatSpace && (
+                    <>
+                      <button
+                        onClick={() => addTab("Claude", { terminal: true })}
+                      >
+                        <TerminalSquare size={13} />
+                        Claude in terminal
+                      </button>
+                      <button
+                        onClick={() => addTab("Codex", { terminal: true })}
+                      >
+                        <TerminalSquare size={13} />
+                        Codex in terminal
+                      </button>
+                      <button
+                        onClick={() =>
+                          addTab("Antigravity", { terminal: true })
+                        }
+                      >
+                        <TerminalSquare size={13} />
+                        Antigravity in terminal
+                      </button>
+                    </>
+                  )}
                   <button
                     onClick={() => {
                       setMenu(false);
@@ -3652,16 +3852,20 @@ function App() {
                 })}
 
             {tabs.filter(isChatTab).map((tab) => {
-              const tabFolder =
-                projects.find((p) => p.path === tab.projectPath) ?? folder;
+              const tabFolder = isChatSpace(tab.projectPath)
+                ? null
+                : (projects.find((p) => p.path === tab.projectPath) ?? folder);
               const tabVisible =
                 tab.id === active &&
                 !viewer &&
-                (!tab.projectPath || tab.projectPath === folder?.path);
+                (activeWorkspace
+                  ? tab.projectPath === activeWorkspace.path ||
+                    (!tab.projectPath && !inChatSpace)
+                  : !tab.projectPath);
               return (
                 <div
                   className="local-live"
-                  key={`${tabFolder?.path ?? ""}-${tab.id}`}
+                  key={tab.id}
                   style={{
                     display: tabVisible ? "flex" : "none",
                   }}
@@ -3967,7 +4171,17 @@ function App() {
                     </button>
                     {!folder && (
                       <>
-                        <button onClick={openNewRepoModal}>
+                        <button onClick={() => openChatSpace()}>
+                          <MessageSquarePlus size={17} />
+                          <span>
+                            <b>New chat</b>
+                            <small>
+                              Chat without a project, move to one later
+                            </small>
+                          </span>
+                          <ArrowUpRight size={15} />
+                        </button>
+                        <button onClick={() => openNewRepoModal()}>
                           <GitBranch size={17} />
                           <span>
                             <b>New project / repo</b>
@@ -4058,7 +4272,11 @@ function App() {
             )}
           </div>
           {
-            <div style={{ display: layout.terminal ? "contents" : "none" }}>
+            <div
+              style={{
+                display: layout.terminal && !inChatSpace ? "contents" : "none",
+              }}
+            >
               <div
                 className="resize horizontal"
                 onPointerDown={(e) => drag(e, "terminalHeight")}
@@ -4146,7 +4364,7 @@ function App() {
         </span>
         <span className="footer-divider" />
         <span className="footer-workspace">
-          {folder?.path || "No folder open"}
+          {inChatSpace ? "Chat (no project)" : folder?.path || "No folder open"}
         </span>
         <div className="status-right">
           {touchedAll.size > 0 && (
@@ -4270,8 +4488,86 @@ function App() {
           </section>
         </div>
       )}
+      {moveChatId !== null && (
+        <div className="modal-backdrop" onClick={() => setMoveChatId(null)}>
+          <section
+            className="modal new-repo-modal move-chat-modal"
+            role="dialog"
+            aria-label="Move chat to project"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="modal-title">
+              Move chat to project
+              <button title="Close" onClick={() => setMoveChatId(null)}>
+                <X size={16} />
+              </button>
+            </div>
+            <div className="new-repo-body">
+              <p className="move-chat-hint">
+                Keep this conversation and continue working inside a project
+                folder.
+              </p>
+              <div className="move-chat-actions">
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={() => openNewRepoModal(moveChatId)}
+                >
+                  <GitBranch size={14} />
+                  Create new project…
+                </button>
+                <button
+                  type="button"
+                  className="secondary"
+                  onClick={async () => {
+                    const id = moveChatId;
+                    setMoveChatId(null);
+                    try {
+                      const picked = await call<string | null>("pick_folder");
+                      if (picked) await moveChatToProject(id, picked);
+                    } catch (e) {
+                      report(String(e));
+                    }
+                  }}
+                >
+                  <FolderOpen size={14} />
+                  Choose existing folder…
+                </button>
+              </div>
+              {projects.some((p) => !isChatSpace(p.path)) && (
+                <div className="move-chat-list">
+                  <div className="dropdown-label">OPEN PROJECTS</div>
+                  {projects
+                    .filter((p) => !isChatSpace(p.path))
+                    .map((p) => (
+                      <button
+                        type="button"
+                        key={p.path}
+                        className="move-chat-project"
+                        title={p.path}
+                        onClick={() =>
+                          void moveChatToProject(moveChatId, p.path)
+                        }
+                      >
+                        <FolderIcon size={13} />
+                        <span className="recent-name">{p.name}</span>
+                        <span className="recent-path">{p.path}</span>
+                      </button>
+                    ))}
+                </div>
+              )}
+            </div>
+          </section>
+        </div>
+      )}
       {newRepoModal && (
-        <div className="modal-backdrop" onClick={() => setNewRepoModal(false)}>
+        <div
+          className="modal-backdrop"
+          onClick={() => {
+            setNewRepoModal(false);
+            setNewRepoMoveTabId(null);
+          }}
+        >
           <section
             className="modal new-repo-modal"
             role="dialog"
@@ -4279,8 +4575,16 @@ function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <div className="modal-title">
-              New project / repository
-              <button title="Close" onClick={() => setNewRepoModal(false)}>
+              {newRepoMoveTabId !== null
+                ? "Create project & move chat"
+                : "New project / repository"}
+              <button
+                title="Close"
+                onClick={() => {
+                  setNewRepoModal(false);
+                  setNewRepoMoveTabId(null);
+                }}
+              >
                 <X size={16} />
               </button>
             </div>
@@ -4337,7 +4641,10 @@ function App() {
                 <button
                   type="button"
                   className="secondary"
-                  onClick={() => setNewRepoModal(false)}
+                  onClick={() => {
+                    setNewRepoModal(false);
+                    setNewRepoMoveTabId(null);
+                  }}
                 >
                   Cancel
                 </button>
@@ -4348,7 +4655,11 @@ function App() {
                   onClick={() => void submitNewRepo()}
                 >
                   <GitBranch size={14} />
-                  {creatingRepo ? "Creating…" : "Create & Open"}
+                  {creatingRepo
+                    ? "Creating…"
+                    : newRepoMoveTabId !== null
+                      ? "Create & Move"
+                      : "Create & Open"}
                 </button>
               </div>
             </div>
@@ -4450,6 +4761,12 @@ function App() {
                 category: "Git",
                 label: "Initialize git repository in current folder",
                 run: () => void action("init"),
+              },
+              {
+                id: "new-chat-space",
+                category: "Workspace",
+                label: "New chat (without a project)",
+                run: () => openChatSpace(),
               },
               {
                 id: "open-project-tab",
