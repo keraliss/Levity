@@ -61,3 +61,13 @@ test("hosted access needs both initial and current project approval", () => {
     expect(restrict(limited, fresh).hosted).toBeUndefined();
   }
 });
+
+test("Codex API needs explicit project opt-in at queue and send time", () => {
+  const fresh = read(null);
+  const paid = read(
+    JSON.stringify({ ...fresh, helpers: ["codex", "codex-api"] }),
+  );
+  expect(restrict(paid, paid).helpers).toEqual(["codex", "codex-api"]);
+  expect(restrict(paid, fresh).helpers).toEqual(["codex"]);
+  expect(restrict(fresh, paid).helpers).toEqual(["codex"]);
+});

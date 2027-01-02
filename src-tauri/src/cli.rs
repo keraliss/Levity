@@ -331,9 +331,19 @@ impl CliProcess {
             command.env_remove(key);
         }
         command.envs(variable);
-        let mut child = command
-            .spawn()
-            .map_err(|e| format!("Could not start {}: {e}", binary.display()))?;
+        let mut child = {
+            let mut attempt = 0;
+            loop {
+                match command.spawn() {
+                    Ok(child) => break child,
+                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) && attempt < 5 => {
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(e) => return Err(format!("Could not start {}: {e}", binary.display())),
+                }
+            }
+        };
         let pid = child.id().ok_or("The CLI exited immediately")?;
         let stdin = child.stdin.take();
         let (tx, lines) = mpsc::unbounded_channel();

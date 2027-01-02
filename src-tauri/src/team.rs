@@ -47,7 +47,7 @@ pub struct Call {
 }
 
 /// Agents that can help another one. The lead of a chat is never its own helper.
-const HELPERS: [&str; 3] = ["claude", "codex", "agy"];
+const HELPERS: [&str; 4] = ["claude", "codex", "agy", "codex-api"];
 
 const WRITING: &str = "You and your helpers all write in this project folder at the same time. A file has one writer at a time, and you decide who gets which:
 - Split the job into parts that touch different files. Settle shared types and interfaces first.
@@ -101,6 +101,7 @@ impl TeamChoice {
         if settings.team_enabled {
             for id in HELPERS {
                 if id != lead
+                    && (id != "codex-api" || lead == "claude")
                     && self.helpers.iter().any(|h| h == id)
                     && crate::mcp::check_team(settings, id, root).is_ok()
                 {
@@ -130,6 +131,7 @@ impl TeamChoice {
                 .map(|id| match *id {
                     "claude" => "claude for architecture and wide changes",
                     "codex" => "codex for implementation and debugging",
+                    "codex-api" => "codex-api bills the OpenAI API separately. Use only for tasks the user assigns to the API key. Use codex for the usual CLI login",
                     _ => "agy for tests, docs and self-contained parts",
                 })
                 .collect();

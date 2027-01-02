@@ -8,9 +8,9 @@ export const agents = {
 export type Billing = "plan" | "api" | "unknown";
 export type Turn = {
   team?: {
-    eligible: ("claude" | "codex" | "agy")[];
+    eligible: ("claude" | "codex" | "codex-api" | "agy")[];
     calls: {
-      helper: "claude" | "codex" | "agy";
+      helper: "claude" | "codex" | "codex-api" | "agy";
       model?: string | null;
       promptChars: number;
       elapsedMs: number | null;

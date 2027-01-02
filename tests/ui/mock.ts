@@ -569,10 +569,14 @@ export async function mockDesktop(
           if (command === "window_open") return "w2";
           if (command === "window_focus") return null;
           if (command === "scratch_folder") return "/tmp/Levity Scratch";
+          if (command === "create_project")
+            return `${String(args.parent || "/tmp").replace(/\/$/, "")}/${args.name}`;
           if (command === "windows_list") return w.__test.windows;
           if (command === "window_open") return "w2";
           if (command === "window_focus") return null;
           if (command === "scratch_folder") return "/tmp/Levity Scratch";
+          if (command === "create_project")
+            return `${String(args.parent || "/tmp").replace(/\/$/, "")}/${args.name}`;
           if (command === "recent_folders") return w.__test.recent;
           if (command === "workspace_state_get")
             return w.__test.saved[args.path] ?? w.__test.workspaceState;

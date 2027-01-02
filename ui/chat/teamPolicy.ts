@@ -4,11 +4,13 @@ export type Choice = {
   hosted?: boolean;
 };
 /** Agents that can help the one that leads a chat. */
-export const members = ["claude", "codex", "agy"];
+const defaults = ["claude", "codex", "agy"];
+export const members = [...defaults, "codex-api"];
 export type Project = Choice & { enabled: boolean };
 export function read(raw: string | null): Project {
   const fallback: Project = { mode: "balanced", helpers: [], enabled: true };
-  if (raw === null) return { ...fallback, hosted: true, helpers: [...members] };
+  if (raw === null)
+    return { ...fallback, hosted: true, helpers: [...defaults] };
   try {
     const parsed = JSON.parse(raw ?? "null");
     if (

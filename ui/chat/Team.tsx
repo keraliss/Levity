@@ -14,6 +14,7 @@ import {
 const memberNames: Record<string, string> = {
   claude: "Claude Code · direct",
   codex: "Codex",
+  "codex-api": "Codex · API (pay per use)",
   agy: "Antigravity",
 };
 const strategies: Record<Choice["mode"], string> = {
@@ -49,7 +50,9 @@ export function useTeam(
   const [solo, setSolo] = useState<string>();
   const once = !!path && solo === path;
   const allowed = settings?.teamEnabled !== false;
+  const showApi = lead === "claude" && !!settings?.codexKeyRef;
   const eligible = (id: string) => {
+    if (id === "codex-api" && !showApi) return false;
     const rule = settings?.teamTargets?.[id];
     return rule === undefined || rule === path;
   };
@@ -77,6 +80,7 @@ export function useTeam(
   }
   return {
     lead,
+    showApi,
     project,
     update,
     eligible,
@@ -214,11 +218,16 @@ export function Team({
             <>
               <p>
                 {name} splits the work and gives these agents their own parts.
-                They all write at the same time, never two in the same file.
-                Each uses its own plan limits.
+                They all write at the same time, never two in the same file.{" "}
+                {team.showApi
+                  ? "Tell Claude which tasks should use the API key."
+                  : "Each uses its own plan limits."}
               </p>
               {members
-                .filter((id) => id !== team.lead)
+                .filter(
+                  (id) =>
+                    id !== team.lead && (id !== "codex-api" || team.showApi),
+                )
                 .map((id) => {
                   const locked = !eligible(id);
                   const missing = available && !available.includes(id);

@@ -17,6 +17,7 @@ import {
   Brain,
   Clock,
   File as FileIcon,
+  FolderInput,
   History,
   Paperclip,
   Pencil,
@@ -726,6 +727,7 @@ const LiveChat = memo(function LiveChat({
   onHistory,
   onOpenSettings,
   onOpenTerminal,
+  onMoveToProject,
   handleRef,
   tabTitle,
   onConversation,
@@ -762,6 +764,7 @@ const LiveChat = memo(function LiveChat({
   onHistory: () => void;
   onOpenSettings: () => void;
   onOpenTerminal?: () => void;
+  onMoveToProject?: () => void;
   handleRef: Ref<ChatHandle>;
 }) {
   const [model, dispatch] = useReducer(reduce, { items: [], echo: null });
@@ -1292,7 +1295,7 @@ const LiveChat = memo(function LiveChat({
         id,
         text,
         attached,
-        folder?.path,
+        folder?.path ?? "",
         plan && team.restrict(plan),
       );
     } catch (e) {
@@ -1476,7 +1479,7 @@ const LiveChat = memo(function LiveChat({
       return;
     }
     try {
-      await chatCompact(session.current, folder?.path);
+      await chatCompact(session.current, folder?.path ?? "");
     } catch (e) {
       notice("error", String(e instanceof Error ? e.message : e));
     }
@@ -1904,10 +1907,22 @@ const LiveChat = memo(function LiveChat({
         <span className="chat-head-title">
           <span className={`agent-dot ${kind}`} />
           <b>{title}</b>
-          {folder && <span className="chat-head-folder">{folder.name}</span>}
+          <span className="chat-head-folder">
+            {folder ? folder.name : "No project"}
+          </span>
         </span>
         <span className="chat-head-actions">
-          {!isLocal && onOpenTerminal && (
+          {!folder && onMoveToProject && (
+            <button
+              className="head-button"
+              title="Move this chat into a new or existing project folder"
+              onClick={onMoveToProject}
+            >
+              <FolderInput size={13} />
+              Move to project…
+            </button>
+          )}
+          {!isLocal && folder && onOpenTerminal && (
             <button
               className="head-button"
               title={`Open the interactive ${title} CLI in a terminal tab`}

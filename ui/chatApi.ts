@@ -14,6 +14,8 @@ export type Provider = {
 export type Approval = "auto" | "ask-writes" | "ask-all";
 export type Settings = {
   teamEnabled?: boolean;
+  codexApiKey?: string;
+  codexKeyRef?: string;
   saveTokens?: boolean;
   teamTargets?: Record<string, string | null>;
   providers: Provider[];
@@ -317,7 +319,7 @@ export const chatSend = (
     id,
     text,
     ...(images?.length ? { images } : {}),
-    ...(cwd ? { cwd } : {}),
+    ...(cwd !== undefined ? { cwd } : {}),
   });
 export const chatStop = (id: string) => call<null>("chat_stop", { id });
 export const chatApprove = (id: string, callId: string, decision: Decision) =>
@@ -338,7 +340,7 @@ export const chatRename = (id: string, title: string) =>
   call<null>("chat_rename", { id, title });
 export const chatDelete = (id: string) => call<null>("chat_delete", { id });
 export const chatCompact = (id: string, cwd?: string) =>
-  call<null>("chat_compact", cwd ? { id, cwd } : { id });
+  call<null>("chat_compact", cwd !== undefined ? { id, cwd } : { id });
 /** Drop the transcript from the user item at `index` on (local agents). */
 export const chatRewind = (id: string, index: number) =>
   call<null>("chat_rewind", { id, index });

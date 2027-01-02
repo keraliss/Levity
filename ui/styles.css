@@ -2776,6 +2776,46 @@ footer > span {
   width: auto;
   padding: 7px 14px;
 }
+.move-chat-hint {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.45;
+}
+.move-chat-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.move-chat-actions button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  justify-content: flex-start;
+  padding: 9px 12px;
+  font-size: 12.5px;
+}
+.move-chat-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  border-top: 1px solid var(--border);
+  padding-top: 10px;
+}
+.move-chat-project {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  text-align: left;
+}
+.move-chat-project:hover {
+  background: var(--island-surface);
+}
 
 /* Search in Files modal, Activity Overview, Amend & Ahead/Behind */
 

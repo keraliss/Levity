@@ -7,7 +7,10 @@ import { Markdown } from "./chat/markdown";
 import { helpersWorking, type TeamView } from "./teamView";
 import "./team-panel.css";
 
-const names: Record<string, string> = agentNames;
+const names: Record<string, string> = {
+  ...agentNames,
+  "codex-api": "Codex · API",
+};
 const ended = { completed: "Done", failed: "Failed", stopped: "Stopped" };
 
 export type ShownTeam = {

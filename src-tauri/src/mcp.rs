@@ -139,12 +139,13 @@ impl Drop for Running {
     }
 }
 
-/// Normalizes agent names and aliases to canonical IDs (`claude`, `agy`, `codex`, `local`).
+/// Normalizes agent names and aliases to canonical IDs.
 pub fn normalize_agent(raw: &str) -> Option<&'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "claude" | "claude-code" | "claude code" => Some("claude"),
         "agy" | "antigravity" | "gemini" => Some("agy"),
         "codex" => Some("codex"),
+        "codex-api" => Some("codex-api"),
         "local" => Some("local"),
         _ => None,
     }
@@ -181,13 +182,16 @@ impl CliAgentDelegate {
                 p.display()
             ));
         }
-        cli::discover(name)
+        cli::discover(if name == "codex-api" { "codex" } else { name })
     }
 }
 
 pub(crate) fn check_team(settings: &Settings, target: &str, cwd: &Path) -> Result<(), String> {
     if !settings.team_enabled {
         return Err("Team Mode is off. Continue without delegating.".into());
+    }
+    if target == "codex-api" && settings.codex_key_ref.is_none() {
+        return Err("Set the Codex API key in Models & agents.".into());
     }
     match settings.team_targets.get(target) {
         None => Ok(()),
@@ -243,6 +247,14 @@ impl AgentDelegate for CliAgentDelegate {
                 },
             },
         ];
+        if settings.codex_key_ref.is_some() {
+            agents.push(AgentAvailability {
+                id: "codex-api".into(),
+                name: "Codex · API".into(),
+                available: Self::resolve_binary("codex", &settings).is_ok(),
+                detail: "Claude Team Mode only · billed to OpenAI API".into(),
+            });
+        }
         // Without a callback the local agent can never run, so it is not listed at all.
         if self.local_fn.is_some() {
             agents.push(AgentAvailability {
@@ -301,7 +313,7 @@ impl AgentDelegate for CliAgentDelegate {
             }
             let target = normalize_agent(&req.target).ok_or_else(|| {
                 format!(
-                    "Unsupported agent `{}`. Choose one of: claude, agy, codex{}",
+                    "Unsupported agent `{}`. Choose one of: claude, agy, codex, codex-api{}",
                     req.target,
                     if local_fn.is_some() { ", local" } else { "" }
                 )
@@ -345,14 +357,22 @@ impl AgentDelegate for CliAgentDelegate {
                         run_agy_once(&bin, &req).await
                     }
                 }
-                "codex" => {
+                "codex" | "codex-api" => {
+                    let key = if target == "codex-api" {
+                        if routing.is_none() {
+                            return Err("Codex API requires an enabled Claude team turn.".into());
+                        }
+                        Some(crate::credentials::codex_key(&settings).await?)
+                    } else {
+                        None
+                    };
                     let bin = Self::resolve_binary("codex", &settings)?;
                     let effort = routing.map_or("", |r| {
                         let effort = r.tier.codex_effort();
                         r.record(&format!("default model, {effort} effort"));
                         effort
                     });
-                    run_codex_once(&bin, &req, effort).await
+                    run_codex_once(&bin, &req, effort, key).await
                 }
                 "local" => {
                     let Some(f) = local_fn else {
@@ -693,13 +713,18 @@ fn was_refused(line: &str) -> bool {
         })
 }
 
-async fn run_codex_once(bin: &Path, req: &DelegateRequest, effort: &str) -> Result<String, String> {
+async fn run_codex_once(
+    bin: &Path,
+    req: &DelegateRequest,
+    effort: &str,
+    key: Option<String>,
+) -> Result<String, String> {
     let sandbox = if req.allow_edits {
         "workspace-write"
     } else {
         "read-only"
     };
-    let args = codex_cli::args(&codex_cli::ExecOptions {
+    let mut args = codex_cli::args(&codex_cli::ExecOptions {
         compact: None,
         thread: None,
         sandbox,
@@ -711,7 +736,20 @@ async fn run_codex_once(bin: &Path, req: &DelegateRequest, effort: &str) -> Resu
         mcp_headers: &[],
         guidelines: None,
     });
-    let proc = CliProcess::spawn(bin, &args, &req.cwd)?;
+    if key.is_some() {
+        args.splice(
+            1..1,
+            [
+                "-c".into(),
+                r#"model_provider="openai""#.into(),
+                "-c".into(),
+                r#"openai_base_url="https://api.openai.com/v1""#.into(),
+                "-c".into(),
+                r#"shell_environment_policy.exclude=["CODEX_API_KEY"]"#.into(),
+            ],
+        );
+    }
+    let proc = CliProcess::spawn_with(bin, &args, &req.cwd, key.map(|k| ("CODEX_API_KEY", k)))?;
     let mut mapper = CodexMapper::new(&req.cwd, "mcp");
     collect_mapped("Codex", proc, req, true, |line| mapper.feed_line(line)).await
 }
@@ -1058,14 +1096,14 @@ pub fn wait_properties() -> Value {
 fn tool_definitions(local: bool) -> Value {
     let (names, local_name, local_help) = if local {
         (
-            "claude, agy/Antigravity, codex, local",
+            "claude, agy/Antigravity, codex, codex-api, local",
             ", or local",
             ", 'local' for Local model",
         )
     } else {
-        ("claude, agy/Antigravity, codex", "", "")
+        ("claude, agy/Antigravity, codex, codex-api", "", "")
     };
-    let mut agent_ids = vec!["claude", "agy", "antigravity", "codex"];
+    let mut agent_ids = vec!["claude", "agy", "antigravity", "codex", "codex-api"];
     if local {
         agent_ids.push("local");
     }
@@ -1081,14 +1119,14 @@ fn tool_definitions(local: bool) -> Value {
         },
         {
             "name": ASK_AGENT,
-            "description": format!("Delegate a question, code review, research task, or edit to another coding agent managed by Levity (claude, agy/Antigravity, codex{local_name}). Runs in read-only plan mode by default unless allow_edits is true. In Team Mode a helper with allow_edits works in the background on the `files` you give it; collect its result with wait_agents. Antigravity callers must pass `cwd` (an absolute path)."),
+            "description": format!("Delegate a question, code review, research task, or edit to another coding agent managed by Levity (claude, agy/Antigravity, codex, codex-api{local_name}). Runs in read-only plan mode by default unless allow_edits is true. In Team Mode a helper with allow_edits works in the background on the `files` you give it; collect its result with wait_agents. Antigravity callers must pass `cwd` (an absolute path)."),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "agent": {
                         "type": "string",
                         "enum": agent_ids,
-                        "description": format!("Target agent to invoke (e.g. 'claude' for Claude Code, 'agy' or 'antigravity' for Antigravity, 'codex' for Codex{local_help}).")
+                        "description": format!("Target agent to invoke (e.g. 'claude' for Claude Code, 'agy' or 'antigravity' for Antigravity, 'codex' for the usual Codex login, 'codex-api' only when your team offers it and the user requests separate API billing{local_help}).")
                     },
                     "prompt": {
                         "type": "string",
@@ -2446,7 +2484,12 @@ mod tests {
     /// A delegate whose Antigravity binary is a shell script running `body`.
     fn fake_agy(dir: &Path, body: &str) -> Arc<CliAgentDelegate> {
         use std::os::unix::fs::PermissionsExt;
-        let script = dir.join("agy");
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_SCRIPT: AtomicUsize = AtomicUsize::new(1);
+        let script = dir.join(format!(
+            "agy-{}",
+            NEXT_SCRIPT.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
         let settings = Settings {
@@ -2584,6 +2627,54 @@ echo '{"event":"result","result":{"response":"OK"}}'
             assert_eq!(args.contains("--dangerously-skip-permissions"), commands);
             assert_eq!(args.contains("--sandbox"), !commands);
             assert!(!args.contains("Do not run commands"));
+        }
+    }
+
+    #[tokio::test]
+    async fn codex_api_is_scoped_to_an_opted_in_claude_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let choice: crate::team::TeamChoice = serde_json::from_value(json!({
+            "helpers":["codex","codex-api"], "mode":"balanced"
+        }))
+        .unwrap();
+        let mut settings = Settings::default();
+        let budget = |lead, settings: &Settings| {
+            choice
+                .prepare(lead, settings, root, crate::crew::Rights::ALL)
+                .0
+        };
+        assert!(!budget("claude", &settings).offers("codex-api"));
+        settings.codex_key_ref = Some("missing".into());
+        assert!(!budget("agy", &settings).offers("codex-api"));
+        let team = budget("claude", &settings);
+        assert!(team.offers("codex-api") && team.offers("codex"));
+        let delegate = CliAgentDelegate::new(Arc::new(move || settings.clone()), None);
+        let mut req = agy_request(root, Duration::from_secs(5));
+        req.target = "codex-api".into();
+        assert!(
+            delegate
+                .ask_agent(req.clone())
+                .await
+                .unwrap_err()
+                .contains("team turn")
+        );
+
+        let bin = root.join("codex");
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+cat >/dev/null
+case "$*" in *demo-secret*) exit 1;; esac
+if [ "$CODEX_API_KEY" = demo-secret ]; then result=api; else result=default; fi
+printf '{"type":"item.completed","item":{"type":"agent_message","id":"1","text":"%s"}}\n' "$result"
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for (key, expected) in [(Some("demo-secret".into()), "api"), (None, "default")] {
+            assert_eq!(run_codex_once(&bin, &req, "", key).await.unwrap(), expected);
         }
     }
 

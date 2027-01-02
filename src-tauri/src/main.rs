@@ -2456,8 +2456,9 @@ fn chat_send(
     cwd: Option<String>,
     team: Option<team::TeamChoice>,
 ) -> Reply<()> {
-    let folder = match cwd.filter(|c| !c.trim().is_empty()) {
-        Some(path) => Some(canonical_dir(&path)?),
+    let folder = match cwd.as_deref().map(str::trim) {
+        Some("") => None,
+        Some(path) => Some(canonical_dir(path)?),
         None => workspace.root_of(window.label()),
     };
     chat.send_with_team(
@@ -2511,8 +2512,9 @@ async fn chat_compact(
     id: String,
     cwd: Option<String>,
 ) -> Reply<()> {
-    let folder = match cwd.filter(|c| !c.trim().is_empty()) {
-        Some(path) => Some(canonical_dir(&path)?),
+    let folder = match cwd.as_deref().map(str::trim) {
+        Some("") => None,
+        Some(path) => Some(canonical_dir(path)?),
         None => workspace.root_of(window.label()),
     };
     chat.compact(&id, folder, Arc::new(TauriSink(app))).await
