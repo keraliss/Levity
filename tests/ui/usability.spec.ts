@@ -162,6 +162,34 @@ test("git controls stage, unstage, commit and sync through IPC", async ({
   ]);
 });
 
+test("a late shell startup leaves the keyboard in the chat", async ({
+  page,
+}) => {
+  await mockDesktop(page);
+  await page.addInitScript(() => {
+    const w = window as any;
+    const api = w.__TAURI_INTERNALS__;
+    const invoke = api.invoke;
+    api.invoke = async (command: string, args: any) => {
+      if (command === "terminal_open")
+        await new Promise<void>((resolve) => (w.__test.startShell = resolve));
+      return invoke(command, args);
+    };
+  });
+  await page.goto("/");
+  await page.waitForFunction(() => Boolean((window as any).__test.startShell));
+  const box = page.getByRole("textbox", { name: "Message", exact: true });
+  await box.fill("stuck");
+  await page.evaluate(() => (window as any).__test.startShell());
+  await expect
+    .poll(async () => (await calls(page, "terminal_resize")).length)
+    .toBeGreaterThan(0);
+  await expect(box).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(page.locator(".chat-working")).toBeVisible();
+  expect(await calls(page, "terminal_write")).toHaveLength(0);
+});
+
 test("hiding terminals preserves their processes and shell control keys reach the shell", async ({
   page,
 }) => {
@@ -174,7 +202,9 @@ test("hiding terminals preserves their processes and shell control keys reach th
   await page.getByRole("button", { name: "Show terminal" }).click();
   expect(await calls(page, "terminal_close")).toHaveLength(0);
   expect(await calls(page, "terminal_open")).toHaveLength(1);
-  await page.locator(".terminal-panel .xterm-helper-textarea").focus();
+  await expect(
+    page.locator(".terminal-panel .xterm-helper-textarea"),
+  ).toBeFocused();
   await page.keyboard.press("Control+p");
   await expect
     .poll(async () =>

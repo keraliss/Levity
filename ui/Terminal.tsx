@@ -187,9 +187,12 @@ export function Terminal({
             decoder.decode(new Uint8Array(event.data), { stream: true }),
           ),
         );
+      // The listeners stay alive for the shell's lifetime. Release the startup
+      // buffers, including any output received from other terminals.
+      pending.length = 0;
       resize();
-      if (host.current?.clientWidth) term.focus();
       if (exits.has(id)) exit(exits.get(id)!);
+      exits.clear();
     })().catch((e) => {
       if (!disposed) {
         update("error");
@@ -210,13 +213,20 @@ export function Terminal({
     };
   }, [kind, revision]);
   useEffect(() => {
-    if (visible) {
-      requestAnimationFrame(() => {
-        fitRef.current?.();
-        terminalRef.current?.focus();
-      });
-    }
-  }, [visible]);
+    if (!visible) return;
+    // The lazy import can finish after the user has started typing elsewhere.
+    // Transfer focus from this terminal's controls, never on a later frame or PTY reply.
+    const active = document.activeElement;
+    const panel = host.current?.closest(".terminal-panel, .agent-live");
+    if (
+      active === document.body ||
+      panel?.contains(active) ||
+      (kind !== "shell" && active?.closest(".agent-tab"))
+    )
+      terminalRef.current?.focus();
+    const frame = requestAnimationFrame(() => fitRef.current?.());
+    return () => cancelAnimationFrame(frame);
+  }, [visible, revision, kind]);
   return (
     <div className="terminal-session">
       <div

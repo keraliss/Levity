@@ -536,6 +536,26 @@ export async function mockDesktop(
             return initiallyOpen
               ? { name: "sample", path: "/tmp/sample" }
               : null;
+          if (command === "window_session")
+            return (
+              w.__test.session ?? {
+                projects: initiallyOpen
+                  ? [{ name: "sample", path: "/tmp/sample" }]
+                  : [],
+                active: initiallyOpen ? "/tmp/sample" : null,
+                missing: [],
+                ui: null,
+              }
+            );
+          if (command === "window_session_set") {
+            w.__test.savedSession = args;
+            return null;
+          }
+          if (
+            command === "window_close_cancelled" ||
+            command === "plugin:window|destroy"
+          )
+            return null;
           if (command === "pick_folder") {
             if (w.__test.failPick) throw new Error("Picker unavailable");
             return w.__test.pickFolderResult ?? "/tmp/sample";
@@ -918,11 +938,16 @@ export async function mockDesktop(
             return null;
           }
           if (command === "chat_history") return w.__test.history;
-          if (command === "chat_load")
+          if (command === "chat_load" || command === "chat_resume") {
+            const agent =
+              w.__test.history.find((row: any) => row.id === args.id)?.agent ??
+              "local";
+            if (command === "chat_resume") agents.set(args.id, agent);
             return {
               id: args.id,
               title: "Earlier chat about Rust",
               config: {
+                agent,
                 provider: "ollama",
                 model: "qwen3-coder:30b",
                 tools: false,
@@ -937,6 +962,7 @@ export async function mockDesktop(
                 },
               ],
             };
+          }
           if (command === "chat_rename") {
             emit("chat-event", {
               session: args.id,

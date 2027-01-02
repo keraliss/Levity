@@ -20,7 +20,7 @@ pub struct ToolCall {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Image {
     pub mime: String,
-    pub data: String,
+    pub data: std::sync::Arc<str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
@@ -231,7 +231,7 @@ pub fn ollama_body(
             Message::User { content, images } => {
                 let mut v = json!({"role": "user", "content": content});
                 if !images.is_empty() {
-                    v["images"] = images.iter().map(|i| Value::String(i.data.clone())).collect();
+                    v["images"] = images.iter().map(|i| Value::String(i.data.to_string())).collect();
                 }
                 v
             }

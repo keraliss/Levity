@@ -489,6 +489,30 @@ export function Lightbox({
   );
 }
 
+// Keep only the fixed-size buttons outside the viewport. Even a small
+// <img> can keep a full-resolution screenshot decoded in WebKit.
+function Thumbnail({ image, alt }: { image: ImageAttachment; alt: string }) {
+  const ref = useRef<HTMLImageElement>(null);
+  const [near, setNear] = useState(typeof IntersectionObserver === "undefined");
+  useEffect(() => {
+    if (typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => setNear(entries[entries.length - 1].isIntersecting),
+      { rootMargin: "300px" },
+    );
+    observer.observe(ref.current!);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <img
+      ref={ref}
+      src={near ? imageUrl(image) : undefined}
+      decoding="async"
+      alt={alt}
+    />
+  );
+}
+
 export function Thumbs({
   images,
   onOpen,
@@ -511,7 +535,7 @@ export function Thumbs({
             aria-label={`Open ${image.name ?? `image ${i + 1}`}`}
             onClick={() => onOpen?.(image)}
           >
-            <img src={imageUrl(image)} alt={image.name ?? `Image ${i + 1}`} />
+            <Thumbnail image={image} alt={image.name ?? `Image ${i + 1}`} />
           </button>
           {onRemove && (
             <button

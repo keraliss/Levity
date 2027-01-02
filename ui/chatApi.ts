@@ -1,6 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { call } from "./ipc";
+import { call, type Folder } from "./ipc";
 
 export type ProviderKind = "ollama" | "openai" | "managed";
 export type Provider = {
@@ -332,6 +332,9 @@ export const chatUpdate = (id: string, config: ChatConfig) =>
 export const chatClose = (id: string) => call<null>("chat_close", { id });
 export const chatHistory = () => call<ConversationSummary[]>("chat_history");
 export const chatLoad = (id: string) => call<Conversation>("chat_load", { id });
+/** Opens a saved chat and returns it; the `id` of the result is the session id. */
+export const chatResume = (id: string) =>
+  call<Conversation>("chat_resume", { id });
 /** The name then stays: no model changes it any more. */
 export const chatRename = (id: string, title: string) =>
   call<null>("chat_rename", { id, title });
@@ -348,6 +351,18 @@ export const workspaceStateGet = (path: string) =>
   call<unknown>("workspace_state_get", { path });
 export const workspaceStateSet = (path: string, state: unknown) =>
   call<null>("workspace_state_set", { path, state });
+/** What this window had open when the app was last used. */
+export type WindowSession = {
+  projects: Folder[];
+  /** Saved project folders that are gone. */
+  missing: string[];
+  ui: unknown;
+};
+export const windowSession = () => call<WindowSession>("window_session");
+export const windowSessionSet = (projects: string[], ui: unknown) =>
+  call<null>("window_session_set", { projects, ui });
+/** The user kept the window open, which ends a quit. */
+export const windowCloseCancelled = () => call<null>("window_close_cancelled");
 export const openUrl = (url: string) => call<null>("open_url", { url });
 export const notify = (title: string, body: string) =>
   call<null>("notify", { title, body });

@@ -11,7 +11,7 @@
 
 ![Three agents working in one project: Claude in front with two background agents, Codex and Antigravity in their own tabs, files on the left, changes on the right and a terminal below](docs/images/overview.png)
 
-Levity is a lightweight coding harness for macOS and Linux. Open a project folder and run several coding agents side by side in it, with real PTY terminals, a file tree, a code editor, a changes panel with git, and themes, in about **81 MB of RAM**.
+Levity is a lightweight coding harness for macOS and Linux. Open a project folder and run several coding agents side by side in it, with real PTY terminals, a file tree, a code editor, a changes panel with git, and themes.
 
 I built it because my 16 GB MacBook was swapping. One evening the numbers were: Chrome 6.5 GB, VS Code helpers plus rust-analyzer about 4.2 GB, and the machine 6.7 GB into swap. Levity, doing the agent-harness job I actually needed, was 81 MB total. So now it's my daily driver.
 
@@ -108,7 +108,7 @@ Projects open with the tabs and conversations you left. You get a notification w
 
 - Levity has no account, no telemetry and no online service of its own.
 - What you write goes to the agent you picked, through its own CLI, or to the model server you set up.
-- Voice input is turned into text on your computer, and the recording is never saved or sent. Only the speech model is downloaded, from Hugging Face, after you click **Download**. The model uses about 400 MB of memory while loaded and is unloaded after five minutes without use. If the Hark app has already downloaded the same model, Levity uses that file.
+- Voice input is turned into text on your computer, and the recording is never saved or sent. Only the speech model is downloaded, from Hugging Face, after you click **Download**. The model uses about 400 MB of memory while loaded and is unloaded after 20 seconds without use. If the Hark app has already downloaded the same model, Levity uses that file.
 - Conversations and settings stay on your computer. Authenticated remote providers require HTTPS. Custom provider keys use macOS Keychain or Linux Secret Service (install `libsecret-tools` and unlock your keyring). Levity migrates existing keys on launch after verifying the keyring copy. If migration fails, the original file remains. Check **Models & agents** for a warning and retry. Older backups and exports may still contain sensitive data.
 - Usage history is local and on by default. It records project paths, session identifiers, agents, models, timing, billing type, token counts and available cost estimates. It excludes messages and keys. Provider quota checks can contact the provider through its CLI. Levity checks counters in the matching local Codex session log to separate each request from the thread total. Opening Usage corrects verifiable older counts. Requests without verifiable counts still contribute time and activity. If Codex cannot return limits, Levity looks for quota information in recent local Codex logs.
 - **Usage → Privacy & data** lets you stop recording, delete all usage records, view the file location or choose 7, 30 or 90 days instead of keeping history indefinitely. Expiry runs on launch and when history is accessed. Chats and exports are separate. Short retention can reduce monthly budget totals.

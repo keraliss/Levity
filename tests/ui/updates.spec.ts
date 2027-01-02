@@ -147,7 +147,7 @@ test("the check can be switched off, and answers when asked", async ({
   expect(checks).toBe(0);
 });
 
-test("unsaved edits are named, and a copy that cannot update says why", async ({
+test("unsaved edits survive, and a copy that cannot update says why", async ({
   page,
 }) => {
   await start(page);
@@ -155,7 +155,7 @@ test("unsaved edits are named, and a copy that cannot update says why", async ({
   await page.locator(".cm-content").click();
   await page.keyboard.type("x");
   await button(page).click();
-  await expect(dialog(page)).toContainText("unsaved file edits");
+  await expect(dialog(page)).not.toContainText("unsaved");
   await page.getByText("Not now").click();
   await page.evaluate(() => {
     (window as any).__test.update.blocked = "Move Levity first.";

@@ -10,11 +10,14 @@ mod fs_safe;
 mod git_diff;
 mod git_merge;
 mod mcp;
+#[cfg(all(target_os = "macos", feature = "memory-probe"))]
+mod memory;
 mod naming;
 mod platform;
 mod providers;
 mod pull_request;
 mod runtime;
+mod session;
 mod settings;
 mod team;
 mod usage;
@@ -100,8 +103,15 @@ struct Workspace {
     /// Active search cancellation token per window, replaced when a newer search starts.
     searches: Mutex<HashMap<(String, bool), Arc<AtomicBool>>>,
     saves: Saves,
+    /// The open windows, as the next start brings them back.
+    session: Mutex<session::Session>,
+    /// A save of moved or resized windows is on its way.
+    bounds_changed: AtomicBool,
 }
 impl Workspace {
+    fn session(&self) -> std::sync::MutexGuard<'_, session::Session> {
+        self.session.lock().unwrap_or_else(|e| e.into_inner())
+    }
     fn root_of(&self, label: &str) -> Option<PathBuf> {
         self.roots
             .lock()
@@ -453,12 +463,19 @@ fn open_window(app: &tauri::AppHandle, path: Option<&str>) -> Reply<String> {
             return Ok(label);
         }
     }
-    let label = next_label(
-        app.webview_windows()
-            .keys()
-            .map(String::as_str)
-            .chain(["main"]),
-    );
+    let window = {
+        let labels: Vec<String> = app.webview_windows().into_keys().collect();
+        let path = picked.map(|p| p.to_string_lossy().into_owned());
+        state.session().add(&labels, path)
+    };
+    build_window(app, &window)?;
+    save_session(app)?;
+    Ok(window.label)
+}
+/// Creates a window of the session with its projects, where it was.
+fn build_window(app: &tauri::AppHandle, saved: &session::SavedWindow) -> Reply<()> {
+    let state = app.state::<Workspace>();
+    let label = &saved.label;
     let mut config = app
         .config()
         .app
@@ -466,12 +483,32 @@ fn open_window(app: &tauri::AppHandle, path: Option<&str>) -> Reply<String> {
         .first()
         .cloned()
         .ok_or("No window configuration")?;
+    let active = saved.active.as_deref().map(Path::new);
     config.label = label.clone();
     config.create = true;
-    config.title = window_title(picked.as_deref());
-    if let Some(picked) = &picked {
-        // Register the folder first so the new window's `workspace` call sees it on load.
-        state.register_root(&label, picked, false);
+    config.title = window_title(active);
+    if let Some(bounds) = &saved.bounds {
+        config.width = bounds.width.max(config.min_width.unwrap_or_default());
+        config.height = bounds.height.max(config.min_height.unwrap_or_default());
+        config.maximized = bounds.maximized;
+        config.fullscreen = bounds.fullscreen;
+        // The monitor it was on may be gone.
+        let monitors = app.available_monitors().unwrap_or_default();
+        if monitors.iter().any(|m| {
+            let (area, scale) = (m.work_area(), m.scale_factor());
+            let position = area.position.to_logical::<f64>(scale);
+            let size = area.size.to_logical::<f64>(scale);
+            bounds.reachable((position.x, position.y, size.width, size.height))
+        }) {
+            (config.x, config.y) = (Some(bounds.x), Some(bounds.y));
+        }
+    }
+    // Register the folders first so the new window's `workspace` call sees them on load.
+    for project in &saved.projects {
+        state.register_root(label, Path::new(project), true);
+    }
+    if let Some(active) = active {
+        state.register_root(label, active, true);
     }
     let built =
         tauri::WebviewWindowBuilder::from_config(app, &config).and_then(|builder| builder.build());
@@ -480,13 +517,151 @@ fn open_window(app: &tauri::AppHandle, path: Option<&str>) -> Reply<String> {
             .roots
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&label);
+            .remove(label);
+        state
+            .open_roots
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(label);
+        state.session().destroy(label);
         return Err(e.to_string());
     }
-    if let Some(picked) = &picked {
-        watch_folder(app, &label, Some(picked));
+    if active.is_some() {
+        watch_folder(app, label, active);
     }
-    Ok(label)
+    Ok(())
+}
+/// Brings back the windows of the last run, and `folder` if the app was started with one.
+fn restore_windows(app: &tauri::AppHandle, folder: Option<PathBuf>) -> Reply<()> {
+    let text = |path: PathBuf| path.to_string_lossy().into_owned();
+    let mut session = session::Session::load(&app.state::<AppData>().0);
+    session.plan(|path| canonical_dir(path).ok().map(text), folder.map(text));
+    let windows = session.build_order();
+    *app.state::<Workspace>().session() = session;
+    let mut failed = None;
+    for window in &windows {
+        if let Err(e) = build_window(app, window) {
+            eprintln!("levity: {e}");
+            failed = Some(e);
+        }
+    }
+    match failed {
+        Some(e) if app.webview_windows().is_empty() => Err(e),
+        _ => Ok(()),
+    }
+}
+/// Writes down which windows are open.
+fn save_session(app: &tauri::AppHandle) -> Reply<()> {
+    let state = app.state::<Workspace>();
+    let (ticket, session) = {
+        let session = state.session();
+        (state.saves.ticket(), session.clone())
+    };
+    state.saves.run("session", ticket, || {
+        session.save(&app.state::<AppData>().0)
+    })
+}
+/// From here on closing windows belongs to quitting, so the session keeps them.
+fn keep_session(app: &tauri::AppHandle) {
+    app.state::<Workspace>().session().quit();
+    if let Err(e) = save_session(app) {
+        eprintln!("levity: could not save the open windows: {e}");
+    }
+}
+/// Notes where a window is now. Moving one sends many events, so saving waits a moment.
+fn note_bounds(window: &tauri::Window) {
+    let read = || -> tauri::Result<session::Bounds> {
+        let scale = window.scale_factor()?;
+        let position = window.outer_position()?.to_logical::<f64>(scale);
+        let size = window.inner_size()?.to_logical::<f64>(scale);
+        Ok(session::Bounds {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
+            maximized: window.is_maximized()?,
+            fullscreen: window.is_fullscreen()?,
+        })
+    };
+    if window.is_minimized().unwrap_or(false) {
+        return;
+    }
+    let Ok(bounds) = read() else { return };
+    let app = window.app_handle();
+    let state = app.state::<Workspace>();
+    if !state.session().moved(window.label(), bounds)
+        || state.bounds_changed.swap(true, Ordering::SeqCst)
+    {
+        return;
+    }
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _ = blocking(move || {
+            app.state::<Workspace>()
+                .bounds_changed
+                .store(false, Ordering::SeqCst);
+            save_session(&app)
+        })
+        .await;
+    });
+}
+#[derive(Serialize)]
+struct WindowSession {
+    projects: Vec<Folder>,
+    active: Option<String>,
+    missing: Vec<String>,
+    ui: serde_json::Value,
+}
+/// What this window has open; after a start, what was restored.
+#[tauri::command]
+fn window_session(
+    window: tauri::WebviewWindow,
+    state: State<'_, Workspace>,
+) -> Option<WindowSession> {
+    let mut session = state.session();
+    let saved = session.live(window.label())?;
+    Some(WindowSession {
+        projects: saved
+            .projects
+            .iter()
+            .map(|path| Folder {
+                name: folder_name(Path::new(path)),
+                path: path.clone(),
+            })
+            .collect(),
+        active: saved.active.clone(),
+        // Said once.
+        missing: std::mem::take(&mut saved.missing),
+        ui: saved.ui.clone(),
+    })
+}
+#[tauri::command]
+async fn window_session_set(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    projects: Vec<String>,
+    ui: serde_json::Value,
+) -> Reply<()> {
+    {
+        let state = app.state::<Workspace>();
+        let active = state
+            .root_of(window.label())
+            .map(|p| p.to_string_lossy().into_owned())
+            .filter(|p| projects.contains(p));
+        let mut session = state.session();
+        let Some(saved) = session.live(window.label()) else {
+            return Ok(());
+        };
+        (saved.projects, saved.active, saved.ui) = (projects, active, ui);
+    }
+    blocking(move || save_session(&app)).await
+}
+/// The user kept a window open, which ends a quit.
+#[tauri::command]
+async fn window_close_cancelled(app: tauri::AppHandle) -> Reply<()> {
+    app.state::<Workspace>().session().cancel();
+    blocking(move || save_session(&app)).await
 }
 #[tauri::command]
 async fn window_open(app: tauri::AppHandle, path: Option<String>) -> Reply<String> {
@@ -2360,6 +2535,10 @@ async fn chat_history(app: tauri::AppHandle) -> Reply<Vec<ConversationSummary>> 
 async fn chat_load(app: tauri::AppHandle, id: String) -> Reply<Conversation> {
     blocking(move || app.state::<ChatManager>().load(&id)).await
 }
+#[tauri::command]
+async fn chat_resume(app: tauri::AppHandle, id: String) -> Reply<Conversation> {
+    blocking(move || app.state::<ChatManager>().resume(&id)).await
+}
 /// Every window hears the new name, also when the chat is open in another one.
 #[tauri::command]
 async fn chat_rename(app: tauri::AppHandle, id: String, title: String) -> Reply<()> {
@@ -2410,6 +2589,7 @@ fn install_menu(app: &tauri::App) -> tauri::Result<()> {
 /// working agents; the app exits with the last one. The system's own Quit item just ends the
 /// process.
 fn quit(app: &tauri::AppHandle) {
+    keep_session(app);
     let windows = app.webview_windows();
     if windows.is_empty() {
         app.exit(0);
@@ -2432,23 +2612,12 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(update::Updates::default())
-        .manage(Workspace {
-            roots: Mutex::new(
-                initial
-                    .into_iter()
-                    .map(|p| ("main".to_owned(), p))
-                    .collect(),
-            ),
-            ..Default::default()
-        })
+        .manage(Workspace::default())
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             let chat = ChatManager::new(&data_dir);
             app.manage(voice::Voice::new(&data_dir));
             app.manage(AppData(data_dir));
-            if let Some(root) = app.state::<Workspace>().root_of("main") {
-                set_window_root(app.handle(), "main", &root, false);
-            }
             // Elsewhere the menu would be a bar inside the window whose Ctrl+C, Ctrl+V and other
             // keys are taken from the terminals. The window has all of its actions itself.
             if cfg!(target_os = "macos") {
@@ -2480,6 +2649,9 @@ fn main() {
                 Err(e) => eprintln!("levity: {e}"),
             }
             app.manage(chat);
+            restore_windows(app.handle(), initial)?;
+            #[cfg(all(target_os = "macos", feature = "memory-probe"))]
+            memory::start(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2510,9 +2682,13 @@ fn main() {
             chat_rewind,
             chat_history,
             chat_load,
+            chat_resume,
             chat_delete,
             chat_rename,
             workspace,
+            window_session,
+            window_session_set,
+            window_close_cancelled,
             open_path,
             close_project_path,
             window_open,
@@ -2581,9 +2757,26 @@ fn main() {
             _ => {}
         })
         .on_window_event(|window, event| {
+            match event {
+                tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                    note_bounds(window);
+                }
+                tauri::WindowEvent::Focused(true) => {
+                    window.state::<Workspace>().session().focus(window.label());
+                }
+                _ => {}
+            }
+            #[cfg(all(target_os = "macos", feature = "memory-probe"))]
+            if matches!(event, tauri::WindowEvent::Focused(_)) {
+                memory::focus_changed();
+            }
             if matches!(event, tauri::WindowEvent::Destroyed) {
                 let app = window.app_handle();
                 let label = window.label();
+                window.state::<Workspace>().session().destroy(label);
+                if let Err(e) = save_session(app) {
+                    eprintln!("levity: could not save the open windows: {e}");
+                }
                 watch_folder(app, label, None);
                 let state = window.state::<Workspace>();
                 state
@@ -2613,10 +2806,14 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("cannot build Levity")
-        .run(|app, event| {
-            if let tauri::RunEvent::Exit = event {
+        .run(|app, event| match event {
+            // An update restarts the app without closing its windows.
+            tauri::RunEvent::ExitRequested { .. } => keep_session(app),
+            tauri::RunEvent::Exit => {
+                keep_session(app);
                 shutdown(app);
             }
+            _ => {}
         });
 }
 

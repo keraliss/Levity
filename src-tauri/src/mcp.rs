@@ -668,15 +668,11 @@ async fn run_agy_once(bin: &Path, req: &DelegateRequest) -> Result<String, Strin
 }
 
 async fn run_agy_model(bin: &Path, req: &DelegateRequest, model: &str) -> Result<String, String> {
-    let mode = if req.allow_edits {
-        "accept-edits"
-    } else {
-        "plan"
-    };
+    let mode = if req.allow_edits { "auto" } else { "plan" };
     // Plan mode keeps it from editing, but left alone it answers with a plan file to approve.
     let commands = req.work.as_ref().is_none_or(|work| work.commands);
     let prompt = if req.allow_edits {
-        brief(req, commands)
+        brief(req, true)
     } else {
         format!("{AGY_ANSWER_DIRECTLY}\n\n{}", req.prompt)
     };
@@ -684,8 +680,10 @@ async fn run_agy_model(bin: &Path, req: &DelegateRequest, model: &str) -> Result
         prompt: &prompt,
         conversation: None,
         model,
-        // It has no real sandbox. Without approval it still edits, inside the project only.
+        // When unsandboxed commands are not allowed, `--mode auto --sandbox` still lets the
+        // helper edit and run checks inside the project without aborting on command prompts.
         auto_approve: req.allow_edits && commands,
+        sandbox: req.allow_edits && !commands,
         mode,
     });
     let proc = CliProcess::spawn(bin, &args, &req.cwd)?;
@@ -2625,9 +2623,10 @@ echo '{"event":"result","result":{"response":"OK"}}'
             let reply = delegate.ask_agent(request).await.unwrap();
             assert!(reply.contains("not its own: src/other.rs."), "{reply}");
             let args = std::fs::read_to_string(dir.path().join("args")).unwrap();
-            assert!(args.contains("change or delete only: docs") && args.contains("accept-edits"));
+            assert!(args.contains("change or delete only: docs") && args.contains("auto"));
             assert_eq!(args.contains("--dangerously-skip-permissions"), commands);
-            assert_eq!(args.contains("Do not run commands"), !commands);
+            assert_eq!(args.contains("--sandbox"), !commands);
+            assert!(!args.contains("Do not run commands"));
         }
     }
 
